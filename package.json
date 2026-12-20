@@ -3,6 +3,11 @@
   "private": true,
   "version": "0.1.0",
   "scripts": {
+    "build:personal": "npm --prefix apps/portal run build:personal",
+    "dev:personal": "npm run build:personal && node scripts/personal.mjs start",
+    "package:personal": "npm run build:personal && node scripts/personal.mjs package",
+    "verify:personal": "npm run build:personal && node scripts/personal.mjs test",
+    "verify:personal-package": "node scripts/verify-personal-package.mjs",
     "dev:up": "scripts/dev-up.sh",
     "dev:foreground": "NASUS_DEV_FOREGROUND=true scripts/dev-up.sh",
     "dev:down": "scripts/dev-down.sh",

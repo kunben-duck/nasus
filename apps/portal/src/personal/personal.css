@@ -1,0 +1,150 @@
+@font-face{font-family:Nasus;src:url('/fonts/inter-latin.woff2') format('woff2');font-display:swap}
+@font-face{font-family:Symbols;src:url('/fonts/material-symbols-outlined.woff2') format('woff2');font-display:block}
+:root {
+  color-scheme: light dark;
+  --page: light-dark(#fff,#17181a);
+  --panel: light-dark(#f7f8fa,#131416);
+  --raised: light-dark(#fff,#212226);
+  --ink: light-dark(#232629,#e8e9ed);
+  --muted: light-dark(#656971,#a7abb3);
+  --line: light-dark(#e2e5e9,#34363b);
+  --fill: light-dark(#eef1f6,#2b2d32);
+  --selected: light-dark(#e2ecff,#263854);
+  --blue: light-dark(#215bb6,#99bdff);
+  --warn: light-dark(#a33722,#ffb19d);
+  font: 14px/1.6 Nasus,"PingFang SC","Microsoft YaHei",sans-serif;
+  color: var(--ink);
+  background: var(--page);
+}
+* { box-sizing: border-box }
+body,h1,h2,h3,p { margin: 0 }
+button,textarea,select,input { font: inherit; color: inherit; background: transparent; border: none; min-width: 0 }
+button,header,footer,.brand,.local,.projectPicker,.progress,.modelRow,.dialogue h3 { display: flex; align-items: center; gap: 9px }
+button { padding: 8px 13px; border-radius: 12px; cursor: pointer; justify-content: center; transition: background .15s }
+button:disabled { opacity: .5; cursor: default }
+button:hover:enabled,button[aria-pressed=true],.new,footer button:not(.provider),.modelRow button { background: var(--fill) }
+button.new:hover,.caseLayout button[aria-pressed=true] { background: var(--selected) }
+button.primary,button.primary:hover:enabled,footer button.primary:not(.provider) { background: var(--ink); color: var(--page) }
+button.primary:hover:enabled { filter: brightness(.88) }
+button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-visible,summary:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px }
+button.icon { padding: 7px; border: 1px solid var(--line); border-radius: 11px }
+i { font: 19px/1 Symbols; font-variation-settings:"wght" 300,"opsz" 24; flex: none; white-space: nowrap }
+h1,h2,h3,strong { font-weight: 550 }
+h2 { font-size: 19px }
+h3 { font-size: 14px }
+header,footer,.modelRow { justify-content: space-between }
+header span,small,.muted,.local,.headings,summary,.provider { color: var(--muted); font-size: 13px }
+header > span,.modelRow span { flex: none }
+.layout { display: grid; grid-template-columns: 236px minmax(0,1fr); min-height: 100dvh }
+.layout.compact { grid-template-columns: minmax(0,1fr) }
+aside { background: var(--panel); height: 100dvh; position: sticky; top: 0; border-right: 1px solid var(--line); padding: 14px 10px; display:flex; flex-direction:column; gap:18px }
+.brand { height: 38px; padding-left: 9px; font-size: 17px; font-weight: 600; letter-spacing: -.6px }
+.brand img { width: 26px; border-radius: 7px }
+aside button,nav button { justify-content: flex-start; width: 100%; text-align: left }
+aside nav { flex:1; overflow:auto }
+aside nav p { padding:8px 13px }
+aside nav section { margin-bottom: 18px }
+.project,.history small { color:var(--muted); font-size:12px }
+.project span,.history span,.provider { overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
+.project span,.history span { flex:1 }
+.history { font-size:13px }
+.top { padding: 16px 20px; justify-content:flex-start; height:70px }
+.local { margin-left:auto }
+.projectPicker { padding:6px 10px; color:var(--muted); border:1px solid transparent; border-radius:10px; min-width:0 }
+.projectPicker:hover,.projectPicker:focus-within { border-color:var(--line) }
+.projectPicker input { width:155px; outline:none }
+.start { width:min(806px,92%); margin:clamp(65px,20vh,230px) auto 30px }
+.start h1 { text-align:center; font-size:clamp(24px,3.1vw,37px); font-weight:450; letter-spacing:-.04em; margin:0 0 33px }
+.start h1 i { font-size:1.05em; color:var(--blue); vertical-align:middle; margin-left:12px; font-variation-settings:"wght" 200 }
+.composer { background:linear-gradient(var(--raised),var(--raised)) padding-box,
+  linear-gradient(120deg,var(--line),#709eef85,#45ac9066,var(--line)) border-box;
+  border:1px solid transparent; border-radius:24px; padding:16px 17px; box-shadow:0 10px 28px #1626430d,0 2px 5px #17284b09 }
+.composer:focus-within { box-shadow:0 9px 32px #4a83dd1a }
+.composer textarea { display:block; resize:vertical; width:100%; min-height:86px; max-height:35vh; padding:5px; outline:none; font-size:15px }
+.composer button { font-size:13px; white-space:nowrap }
+.composer .provider { margin-right:auto; padding-left:6px; max-width:45% }
+.examples { display:flex; gap:9px; justify-content:center; margin:25px 0; flex-wrap:wrap }
+.examples button { border-radius:25px; border:1px solid var(--line); font-size:13px; color:var(--muted); padding:7px 15px }
+.detail { width:min(1040px,92%); margin:36px auto 64px; overflow-wrap:anywhere }
+.detail > header,.dialogue,.progress,.detail .composer { margin-bottom:22px }
+.detail h1 { font-size:23px; white-space:pre-wrap; max-height:25vh; overflow:auto }
+.requirementText p { white-space:pre-wrap; max-height:40dvh; overflow:auto; line-height:1.9 }
+.top strong { overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
+.local,.history small { flex:none }
+.dialogue { line-height:1.9 }
+.dialogue i,.progress i { color:var(--blue) }
+.dialogue p { white-space:pre-wrap; background:var(--fill); border-radius:17px 17px 4px 17px; margin-left:auto; max-width:86%; width:fit-content; padding:12px 17px }
+details { padding:14px 0; border-top:1px solid var(--line); font-size:13px }
+summary { cursor:pointer }
+details p { margin-top:10px }
+.progress { color:var(--muted) }
+.progress i { animation:rotate 1s linear infinite }
+@keyframes rotate { to { transform:rotate(360deg) } }
+.results { margin:12px 0 24px }
+.caseLayout { margin-top:14px; display:grid; grid-template-columns: 29% minmax(0,1fr); align-items:start; gap:18px }
+.caseLayout nav { max-height:72vh; overflow:auto }
+.caseLayout nav section { padding-bottom:10px }
+.caseLayout nav h3 { color:var(--muted); font-size:13px; margin:8px }
+.caseLayout nav button { font-size:13px; padding:10px }
+.caseEditor,dialog { border:1px solid var(--line); background:var(--raised); padding:22px; border-radius:20px; color:var(--ink) }
+.caseEditor select { font-size:13px; padding:4px; cursor:pointer }
+fieldset { border:0; padding:0; margin:0; min-width:0 }
+fieldset label,form label { display:block; color:var(--muted); font-size:13px; margin:12px 0 }
+fieldset input,fieldset textarea,form input { display:block; color:var(--ink); padding:9px 11px; border-radius:10px; background:var(--panel); border:1px solid var(--line); width:100%; margin-top:5px; font-size:14px; resize:vertical }
+fieldset :read-only:not(button):is(input,textarea) { border-color:transparent }
+.step { display:grid; grid-template-columns:16px 1fr 1fr; gap:8px; align-items:center; margin-top:6px }
+.editing .step:not(.headings) { grid-template-columns:16px 1fr 1fr 32px }
+.step span { color:var(--muted); font-size:13px }
+.step textarea { margin:0 }
+.step button.icon { padding:5px }
+.caseEditor footer,dialog footer { margin-top:18px; justify-content:flex-end; flex-wrap:wrap }
+dialog { width:min(460px,94vw); box-shadow:0 16px 60px #0002 }
+dialog::backdrop { background:#10182760; backdrop-filter:blur(4px) }
+dialog p { margin:12px 0 }
+.modelRow { padding:12px 0; border-top:1px solid var(--line) }
+.modelRow div { min-width:0; overflow-wrap:anywhere }
+.modelRow small { display:block }
+.good { color:light-dark(#087754,#74d4b0); font-size:13px }
+i.good { font-size:19px }
+.error { color:var(--warn); padding:12px 16px; background:var(--panel); border-radius:12px; margin:14px auto; width:min(760px,95%) }
+.composer footer,.scope header,.scope footer,.exchange { flex-wrap:wrap }
+.composer .fileChip { max-width:100%; white-space:normal; overflow-wrap:anywhere; color:var(--blue); background:var(--selected) }
+.exchange { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:18px }
+.composer select,.exchange select,.importDialog select { font-size:13px; cursor:pointer; padding:7px 10px; border:1px solid var(--line); background:var(--raised); border-radius:10px; max-width:100% }
+.importDialog { width:min(790px,94vw); max-height:90dvh; overflow:auto; overflow-wrap:anywhere }
+.chooseFile { position:relative; display:flex; gap:10px; align-items:center; justify-content:center; color:var(--blue); background:var(--panel); border:1px dashed var(--line); border-radius:14px; padding:16px; margin:14px 0 }
+.chooseFile:hover,.chooseFile:focus-within { border-color:var(--blue) }
+.chooseFile input { position:absolute; inset:0; width:100%; height:100%; opacity:0; cursor:pointer }
+.importDialog textarea { padding:12px; display:block; width:100%; border:1px solid var(--line); border-radius:12px; margin-top:6px; resize:vertical }
+.tableScroll { max-height:190px; overflow:auto; border:1px solid var(--line); border-radius:12px }
+.tableScroll table { width:100%; text-align:left; border-collapse:collapse; font-size:13px }
+.tableScroll th,.tableScroll td { padding:6px 10px; border-bottom:1px solid var(--line); min-width:100px; max-width:240px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.tableScroll th { position:sticky; top:0; background:var(--panel); font-weight:550 }
+.mapping { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:0 14px; margin:10px 0 }
+.mapping label { margin:6px 0 }
+.mapping select { width:100%; margin-top:4px; color:var(--ink) }
+.scope { padding:20px; border:1px solid var(--line); border-radius:20px; margin:12px 0 24px; background:var(--raised) }
+.scope > p { margin:6px 0 12px }
+.scopePoint { padding:12px 0; border-top:1px solid var(--line) }
+.scopePoint header { flex-wrap:nowrap }
+.scopePoint input { margin:0 }
+.scopePoint input[type=checkbox] { width:16px; height:16px; flex:none; accent-color:var(--blue); cursor:pointer }
+.scopePoint details { border:0; margin-left:26px; padding:6px 0 0 }
+.scopePoint label { display:flex; align-items:center; gap:10px; cursor:pointer }
+.scope footer { margin-top:12px; border-top:1px solid var(--line); padding-top:14px; justify-content:flex-end }
+@media (max-width:800px) {
+  .mapping { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .scope,.importDialog { padding:14px }
+  aside { position:fixed; width:236px; z-index:2; box-shadow:0 0 0 100vmax #0004 }
+  .layout { grid-template-columns:minmax(0,1fr) }
+  .layout:not(.compact) .top .icon { position:fixed; top:16px; left:244px; z-index:3; background:var(--page) }
+  .caseLayout { grid-template-columns:minmax(0,1fr) }
+  .caseLayout nav { max-height:32vh }
+  .caseEditor,.composer { padding:14px }
+  .composer footer { flex-wrap:wrap; gap:4px }
+  .composer button { padding:8px }
+  .composer .provider { max-width:100% }
+  .top { padding:12px }
+  .start { margin-top:13vh }
+  .detail { margin-top:12px }
+}

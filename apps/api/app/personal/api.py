@@ -1,0 +1,147 @@
+"""Loopback-only web app. A fresh browser session is issued on every launch."""
+from __future__ import annotations
+
+import secrets
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Annotated
+
+from fastapi import FastAPI, Header, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
+
+from .design import Case, Contract
+from .documents import MAX_BYTES, preview
+from .exports import MIME, export
+from .provider import Connection, ModelError
+from .storage import Conflict, Workspace
+from .tables import ImportCases, Selection, spreadsheet
+from .workflow import Action, Start, Workflow
+
+
+class SaveCase(Contract):
+    revision: int
+    content: Case
+    confirm: bool
+
+
+CommandKey = Annotated[str, Header(alias="Idempotency-Key", min_length=8, max_length=100)]
+
+
+def create_app(workspace: Workspace, web: Path, origin: str):
+    flow = Workflow(workspace)
+    token = secrets.token_urlsafe(32)
+    index = (web / "personal.html").read_text(encoding="utf-8")
+
+    @asynccontextmanager
+    async def lifespan(app):
+        flow.start()
+        try:
+            yield
+        finally:
+            flow.close()
+
+    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.middleware("http")
+    async def guard(request: Request, call_next):
+        headers = request.headers
+        if ("http://" + headers.get("host", "") != origin or headers.get("origin", origin) != origin
+                or headers.get("sec-fetch-site", "none") not in ("none", "same-origin")):
+            return JSONResponse({"message": "只允许本机页面访问。"}, status_code=403)
+        if request.url.path.startswith("/local/") and not secrets.compare_digest(
+                headers.get("x-personal-session", "").encode(), token.encode()):
+            return JSONResponse({"message": "应用已重启，请刷新页面。"}, status_code=403)
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        )
+        return response
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid(request, exc):
+        # In particular, do not echo the submitted API key in a 422 response.
+        return JSONResponse({"message": "请检查必填项、内容长度和外部 HTTPS 模型地址。"}, 422)
+
+    @app.exception_handler(Conflict)
+    @app.exception_handler(ModelError)
+    async def failed(request, exc):
+        return JSONResponse({"message": str(exc)}, 409 if isinstance(exc, Conflict) else 502)
+
+    @app.get("/")
+    def home():
+        return HTMLResponse(index.replace("__PERSONAL_SESSION__", token))
+
+    @app.get("/readyz")
+    def ready():
+        return {"status": "ready", "app": "nasus-personal"}
+
+    @app.get("/local/v1/workspace")
+    def overview():
+        return workspace.overview()
+
+    @app.post("/local/v1/files")
+    async def upload(request: Request, name: Annotated[str, Query(min_length=1, max_length=240)]):
+        content = bytearray()
+        async for part in request.stream():
+            if len(content) + len(part) > MAX_BYTES:
+                raise Conflict("仅支持 6 MB 以内的文件。")
+            content.extend(part)
+        return await run_in_threadpool(preview, workspace, name, bytes(content))
+
+    @app.post("/local/v1/files/{source}/preview")
+    def mapping(source: str, selection: Selection):
+        return spreadsheet(workspace, source, selection)
+
+    @app.post("/local/v1/files/{source}/import", status_code=201)
+    def import_cases(source: str, selection: ImportCases, key: CommandKey):
+        return spreadsheet(workspace, source, selection, key)
+
+    @app.get("/local/v1/designs/{identifier}/exports/{kind}.{fmt}")
+    def download(identifier: str, kind: str, fmt: str, revision: int):
+        item = workspace.detail(identifier)
+        if revision != item["revision"]:
+            raise Conflict("该记录已更新，请刷新后再导出。")
+        data = export(item, kind, fmt)
+        return Response(data, media_type=MIME[fmt], headers={
+            "Content-Disposition": f'attachment; filename="nasus-{kind}-r{revision}.{fmt}"'
+        })
+
+    @app.post("/local/v1/models", status_code=201)
+    def connect(config: Connection):
+        return {"id": workspace.add_model(config)}
+
+    @app.post("/local/v1/models/{identifier}/activate")
+    def activate(identifier: str):
+        workspace.activate(identifier)
+        return {"id": identifier}
+
+    @app.post("/local/v1/designs", status_code=202)
+    def start(command: Start, key: CommandKey):
+        return flow.dispatch(key, command)
+
+    @app.get("/local/v1/designs/{identifier}")
+    def detail(identifier: str):
+        return workspace.detail(identifier)
+
+    @app.post("/local/v1/designs/{identifier}/actions", status_code=202)
+    def action(identifier: str, command: Action, key: CommandKey):
+        return flow.dispatch(key, command, identifier)
+
+    @app.post("/local/v1/designs/{identifier}/cases/{case_id}/revisions", status_code=201)
+    def revise(identifier: str, case_id: str, edit: SaveCase):
+        workspace.edit_case(identifier, case_id, edit.revision, edit.content, edit.confirm)
+        return {"id": case_id, "revision": edit.revision + 1}
+
+    @app.get("/nasus.png")
+    def logo():
+        return FileResponse(web / "nasus.png")
+
+    for folder in ("fonts", "assets"):
+        app.mount("/" + folder, StaticFiles(directory=web / folder))
+    return app

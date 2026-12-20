@@ -1,5 +1,7 @@
 # Nasus Assurance Studio
 
+**[Nasus 个人本地版（阶段 0 至 2）](./docs/personal.md)**：双击应用，在本机浏览器导入需求、用外部模型澄清和分阶段生成用例、编辑并保存修订、导入导出 Excel。独立于下方团队版，不需要 Docker 或额外数据库。
+
 ## README 定位
 
 本 README 作为仓库首页版的项目计划说明，主要回答：
