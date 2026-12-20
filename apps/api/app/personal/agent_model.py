@@ -145,13 +145,13 @@ class PersonalChatModel(BaseChatModel):
     """Keep credentials and application callbacks out of traces and graph state."""
 
     _config: ModelConfig = PrivateAttr()
-    _key: str = PrivateAttr()
+    _resolve_key: Callable[[str], str] = PrivateAttr()
     _role: str = PrivateAttr()
     _meter: Callable = PrivateAttr()
 
-    def __init__(self, config: ModelConfig, key: str, role: str, meter: Callable):
+    def __init__(self, config: ModelConfig, resolve_key: Callable[[str], str], role: str, meter: Callable):
         super().__init__(cache=False, disable_streaming=True, verbose=False)
-        self._config, self._key, self._role, self._meter = config, key, role, meter
+        self._config, self._resolve_key, self._role, self._meter = config, resolve_key, role, meter
 
     @property
     def _llm_type(self):
@@ -169,5 +169,5 @@ class PersonalChatModel(BaseChatModel):
             body["tools"] = kwargs["tools"]
             if kwargs.get("tool_choice"):
                 body["tool_choice"] = kwargs["tool_choice"]
-        message = _complete(self._config, self._key, body, self._role, self._meter)
+        message = _complete(self._config, self._resolve_key(self._role), body, self._role, self._meter)
         return ChatResult(generations=[ChatGeneration(message=message)])

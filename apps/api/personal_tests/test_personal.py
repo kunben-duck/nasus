@@ -3,8 +3,10 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -123,6 +125,41 @@ class PersonalTests(unittest.TestCase):
         self.assertEqual(self.workspace.detail(identifier)["status"], "cancelled")
         self.request.assert_not_called()
 
+    def test_parallel_key_reads_share_one_prompt_without_blocking_other_models(self):
+        entered, release = Event(), Event()
+
+        def unlock(reference):
+            if reference == "tested":
+                entered.set()
+                self.assertTrue(release.wait(5))
+            return "fake-" + reference
+
+        self.keys.side_effect = unlock
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            reads = [pool.submit(self.workspace.model_keys.get, "tested") for _ in range(4)]
+            try:
+                self.assertTrue(entered.wait(3))
+                other = pool.submit(self.workspace.model_keys.get, "other")
+                self.assertEqual(other.result(3), "fake-other")
+            finally:
+                release.set()
+            self.assertEqual([r.result() for r in reads], ["fake-tested"] * 4)
+        self.assertEqual(self.keys.call_count, 2)
+
+    def test_denial_does_not_poison_retry_and_workspace_shutdown_drops_key(self):
+        self.keys.side_effect = [provider.ModelError("denied"), "first", "second"]
+        url = "http://127.0.0.1:17658"
+        with TestClient(create_app(self.workspace, Path("output/personal/portal"), url), base_url=url):
+            self.keys.assert_not_called()
+            with self.assertRaises(provider.ModelError):
+                self.workspace.model_keys.get("tested")
+            self.assertFalse(self.workspace.model_keys.loaded("tested"))
+            self.assertEqual(self.workspace.model_keys.get("tested"), "first")
+            self.assertEqual(self.workspace.model_keys.get("tested"), "first")
+        self.assertFalse(self.workspace.model_keys.loaded("tested"))
+        self.assertEqual(Workspace(self.home).model_keys.get("tested"), "second")
+        self.assertEqual(self.keys.call_count, 3)
+
     def test_cancel_during_call_does_not_publish_late_results(self):
         identifier = self.flow.dispatch("initial", self.start)["id"]
 
@@ -163,6 +200,7 @@ class PersonalTests(unittest.TestCase):
             with self.assertRaises(provider.ModelError):
                 self.workspace.add_model(config)
         self.assertEqual(len(self.workspace.overview()["models"]), 1)
+        self.assertFalse(self.workspace.model_keys.loaded(save.call_args.args[0]))
 
     def test_backup_is_readable_while_the_application_is_running(self):
         created = self.flow.dispatch("draft", Start(project="测试", requirement="备份测试"))
@@ -212,6 +250,11 @@ class PersonalTests(unittest.TestCase):
             draft = {"requirement": "保存未联网需求", "project": "空白项目"}
             created = client.post("/local/v1/designs", json=draft)
             self.assertEqual(created.status_code, 202)
+            self.assertEqual(client.post("/local/v1/designs", json={**draft, "model_id":"any"}).status_code, 409)
+            retired = client.post("/local/v1/designs/" + created.json()["id"] + "/actions",
+                                  json={"action":"answer", "answer":"你能做什么", "revision":1})
+            self.assertEqual(retired.status_code, 409)
+            self.assertEqual(len(client.get("/local/v1/workspace").json()["designs"]), 1)
             self.assertEqual(client.post("/local/v1/designs", json=draft).json(), created.json())
         detail = Workspace(self.home / "empty").detail(created.json()["id"])
         self.assertEqual((detail["status"], detail["requirement"]), ("draft", draft["requirement"]))

@@ -1,4 +1,4 @@
-import type { TaskSummary } from './tasks'
+import type { Delivery, TaskSummary } from './tasks'
 
 export type Model = { id: string; name: string; url: string; model: string; active: number }
 export type Status = 'draft' | 'queued' | 'unlocking' | 'sending' | 'waiting' | 'failed' | 'unknown' | 'cancelled' | 'ready' | 'confirmed' | 'scope' | 'paused'
@@ -24,6 +24,7 @@ export type TestCase = { id: string; versions: Version[]; number: string; source
 export type Scope = { title: string; criteria: number[]; included: boolean }
 export type Point = { id: string; title: string; criteria: number[]; cases: TestCase[] }
 export type Design = Omit<Summary, 'title'> & {
+  coverage?: Delivery['coverage']
   requirement: string
   mode: 'auto' | 'staged' | 'imported'
   scope: Scope[]

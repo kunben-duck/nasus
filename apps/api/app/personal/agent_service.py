@@ -16,12 +16,16 @@ def recover(db):
     # Only the desktop process holding the workspace lock can run this reconciliation.
     db.execute("UPDATE agent_calls SET state='unknown' WHERE state='reserved'")
     pending = db.execute("""SELECT id,status,attempt FROM agent_tasks
-                            WHERE status IN ('running','stopped')""").fetchall()
+                            WHERE status IN ('running','stopped','budget')""").fetchall()
     for task in pending:
         if db.execute("SELECT 1 FROM agent_calls WHERE attempt=? AND state='unknown'",
                       (task["attempt"],)).fetchone():
             store.state(db, task["id"], "unknown", UNKNOWN)
             store.event(db, task["id"], "unknown", UNKNOWN)
+        elif task["status"] == "budget":
+            # Do not spend on a previously paused turn until its owner resumes it.
+            store.state(db, task["id"], "stopped")
+            store.event(db, task["id"], "stopped", "旧任务已解除用量限制，可继续上一轮。")
         elif task["status"] == "running":
             store.state(db, task["id"], "queued")
             store.event(db, task["id"], "queued", "正在从本地检查点继续")
@@ -56,7 +60,7 @@ class AgentService:
         with self.ws.transaction() as db:
             model = load_model(db, identifier)
         from .agent_model import probe
-        result = probe(model, provider.read_key(identifier))
+        result = probe(model, self.ws.model_keys.get(identifier))
         with self.ws.transaction(write=True) as db:
             db.execute("""INSERT INTO agent_capabilities(model_id,tools,message) VALUES(?,?,?)
                        ON CONFLICT(model_id) DO UPDATE SET tools=excluded.tools,
@@ -140,14 +144,16 @@ class AgentService:
                 raise AgentPause("queued", "应用退出，等待下次启动后继续。")
             return charge(self.ws, task, role, body)
 
-        business = Delivery(self.ws, task, prompt, models["generator"], meter, emit, on_root)
-        refs = {task["controller"], task["analyst"]}
-        emit("credentials", "正在读取模型凭据。如果系统弹出授权提示，请在本机确认。")
-        credentials = {ref: provider.read_key(ref) for ref in refs}
-        keys = {role: credentials[task[role]] for role in ("controller", "analyst")}
+        def resolve_key(role):
+            reference = task[role]
+            if not self.ws.model_keys.loaded(reference):
+                emit("credentials", "正在读取模型凭据。如果系统弹出授权提示，请在本机确认。")
+            return self.ws.model_keys.get(reference)
+
+        business = Delivery(self.ws, task, prompt, models["generator"], meter, emit, on_root, resolve_key)
         answer = run_turn(task_id=task["id"], turn_id=task["turn_id"], prompt=business.user_prompt(),
                         checkpoint_path=self.ws.path.with_name("agent-checkpoints.sqlite3"),
-                        models=models, keys=keys, tools=make_tools(self.ws, task["project_id"], on_root),
+                        models=models, resolve_key=resolve_key, tools=make_tools(self.ws, task["project_id"], on_root),
                         meter=meter, emit=emit, business=business)
         return business.response(answer)
 

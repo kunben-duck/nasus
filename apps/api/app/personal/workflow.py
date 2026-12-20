@@ -5,12 +5,12 @@ import hashlib
 import json
 import logging
 from threading import Event, Thread
-from time import monotonic
 from typing import Literal
 
 from pydantic import Field
 
 from . import provider
+from .case_quality import check_batch, group_readback
 from .design import Contract, Design, PROMPT_VERSION, Requirement, Review
 from .planning import (BATCH_SIZE, PROMPTS, Outline, receive_batch, receive_outline,
                        schedule_batch, set_outline)
@@ -136,6 +136,9 @@ def apply_reply(db, job):
         design = Design.model_validate_json(job["reply"])
         design.validate_coverage(len(inputs["criteria"]))
         for point in design.points:
+            point.cases = [group_readback(c) for c in point.cases]
+        check_batch(c for p in design.points for c in p.cases)
+        for point in design.points:
             pid = new_id()
             db.execute("INSERT INTO points VALUES(?,?,?,?,?)",
                        (pid, identifier, job["id"], point.title, encode(point.criteria)))
@@ -150,7 +153,6 @@ class Workflow:
         self.wake = Event()
         self.stop = Event()
         self.worker = Thread(target=self._run, name="personal-design", daemon=True)
-        self._connection = None
 
     def start(self):
         with self.workspace.transaction(write=True) as db:
@@ -195,18 +197,7 @@ class Workflow:
             except Exception:
                 # Never retry a possibly sent request, or log the provider payload.
                 logging.error("本地任务处理异常，请检查磁盘空间并重新启动应用。")
-            idle = max(0, self._connection[2] - monotonic()) if self._connection else None
-            if not self.wake.wait(idle):
-                self._connection = None
-
-    def _key(self, job):
-        # macOS can ask the user to approve every read. Reuse only within this
-        # design, for at most ten minutes, and never carry a key across a restart.
-        identity = (job["design_id"], job["model_id"])
-        cached = self._connection
-        if not cached or cached[0] != identity or cached[2] <= monotonic():
-            self._connection = (identity, provider.read_key(job["model_id"]), monotonic() + 600)
-        return self._connection[1]
+            self.wake.wait()
 
     def process_next(self):
         with self.workspace.transaction(write=True) as db:
@@ -232,7 +223,7 @@ class Workflow:
 
         try:
             config = provider.ModelConfig(**dict(model))
-            key = self._key(job)
+            key = self.workspace.model_keys.get(job["model_id"])
             with self.workspace.transaction(write=True) as db:
                 current = one(db, "SELECT state FROM jobs WHERE id=?", job["id"])
                 if current["state"] != "queued" or self.stop.is_set() or not self._valid(db, job):

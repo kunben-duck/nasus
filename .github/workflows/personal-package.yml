@@ -29,10 +29,21 @@ jobs:
       - run: python -m pip check
       - run: npm --prefix apps/portal ci
       - run: npm run lint:portal
-      - name: Check personal application and package
+      - name: Check personal application
         env:
           NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}
-        run: |
-          npm run verify:personal
-          npm run package:personal
-          npm run verify:personal-package
+        run: npm run verify:personal
+      - name: Build desktop package
+        env:
+          NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: npm run package:personal
+      - name: Exercise packaged workspace, Excel and history lookup
+        run: npm run verify:personal-package
+      - name: Preserve verified Windows package for manual acceptance
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: nasus-personal-windows-${{ github.sha }}
+          path: output/personal/app/Nasus Personal/
+          if-no-files-found: error
+          retention-days: 7

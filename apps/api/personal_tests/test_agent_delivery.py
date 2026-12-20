@@ -39,7 +39,7 @@ class DeliveryTests(unittest.TestCase):
             db.execute("UPDATE agent_settings SET generator='generator'")
         self.queue = []
         self.sent = []
-        self.enterContext(patch.object(provider, "read_key", return_value="offline"))
+        self.read_key = self.enterContext(patch.object(provider, "read_key", return_value="offline"))
         self.enterContext(patch("apps.api.app.personal.agent_model._prepare", side_effect=lambda url, key, body: body))
         self.enterContext(patch("apps.api.app.personal.agent_model._send", side_effect=self.serve))
 
@@ -48,7 +48,9 @@ class DeliveryTests(unittest.TestCase):
         answer = self.queue.pop(0)
         if isinstance(answer, Exception):
             raise answer
-        if isinstance(answer, str):
+        if callable(answer):
+            message = answer(body)
+        elif isinstance(answer, str):
             message = {"role": "assistant", "content": "", "tool_calls": [
                 {"id": "id-" + str(len(self.sent)), "type": "function",
                  "function": {"name": answer, "arguments": "{}"}}]}
@@ -66,21 +68,117 @@ class DeliveryTests(unittest.TestCase):
         with self.ws.transaction() as db:
             return store.detail(db, self.tid)
 
-    def test_auto_budgets_and_resume_unsaved_batch(self):
-        self.queue = ["design_tests", outline(), batch()]
-        result = self.submit(max_calls=2)
-        self.assertEqual(result["status"], "budget", result["error"])
-        self.assertEqual(len(result["delivery"]["questions"]), 1)
-        self.assertEqual(result["delivery"]["drafts"], [])
+    def test_resume_by_reference_after_side_question_and_worker_restart(self):
+        plain = lambda body: {"role": "assistant", "content": "仅回答问题"}
+        first = self.service.dispatch("remember", store.Start(project="书签", message=RULE, mode="staged"))
+        self.tid = first["id"]
+        self.queue = [plain, plain]
+        self.assertTrue(self.service.process_next())
+        self.service.dispatch("side-question", store.Message(revision=self.detail()["revision"],
+                              message="你能做什么？"), self.tid)
+        self.assertTrue(self.service.process_next())
+        self.assertEqual(self.detail()["delivery"]["scopes"], [])
         self.service = AgentService(Workspace(self.home))
-        with self.ws.transaction(write=True) as db:
-            recover(db)
-        self.assertFalse(self.service.process_next())
-        action = store.Action(revision=result["revision"], action="extend", add_calls=1)
-        self.service.dispatch("more-budget", action, self.tid)
+
+        def resume(body):
+            self.assertNotIn("tool_choice", body)
+            self.assertIn(first["turn_id"], body["messages"][-1]["content"])
+            args = json.dumps({"requirement_turn": first["turn_id"]})
+            return {"role": "assistant", "content": "", "tool_calls": [{"id": "resume",
+                    "type": "function", "function": {"name": "design_tests", "arguments": args}}]}
+
+        self.queue = [resume, outline()]
+        self.service.dispatch("resume-design", store.Message(revision=self.detail()["revision"],
+                              message="继续，按之前的需求设计范围"), self.tid)
         self.assertTrue(self.service.process_next())
         result = self.detail()
         self.assertEqual(result["status"], "ready", result["error"])
+        self.assertEqual(result["delivery"]["scopes"][0]["points"][0]["source"], RULE)
+        self.assertFalse(result["delivery"]["scopes"][0]["confirmed"])
+
+    def test_long_conversation_recalls_an_older_rule_without_replaying_every_turn(self):
+        old = "远期规则：导出时保留表头"
+        cmd = store.Start(project="归档", message=old, max_calls=20, max_tokens=400000)
+        self.tid = self.service.dispatch("first", cmd)["id"]
+        self.queue = [lambda body: {"role": "assistant", "content":"已收到"}] * 10
+        self.assertTrue(self.service.process_next())
+        for i in range(9):
+            self.service.dispatch("turn-" + str(i), store.Message(revision=self.detail()["revision"],
+                                  message=f"普通插问 {i}"), self.tid)
+            self.assertTrue(self.service.process_next())
+        def recall(body):
+            humans = [m for m in body["messages"] if m["role"] == "user"]
+            self.assertEqual(len(humans), 8)
+            self.assertFalse(any(m["content"] == old for m in humans))
+            return {"role": "assistant", "content": "", "tool_calls": [{"id":"lookup", "type":"function",
+                    "function":{"name":"recall_task", "arguments":json.dumps({"query":"导出"})}}]}
+        def check_result(body):
+            self.assertIn(old, body["messages"][-1]["content"])
+            return {"role":"assistant", "content":old}
+        self.queue = [recall, check_result]
+        self.service.dispatch("lookup", store.Message(revision=self.detail()["revision"],
+                              message="导出有什么规则？"), self.tid)
+        self.assertTrue(self.service.process_next())
+        self.assertEqual(self.detail()["messages"][-1]["content"], old)
+        self.assertFalse(self.detail()["delivery"]["drafts"])
+
+    def test_foreign_requirement_turn_cannot_seed_generation(self):
+        first = self.service.dispatch("foreign", store.Start(project="甲", message="private rule"))
+        self.service.dispatch("stop", store.Action(revision=1, action="stop"), first["id"])
+        def cross_task(body):
+            self.assertNotIn("private rule", str(body["messages"]))
+            return {"role": "assistant", "content": "", "tool_calls": [{"id":"ref", "type":"function",
+                    "function":{"name":"design_tests","arguments":json.dumps({"requirement_turn":first["turn_id"]})}}]}
+        self.queue = [cross_task]
+        self.tid = self.service.dispatch("other", store.Start(project="乙", message="继续原任务"))["id"]
+        self.assertTrue(self.service.process_next())
+        self.assertEqual(self.detail()["status"], "failed")
+        self.assertFalse(self.detail()["delivery"]["scopes"])
+        self.assertEqual(self.sent, ["controller"])
+
+    def test_saved_model_reused_for_probe_controller_and_generation(self):
+        config = provider.Connection(name="saved", model="shared", url="https://example.com/v1",
+                                     api_key="saved-placeholder")
+        with patch.object(provider, "test_connection") as test, patch.object(provider, "save_key") as save:
+            mid = self.ws.add_model(config)
+            test.assert_called_once_with(config, "saved-placeholder")
+            save.assert_called_once_with(mid, "saved-placeholder")
+        with patch("apps.api.app.personal.agent_model.probe", return_value={"tools": True, "message": "ok"}) as probe:
+            self.service.probe(mid)
+            self.assertEqual(probe.call_args.args[1], "saved-placeholder")
+        self.ws.activate(mid)
+        with self.ws.transaction(write=True) as db:
+            # A separate analyst should not unlock unless a task is delegated.
+            db.execute("UPDATE agent_settings SET generator=NULL, analyst='controller'")
+        self.queue = ["design_tests", outline(), batch()] * 2
+        result = self.submit()
+        self.assertEqual(result["status"], "ready", result["error"])
+        self.assertNotIn("credentials", [event["kind"] for event in result["events"]])
+        self.service.dispatch("second-task", store.Start(project="文章", message=RULE, intent="design"))
+        self.assertTrue(self.service.process_next())
+        self.assertEqual(self.sent, ["shared"] * 6)
+        self.read_key.assert_not_called()
+        self.assertNotIn("saved-placeholder", json.dumps(result))
+        self.assertNotIn("saved-placeholder", json.dumps(self.ws.overview()))
+        for path in self.home.glob("*.sqlite3*"):
+            self.assertNotIn(b"saved-placeholder", path.read_bytes())
+
+    def test_existing_model_unlocked_once_across_roles_and_tasks(self):
+        with self.ws.transaction(write=True) as db:
+            db.execute("UPDATE agent_settings SET generator=NULL")
+        self.queue = ["design_tests", outline(), batch()] * 2
+        self.assertEqual(self.submit()["status"], "ready")
+        self.service.dispatch("again", store.Start(project="文章", message=RULE, intent="design"))
+        self.assertTrue(self.service.process_next())
+        self.assertEqual(len(self.sent), 6)
+        self.read_key.assert_called_once_with("controller")
+
+    def test_generation_continues_past_both_legacy_quotas(self):
+        self.queue = ["design_tests", outline(), batch()]
+        result = self.submit(max_calls=1, max_tokens=1)
+        self.assertEqual(result["status"], "ready", result["error"])
+        self.assertEqual(len(result["delivery"]["questions"]), 1)
+        self.assertEqual(result["budget"]["used_tokens"], 132)
         self.assertEqual(self.sent, ["controller", "generator", "generator"])
         self.assertEqual(len(result["delivery"]["drafts"]), 1)
         self.assertEqual(result["budget"]["used_calls"], 3)
@@ -91,6 +189,7 @@ class DeliveryTests(unittest.TestCase):
         result = self.submit(mode="staged")
         self.assertEqual(result["status"], "ready", result["error"])
         scope = result["delivery"]["scopes"][0]
+        self.assertEqual(result["delivery"]["coverage"][0]["state"], "scope")
         self.assertFalse(scope["confirmed"])
         self.assertFalse(result["delivery"]["drafts"])
         forged = Decision(revision=result["revision"], target=scope["id"], action="scope",
@@ -103,6 +202,7 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(self.service.dispatch("choose-scope", valid, self.tid), receipt)
         self.assertFalse(self.service.process_next())
         ready = self.detail()
+        self.assertEqual(ready["delivery"]["coverage"][0]["state"], "draft")
         self.assertIn("旧地址怎么办", ready["messages"][-1]["content"])
         draft = ready["delivery"]["drafts"][0]
         self.assertFalse(self.ws.overview()["designs"])
@@ -112,6 +212,44 @@ class DeliveryTests(unittest.TestCase):
         saved = self.ws.detail(self.detail()["delivery"]["drafts"][0]["design_id"])
         self.assertTrue(saved["points"][0]["cases"][0]["versions"][0]["confirmed"])
         self.assertEqual(len(self.ws.overview()["designs"]), 1)
+        self.assertEqual(self.detail()["delivery"]["coverage"][0]["state"], "confirmed")
+        current = self.detail()["delivery"]["drafts"][0]
+        from apps.api.app.personal.design import Case
+        self.ws.edit_case(current["design_id"], current["case_id"], 1,
+                          Case.model_validate(dict(CASE, title="改版后回读")), True)
+        self.assertEqual(self.detail()["delivery"]["coverage"][0]["state"], "review")
+
+    def test_model_omission_does_not_shrink_the_source_checklist(self):
+        self.queue = ["design_tests", outline(), batch()]
+        cmd = store.Start(project="文章", message=RULE + "。刷新后标签不变。旧地址是否保留尚未明确。", intent="design")
+        self.tid = self.service.dispatch("missing", cmd)["id"]
+        self.assertTrue(self.service.process_next())
+        rows = self.detail()["delivery"]["coverage"]
+        self.assertEqual([r["state"] for r in rows], ["draft", "missing", "question"])
+        self.assertEqual(rows[1]["rule"], "刷新后标签不变")
+
+    def test_shared_outcome_does_not_cover_two_different_actors(self):
+        self.queue = ["design_tests", outline([dict(POINT, source="打开文章")]), batch()]
+        cmd = store.Start(project="文章", message="作者可以打开文章。访客可以打开文章。", intent="design")
+        self.tid = self.service.dispatch("ambiguous", cmd)["id"]
+        self.assertTrue(self.service.process_next())
+        result = self.detail()["delivery"]
+        self.assertEqual(len(result["drafts"]), 1)
+        self.assertEqual([r["state"] for r in result["coverage"]], ["missing", "missing"])
+
+    def test_reject_generic_edits_without_approving_or_publishing(self):
+        self.queue = ["design_tests", outline(), batch()]
+        ready = self.submit()
+        did = ready["delivery"]["drafts"][0]["id"]
+        generic = {**CASE, "steps": [{"action": "打开新地址", "expected": "符合预期"}]}
+        self.service.dispatch("edit", Decision(revision=ready["revision"], action="edit", target=did,
+                                                content=generic), self.tid)
+        edited = self.detail()
+        self.assertEqual(edited["delivery"]["coverage"][0]["state"], "review")
+        with self.assertRaisesRegex(Conflict, "可观察"):
+            self.service.dispatch("confirm", Decision(revision=edited["revision"], action="confirm",
+                                                       target=did), self.tid)
+        self.assertEqual(self.ws.overview()["designs"], [])
 
     def test_unknown_generation_is_not_automatically_retried(self):
         self.queue = ["design_tests", outline(), provider.ModelError("unknown", unknown=True)]
@@ -167,7 +305,7 @@ class DeliveryTests(unittest.TestCase):
     def test_existing_v4_opens_after_backup_with_same_messages(self):
         self.service.dispatch("before-v5", store.Start(project="甲", message=RULE))
         with self.ws.transaction(write=True) as db:
-            for table in ("agent_items", "agent_decisions", "agent_work"):
+            for table in ("agent_items", "agent_decisions", "agent_work", "case_terms"):
                 db.execute("DROP TABLE " + table)
             db.execute("PRAGMA user_version=4")
         self.ws = Workspace(self.home)
@@ -175,5 +313,5 @@ class DeliveryTests(unittest.TestCase):
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 4)
             self.assertEqual(db.execute("SELECT content FROM agent_messages").fetchone()[0], RULE)
         with self.ws.transaction() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 5)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 6)
             self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())

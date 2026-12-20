@@ -175,7 +175,7 @@ def reply(**values):
 
 def batch(*numbers):
     return reply(items=[{"number": n, "cases": [
-        {"title": f"用例 {n}", "precondition": "", "steps": [{"action": "操作", "expected": "结果"}]}
+        {"title": f"用例 {n}", "precondition": "", "steps": [{"action": f"选择条件{n}", "expected": f"显示结果{n}"}]}
     ]} for n in numbers])
 
 
@@ -223,6 +223,7 @@ class Generation(unittest.TestCase):
         self.flow = Workflow(Workspace(self.ws.path.parent))
         self.drain()
         saved = self.ws.detail(self.design)
+        self.assertEqual([r["state"] for r in saved["coverage"]], ["scope", "excluded", "scope", "scope", "scope"])
         self.assertIn("已排除", export(saved, "points", "md").decode())
         self.assertEqual(load_workbook(io.BytesIO(export(saved, "points", "xlsx"))).active["B2"].value, "已修改")
         with self.assertRaises(Conflict):
@@ -236,11 +237,13 @@ class Generation(unittest.TestCase):
         self.flow.process_next()
         pending = self.ws.detail(self.design)
         self.assertEqual((len(pending["points"]), pending["status"]), (3, "queued"))
+        self.assertEqual(pending["coverage"][-1]["state"], "pending")
         self.flow = Workflow(Workspace(self.ws.path.parent))
         self.drain()
         done = self.ws.detail(self.design)
         self.assertEqual(done["status"], "ready")
         self.assertEqual([p["criteria"] for p in done["points"]], [[1], [3], [4], [5]])
+        self.assertEqual([r["state"] for r in done["coverage"]], ["draft", "excluded", "draft", "draft", "draft"])
         self.assertEqual(self.request.call_count, 4)
         for call in self.request.call_args_list[2:]:
             self.assertNotIn("条件2", str(call.args[3]))

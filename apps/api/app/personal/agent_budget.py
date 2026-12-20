@@ -5,7 +5,6 @@ import hashlib
 import json
 from contextlib import contextmanager
 
-from . import agent_store as store
 from .agent_signals import AgentPause
 from .storage import encode, new_id, one
 from .provider import ModelError
@@ -33,14 +32,8 @@ def reserve(db, task, role, body):
                        (tid, turn, role, task[role], digest, task["attempt"])).fetchone()
     if prior:
         return None, json.loads(prior["response"])
-    available = store.budget(db, tid)
     # An upper estimate for unknown tokenizers, including the maximum permitted response.
     tokens = len(payload) + body["max_tokens"]
-    remaining = available["max_tokens"] - available["used_tokens"] - available["reserved_tokens"]
-    if available["used_calls"] + available["reserved_calls"] >= available["max_calls"]:
-        raise AgentPause("budget", "模型调用次数已用完。追加额度后可继续本轮任务。")
-    if tokens > remaining:
-        raise AgentPause("budget", f"下一次请求需预留约 {tokens} Token，剩余 {max(remaining, 0)}。请追加额度。")
     cid = new_id()
     db.execute("""INSERT INTO agent_calls(id,task_id,turn_id,attempt,role,model_id,state,tokens,fingerprint)
                VALUES(?,?,?,?,?,?,'reserved',?,?)""",

@@ -18,7 +18,7 @@ CREATE TABLE agent_settings (
     controller TEXT REFERENCES models, analyst TEXT REFERENCES models, generator TEXT REFERENCES models,
     max_calls INTEGER NOT NULL, max_tokens INTEGER NOT NULL
 );
-INSERT INTO agent_settings VALUES(1,NULL,NULL,NULL,16,64000);
+INSERT INTO agent_settings VALUES(1,NULL,NULL,NULL,0,0);
 CREATE TABLE agent_capabilities (
     model_id TEXT PRIMARY KEY REFERENCES models, tools INTEGER NOT NULL, message TEXT NOT NULL,
     checked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -65,8 +65,9 @@ class Settings(Contract):
     controller: str | None
     analyst: str | None
     generator: str | None
-    max_calls: int = Field(ge=1, le=200)
-    max_tokens: int = Field(ge=1000, le=2_000_000)
+    # Accepted from older clients, but no longer used as task policy.
+    max_calls: int | None = None
+    max_tokens: int | None = None
 
 
 class Inputs(Contract):
@@ -75,13 +76,14 @@ class Inputs(Contract):
     comparison: artifacts.Comparison | None = None
     design_id: str | None = None
     source_id: str | None = None
+    document_text: Requirement | None = None
 
 
 class Start(Inputs):
     project: str = Field(min_length=1, max_length=80)
     mode: Literal["auto", "staged"] = "auto"
-    max_calls: int | None = Field(default=None, ge=1, le=200)
-    max_tokens: int | None = Field(default=None, ge=1000, le=2_000_000)
+    max_calls: int | None = None
+    max_tokens: int | None = None
 
 
 class Message(Inputs):
@@ -97,7 +99,7 @@ class Action(Contract):
 
 def settings(db):
     row = one(db, "SELECT * FROM agent_settings")
-    info = {field: row[field] for field in Settings.model_fields}
+    info = {role: row[role] for role in ROLES}
     info["capabilities"] = {
         r["model_id"]: {"tools": bool(r["tools"]), "message": r["message"], "checked_at": r["checked_at"]}
         for r in db.execute("SELECT * FROM agent_capabilities")
@@ -111,7 +113,7 @@ def save_settings(db, config: Settings):
         if identifier is not None:
             one(db, "SELECT id FROM models WHERE id=?", identifier)
     db.execute("""UPDATE agent_settings SET controller=:controller,analyst=:analyst,generator=:generator,
-                  max_calls=:max_calls,max_tokens=:max_tokens""", config.model_dump())
+                  max_calls=0,max_tokens=0""", config.model_dump())
     return settings(db)
 
 
@@ -149,8 +151,7 @@ def state(db, task_id, status, error=None):
 
 
 def budget(db, task_id):
-    limits = one(db, "SELECT max_calls,max_tokens FROM agent_tasks WHERE id=?", task_id)
-    result = dict(limits)
+    result = {}
     for prefix in ("used", "reserved"):
         result[prefix + "_calls"] = result[prefix + "_tokens"] = 0
     for r in db.execute("""SELECT state,count(*) AS calls,sum(tokens) AS tokens FROM agent_calls
@@ -180,7 +181,10 @@ def detail(db, task_id):
 
 
 def dispatch(db, key, command: Start | Message | Action | artifacts.Decision, task_id=None, project=None):
-    data = [project, task_id, type(command).__name__, command.model_dump()]
+    payload = command.model_dump()
+    if isinstance(command, Inputs) and command.document_text is None:
+        payload.pop("document_text")  # Preserve fingerprints issued before separate document attachments.
+    data = [project, task_id, type(command).__name__, payload]
     fingerprint = hashlib.sha256(encode(data).encode()).hexdigest()
     command_key = "agent:" + key
     receipt = db.execute("SELECT * FROM commands WHERE id=?", (command_key,)).fetchone()
@@ -199,7 +203,7 @@ def dispatch(db, key, command: Start | Message | Action | artifacts.Decision, ta
         db.execute("""INSERT INTO agent_tasks(id,project_id,title,mode,status,controller,analyst,generator,
                       max_calls,max_tokens,turn_id,attempt) VALUES(?,?,?,?,'queued',?,?,?,?,?,?,?)""",
                    (task_id, pid, command.message.splitlines()[0][:80], command.mode, *models.values(),
-                    command.max_calls or cfg["max_calls"], command.max_tokens or cfg["max_tokens"], turn, new_id()))
+                    0, 0, turn, new_id()))
     else:
         task = one(db, "SELECT * FROM agent_tasks WHERE id=?", task_id)
         if task["revision"] != command.revision:
@@ -243,19 +247,14 @@ def apply_action(db, task, command):
         state(db, identifier, "stopped")
         event(db, identifier, "stopped", "任务已停止，已发出的请求仍会计入用量。")
         return
-    if action == "extend":
-        if not command.add_calls and not command.add_tokens:
-            raise Conflict("请增加调用次数或 Token 额度。")
-        db.execute("UPDATE agent_tasks SET max_calls=max_calls+?,max_tokens=max_tokens+? WHERE id=?",
-                   (command.add_calls, command.add_tokens, identifier))
     if action == "retry" and task["status"] == "failed":
         # A settled provider reply may itself be malformed. A deliberate retry must
         # be able to replace it; retain the charges and the graph's completed nodes.
         db.execute("UPDATE agent_calls SET response=NULL WHERE task_id=? AND turn_id=?",
                    (identifier, task["turn_id"]))
-    if action == "resume" and db.execute(
+    if action in ("resume", "extend") and db.execute(
             "SELECT 1 FROM agent_calls WHERE task_id=? AND attempt=? AND state!='settled'",
             (identifier, task["attempt"])).fetchone():
         raise Conflict("仍有在途或结果未知的请求，请确认原请求结果后再试。")
     state(db, identifier, "queued")
-    event(db, identifier, "queued", {"resume": "继续任务", "retry": "已确认重试", "extend": "已追加额度"}[action])
+    event(db, identifier, "queued", {"resume": "继续任务", "retry": "已确认重试", "extend": "继续任务"}[action])

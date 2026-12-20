@@ -102,7 +102,8 @@ class AgentRegressionTests(unittest.TestCase):
                          {must: "must", linked: "should", dep: "should", weak: "verify"})
         self.assertIn("第 1 步", first["recommendations"][0]["reason"])
         self.assertEqual(first["recommendations"][0]["paths"], ["payment.py"])
-        self.assertEqual(first["gaps"], [])
+        self.assertEqual(first["gaps"], ["payment.py"])
+        self.assertFalse(first["recommendations"][0]["confirmed"])
         self.ws.edit_case(did, must, 1, sample("无关"), True)
         self.assertFalse(current(self.ws, self.task, {}, first))
         with patch.object(impact, "build", side_effect=AssertionError("immutable report")):
@@ -156,6 +157,8 @@ class AgentRegressionTests(unittest.TestCase):
         self.ws.edit_case(did, cid, 1, approved, True)
         first = self.compare()
         self.ws.edit_case(did, cid, 2, sample("未采纳 checkout 修改"), False)
+        self.assertEqual(first["gaps"], [])
+        self.assertEqual(first["recommendations"][0]["evidence_paths"], ["payment.py"])
         self.assertTrue(current(self.ws, self.task, {}, first))
         self.task["turn_id"] = new_id()
         for result in (self.compare(), self.compare(report_id=first["report_id"]), self.compare(first)):

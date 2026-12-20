@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 import json
-import re
-import unicodedata
 
 from pydantic import ConfigDict, Field, ValidationError
 
 from . import agent_model, planning
+from .case_quality import checks, group_readback, normalized as _normalized, quoted as _quoted, scenario as _scenario
+from .case_quality import joint_outcome_missing, outcome_hint
 from .design import SYSTEM, Case, Contract, Text
 from .provider import ModelConfig, ModelError
 
@@ -19,7 +19,7 @@ _EVIDENCE = (
 )
 _PLAN = (
     '返回 {"questions":["需要澄清的问题"],"points":[{"title":"新增测试点","source":"用户原文"}],'
-    '"reuse":[{"case_id":"历史用例ID","reason":"复用理由"}],'
+    '"reuse":[{"case_id":"历史用例ID","reason":"复用理由","source":"用户原文"}],'
     '"revisions":[{"case_id":"历史用例ID","reason":"冲突及变更理由","source":"用户原文",'
     '"content":{"title":"用例标题","precondition":"前置条件",'
     '"steps":[{"action":"操作","expected":"预期"}]}}]}。四个数组都必须有，无内容返回 []。'
@@ -31,6 +31,14 @@ _PLAN = (
     "保留原前置条件与各步操作，只修改有依据的预期，新预期逐字摘录自 source，保留否定词。"
     "只对历史未覆盖的明确场景输出 points，至多 24 个。合并重复项，新增和修订分别引用各自的原文片段。"
     "不要为同一条历史用例提供多个决定，不输出确认或执行状态。"
+    "逐条检查每一项可验收行为，分别列出主流程、明示的异常、边界值、局部修改和保存后回读。"
+    "source 只引用本场景的完整条件和结果，不用整份需求代替，复用也要提供原文。"
+    "若明确给出长度或数量界限，检查临界值和相邻值；没说明越界结果则先提问。"
+    "涉及多个独立字段或不同结果时拆成独立场景。问题直接指明缺少哪一条规则。"
+    "逐行核对用户输入，即使变更报告只涉及其中一行也要处理其他行。"
+    "不同输入或不同回读方式（例如只改正文与只改标题）是独立场景，历史只覆盖部分时应补充差异点。"
+    "revisions 只能选 revisable_ids 中的 ID，每项必须含完整 content。"
+    "‘需核对’‘不能复用’等疑问只写入 questions，不要写进 reuse 或 revisions。"
 )
 _FOLLOW_UP = (
     "这是单个问题的补充回答。本轮只处理 question 对应且由 answer 澄清的内容，"
@@ -41,6 +49,14 @@ _BATCH = (
     "每个测试点的 source 是本点唯一的预期依据。expected 必须逐字摘录该 source 中"
     "完整的可观察结果片段，不能改写或去掉否定词。把没有独立预期的准备动作放在前置条件。"
     "context 中的原始需求仅作背景；不扩展到其他测试点，不重复历史场景或批内用例。"
+    "给出可复现的起始状态和操作数据；包含明确边界时写出具体取值或可生成的长度。"
+    "若要求拒绝后不变或持久化，写出重新读取并核对原值或新值的步骤。"
+    "不允许以‘符合预期’‘功能正常’代替具体结果。不要重复 context.previous 中已有的用例。"
+    "若有 result_quote，它是 source 中的结果原文。将输入、保存、回读写成一个连续操作，"
+    "expected 直接复制 result_quote，不另写‘保存成功’，不得省略‘且不保存’等并列结果。"
+    "长度数据用‘重复某个字符 N 次’描述，仅放在 action，不能将样例展开写入 expected。"
+    "前置条件仅包含开始时已知的事实，操作后才生成的链接、编号须在步骤中获取。"
+    "不保存或不写入的要求应在同一操作末尾写明重新打开并核对原值。"
 )
 
 
@@ -52,6 +68,7 @@ class _Point(Contract):
 class _Reuse(Contract):
     case_id: Text
     reason: Text
+    source: Text | None = None
 
 
 class _Revision(_Reuse):
@@ -92,7 +109,10 @@ def _request(config, key, meter, instruction, inputs, schema):
         raise ModelError("生成模型应只返回 JSON 对象，不能调用工具。")
     try:
         return schema.model_validate_json(reply.content)
-    except ValidationError:
+    except ValidationError as exc:
+        if any(e["loc"][:1] == ("revisions",) and e["loc"][-1] == "content"
+               for e in exc.errors(include_input=False)):
+            raise ModelError("模型的修订建议缺少完整用例内容，未修改历史版本。请重试生成。") from None
         fields = "questions、points、reuse、revisions" if schema is _Plan else "items、number、cases"
         raise ModelError(f"生成模型回复不符合 JSON 格式，请检查 {fields} 及用例步骤、预期。") from None
 
@@ -108,31 +128,16 @@ def _history(rows):
     return cases, [record.model_dump(exclude_none=True) for record in records]
 
 
-def _normalized(text):
-    return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
-
-
-def _scenario(case):
-    # Actions may contain case-sensitive or whitespace-sensitive test inputs.
-    return case.precondition.strip(), tuple(s.action for s in case.steps)
-
-
 def _unique(values, label):
     keys = [_normalized(value) for value in values]
     if len(keys) != len(set(keys)):
         raise ModelError(f"生成模型返回了重复的{label}，请合并相同场景。")
 
 
-_NEGATION = re.compile(r"(?:不|未|禁止|不可|不会|不得|不能|不再|无需|没有|\bnot|\bnever)\s*$", re.I)
-
-
-def _quoted(fragment, source):
-    # A literal substring can still reverse the rule by cutting off its negation.
-    return any(not _NEGATION.search(source, 0, match.start())
-               for match in re.finditer(re.escape(fragment), source))
-
-
 def _check_expectations(case, source, previous=None):
+    problems = checks(case.model_dump())
+    if problems:
+        raise ModelError(problems[0] + "，请明确预期后重新生成。")
     changed = False
     for i, step in enumerate(case.steps):
         if previous and step.expected == previous.steps[i].expected:
@@ -142,6 +147,8 @@ def _check_expectations(case, source, previous=None):
             raise ModelError("用例预期缺少对应的用户原文依据，请明确预期后再生成。")
     if not changed:
         raise ModelError("修订草稿未改变原用例预期，请复用历史用例。")
+    if joint_outcome_missing(source, case.model_dump()["steps"]):
+        raise ModelError("用例预期遗漏并列结果，请核对拒绝后的状态或不变条件。")
 
 
 def plan(config: ModelConfig, key: str, meter, *, requirement: str, answer: str, question: str,
@@ -149,13 +156,14 @@ def plan(config: ModelConfig, key: str, meter, *, requirement: str, answer: str,
     """Plan only the current question on follow-up; never apply a historical edit."""
     cases, records = _history(history)
     inputs = {"requirement": requirement, "question": question, "answer": answer,
-              "history": records, "context": context}
+              "history": records, "revisable_ids": [cid for cid, case in cases.items() if case.confirmed],
+              "context": context}
     result = _request(config, key, meter, _PLAN + (_FOLLOW_UP if question or answer else ""), inputs, _Plan)
     if not (result.questions or result.points or result.reuse or result.revisions):
         raise ModelError("生成模型未提供测试点、澄清问题或历史用例处理建议。")
     _unique(result.questions, "问题")
     _unique((p.title for p in result.points), "测试点")
-    for item in [*result.points, *result.revisions]:
+    for item in [*result.points, *result.revisions, *(r for r in result.reuse if r.source)]:
         if not _quoted(item.source, requirement) and not _quoted(item.source, answer):
             raise ModelError("测试点或修订依据必须逐字摘录需求或澄清回答原文，不能引用问题、历史或报告。")
     revised_sources = {item.source for item in result.revisions}
@@ -176,7 +184,7 @@ def plan(config: ModelConfig, key: str, meter, *, requirement: str, answer: str,
             if _scenario(item.content) != scenario:
                 raise ModelError("修订草稿改变了原用例的前置条件或操作，请核对是否为同一场景。")
             _check_expectations(item.content, item.source, record.content)
-    return result.model_dump()
+    return result.model_dump(exclude_none=True)
 
 
 def generate(config: ModelConfig, key: str, meter, *, points: list, context: dict) -> list[list[dict]]:
@@ -191,6 +199,9 @@ def generate(config: ModelConfig, key: str, meter, *, points: list, context: dic
     cases, records = _history(context.get("history", []))
     inputs = {"points": [{"number": n, **p.model_dump()} for n, p in enumerate(selected, 1)],
               "history": records, "context": {k: v for k, v in context.items() if k != "history"}}
+    for entry in inputs["points"]:
+        if hint := outcome_hint(entry["source"]):
+            entry["result_quote"] = hint
     batch = _request(config, key, meter, planning.BATCH + _BATCH, inputs, planning.Batch)
     numbered = {item.number: item.cases for item in batch.items}
     if len(numbered) != len(batch.items) or set(numbered) != set(range(1, len(selected) + 1)):
@@ -199,7 +210,7 @@ def generate(config: ModelConfig, key: str, meter, *, points: list, context: dic
     scenarios = {_scenario(row.content) for row in cases.values()}
     groups = []
     for number, point in enumerate(selected, 1):
-        group = numbered[number]
+        group = [group_readback(case) for case in numbered[number]]
         if len(group) > 3:
             raise ModelError("每个测试点只允许生成 1 到 3 条用例。")
         for case in group:

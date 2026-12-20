@@ -176,6 +176,9 @@ class CodeTests(unittest.TestCase):
         self.assertEqual([(r["id"], r["level"]) for r in ranked],
                          [("0", "direct"), ("1", "dependency"), ("3", "review")])
         self.assertEqual(gaps, [])
+        cases[0]["confirmed"] = False
+        self.assertEqual(impact.rank(changes, reached, cases, links)[1], [changes[0]["path"]])
+        cases[0]["confirmed"] = True
         links[0]["revision"] = 2
         self.assertEqual(impact.rank(changes, reached, cases, links)[1], [changes[0]["path"]])
 

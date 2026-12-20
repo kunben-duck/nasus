@@ -6,6 +6,7 @@ from typing import Literal
 
 from pydantic import Field
 
+from . import case_quality, requirement_coverage
 from .design import Case, Contract, Requirement, Text
 from .storage import Conflict, encode, insert_case, new_id, one, transition
 
@@ -64,6 +65,11 @@ def record_input(db, tid, turn, command):
     pid = one(db, "SELECT project_id FROM agent_tasks WHERE id=?", tid)[0]
     inputs = command.model_dump(exclude_none=True, include={"intent", "source_id", "design_id", "comparison"})
     inputs["requirement"] = command.message
+    inputs["origin_turn"] = turn
+    if command.document_text is not None:
+        if not command.source_id:
+            raise Conflict("文档正文缺少来源。")
+        inputs.update(requirement=command.document_text, attached_document=True)
     if command.source_id and command.design_id:
         raise Conflict("请选择一份文档或已有需求。")
     if command.source_id:
@@ -113,6 +119,15 @@ def update(db, tid, identifier, body):
 
 def delivery(db, tid):
     data = {"questions": [], "scopes": [], "drafts": [], "reuse": [], "reports": [], "change_warning": ""}
+    groups = {}
+    current = {}
+
+    def active_revision(cid):
+        if cid not in current:
+            current[cid] = db.execute("""SELECT coalesce(max(revision) FILTER (WHERE confirmed=1), max(revision))
+                                         FROM revisions WHERE case_id=?""", (cid,)).fetchone()[0]
+        return current[cid]
+
     for row in db.execute("SELECT * FROM agent_items WHERE task_id=? ORDER BY rowid", (tid,)):
         body = json.loads(row["body"])
         if row["kind"] == "warning":
@@ -121,6 +136,15 @@ def delivery(db, tid):
         if row["kind"] == "reports":
             if not db.execute("SELECT 1 FROM code_roots WHERE id=? AND active=1", (body["root_id"],)).fetchone():
                 continue
+            paths = set()
+            for case in body["recommendations"]:
+                case["outdated"] = active_revision(case["case_id"]) != case["revision"]
+                if case["confirmed"] and not case["outdated"]:
+                    paths.update(case.get("evidence_paths", []))
+            body["gaps"] = sorted(set(body["files"]) - paths)
+            if body.get("gap_policy") != 2 or any(c["outdated"] for c in body["recommendations"]):
+                body["summary"] = (f"历史报告 · {len(body['files'])} 个变更文件，"
+                                   f"{len(body['gaps'])} 个缺少当前已确认的行为匹配。请重新分析以更新建议。")
             body = {k: body[k] for k in ("report_id", "root_id", "summary", "recommendations", "gaps",
                                          "selected", "delta") if k in body}
         if row["kind"] == "drafts" and body.get("original") and body["status"] == "draft":
@@ -128,7 +152,20 @@ def delivery(db, tid):
                          body["case_id"])
             if latest["revision"] != body["revision"]:
                 body["conflict"] = json.loads(latest["content"])
+        if row["kind"] == "drafts":
+            body["issues"] = case_quality.evidence_issues(body)
+            if body["status"] == "draft" and not body.get("original"):
+                case = Case.model_validate(body["content"])
+                grouped = case_quality.group_readback(case)
+                if len(grouped.steps) != len(case.steps):
+                    body["issues"].append("写入和回读步骤重复断言同一结果，可合并后再核对")
+                    body["grouped"] = grouped.model_dump()
+        if body.get("case_id") and (row["kind"] == "reuse" or
+                                   (row["kind"] == "drafts" and body.get("status") == "confirmed")):
+            body["outdated"] = active_revision(body["case_id"]) != body.get("revision")
+        groups.setdefault(row["turn_id"], []).append((row["kind"], body))
         data[row["kind"]].append(dict(body, id=row["id"]))
+    data["coverage"] = requirement_coverage.trace(db, tid, groups)
     return data
 
 
@@ -214,6 +251,9 @@ def decide(db, task, cmd, turn):
             item.setdefault("history", []).append(item["content"])
             item["content"] = cmd.content.model_dump()
         elif action == "confirm":
+            issues = case_quality.checks(item["content"])
+            if issues:
+                raise Conflict(issues[0] + "，请先编辑草稿。")
             publish(db, task, item, origin)
             item["status"] = "confirmed"
         else:

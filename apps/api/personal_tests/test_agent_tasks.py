@@ -68,9 +68,12 @@ class TaskTests(unittest.TestCase):
         body = {"max_tokens": 50}
         with charge(self.ws, task, "controller", body) as controller:
             with charge(self.ws, task, "analyst", body) as analyst:
+                with charge(self.ws, task, "generator", body) as generator:
+                    self.assertEqual(self.detail(tid)["budget"]["reserved_calls"], 3)
+                    generator({"total_tokens": 9}, "test")
+                self.action(tid, "stop-key", "stop")
                 with self.ws.transaction(write=True) as db, self.assertRaises(AgentPause):
                     reserve(db, task, "controller", body)
-                self.action(tid, "stop-key", "stop")
                 with self.assertRaises(Conflict):
                     self.action(tid, "resume-too-soon", "resume")
                 analyst({"total_tokens": 12}, "test")
@@ -79,7 +82,7 @@ class TaskTests(unittest.TestCase):
         record = self.detail(tid)
         self.assertEqual(record["status"], "stopped")
         self.assertEqual(len(record["messages"]), 1)
-        self.assertEqual(record["budget"]["used_tokens"], 20)
+        self.assertEqual(record["budget"]["used_tokens"], 29)
         self.assertEqual(record["budget"]["reserved_calls"], 0)
         self.action(tid, "resume-key", "resume")
         self.assertEqual(self.detail(tid)["status"], "queued")
@@ -104,6 +107,19 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(self.detail(safe)["messages"][-1]["role"], "assistant")
         self.action(unknown, "retry-key", "retry")
         self.assertEqual(self.detail(unknown)["budget"]["reserved_calls"], 1)
+
+    def test_old_budget_pause_stays_idle_until_resumed(self):
+        tid = self.create()
+        with self.ws.transaction(write=True) as db:
+            store.state(db, tid, "budget", "旧额度不足")
+            recover(db)
+        current = self.detail(tid)
+        self.assertEqual(current["status"], "stopped")
+        self.assertIsNone(current["error"])
+        self.assertFalse(self.service.process_next())
+        resumed = self.action(tid, "resume-without-top-up", "resume")
+        self.assertEqual(resumed["turn_id"], current["messages"][0]["id"])
+        self.assertEqual(self.detail(tid)["status"], "queued")
 
     def test_durable_reply_can_be_replayed_without_reserving_a_second_call(self):
         tid = self.create()

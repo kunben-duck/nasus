@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from platformdirs import user_data_path
 
-from . import provider
+from . import case_search, provider
 from .design import Case, PROMPT_VERSION
 
 
@@ -118,6 +118,7 @@ def insert_case(db, point_id, content, *, number=None, reference=None, row=None)
                   VALUES(?,?,?,?,?)""", (cid, point_id, number, reference, row))
     db.execute("INSERT INTO revisions(case_id,revision,content,confirmed) VALUES(?,1,?,0)",
                (cid, content.model_dump_json()))
+    case_search.index(db, cid, 1, content.model_dump(), number)
     return cid
 
 
@@ -154,6 +155,7 @@ def enqueue(db, design_id: str, phase: str, model_id: str, inputs: dict) -> str:
 
 class Workspace:
     def __init__(self, home: Path):
+        self.model_keys = provider.ModelKeys()
         home.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.attachments = home / "attachments"
         self.attachments.mkdir(exist_ok=True, mode=0o700)
@@ -161,12 +163,12 @@ class Workspace:
         db = self.connect()
         try:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, 2, 3, 4, 5):
+            if version not in range(7):
                 raise RuntimeError("数据版本较新，请使用匹配的个人版打开。")
             db.execute("PRAGMA journal_mode=WAL")
             if version == 0:
                 db.executescript(SCHEMA)
-            if version in (1, 2, 3, 4):
+            if 0 < version < 6:
                 backup = home / f"before-v{version + 1}-{new_id()}.sqlite3"
                 with closing(sqlite3.connect(backup)) as copy:
                     db.backup(copy)
@@ -183,6 +185,10 @@ class Workspace:
             if version < 5:
                 from .agent_artifacts import SCHEMA as artifact_schema
                 db.executescript(artifact_schema)
+            if version < 6:
+                case_search.upgrade(db)
+            db.execute("""CREATE INDEX IF NOT EXISTS cases_by_number ON cases(
+                       lower(coalesce(nullif(number,''),'TC-'||substr(id,1,12))))""")
         finally:
             db.close()
 
@@ -213,6 +219,7 @@ class Workspace:
             db.execute("""INSERT INTO models(id,name,model,url,active)
                           VALUES(?,?,?,?,NOT EXISTS(SELECT 1 FROM models))""",
                        (identifier, config.name, config.model, config.url))
+        self.model_keys.remember(identifier, key)
         return identifier
 
     def activate(self, identifier):
@@ -275,6 +282,8 @@ class Workspace:
                     "saved_at": r["saved_at"], **json.loads(r["content"]),
                 })
             item["points"] = list(points.values())
+            from .requirement_coverage import design_trace
+            item["coverage"] = design_trace(item)
             return item
 
     def edit_case(self, design_id: str, case_id: str, expected: int, content: Case, confirm: bool):
@@ -288,6 +297,8 @@ class Workspace:
                 raise Conflict("该用例已在其他页面更新，请刷新后比较。")
             db.execute("INSERT INTO revisions(case_id,revision,content,confirmed) VALUES(?,?,?,?)",
                        (case_id, expected + 1, content.model_dump_json(), confirm))
+            number = one(db, "SELECT number FROM cases WHERE id=?", case_id)[0]
+            case_search.index(db, case_id, expected + 1, content.model_dump(), number)
             remaining = db.execute("""
                 SELECT 1 FROM cases c JOIN points p ON p.id=c.point_id WHERE p.design_id=? AND
                 (SELECT confirmed FROM revisions WHERE case_id=c.id ORDER BY revision DESC LIMIT 1)=0 LIMIT 1

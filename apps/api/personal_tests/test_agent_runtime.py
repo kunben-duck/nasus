@@ -92,7 +92,7 @@ class RuntimeTests(unittest.TestCase):
 
     def turn(self, prompt="private-question", turn_id="t1", task_id="project", **overrides):
         args = dict(task_id=task_id, turn_id=turn_id, prompt=prompt, checkpoint_path=self.path,
-                    models=self.models, keys=self.keys, tools=self.tools, meter=self.meter,
+                    models=self.models, resolve_key=self.keys.__getitem__, tools=self.tools, meter=self.meter,
                     emit=lambda kind, text: self.events.append((kind, text)))
         return agent_runtime.run_turn(**(args | overrides))
 

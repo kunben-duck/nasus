@@ -16,12 +16,9 @@
   -webkit-box-orient:vertical; overflow:hidden; line-height:1.45 }
 .taskPanel header [data-status] { padding:4px 10px; background:var(--fill); border-radius:10px }
 .taskPanel header [data-status="ready"] { color:var(--blue); background:var(--selected) }
-.taskUsage,.budgetFields { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px }
+.taskUsage { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px }
 .taskUsage { margin:20px 0; font-size:13px; font-variant-numeric:tabular-nums }
-.taskUsage > div > div { display:flex; flex-wrap:wrap; gap:0 8px; justify-content:space-between }
-.taskUsage progress { display:block; width:100%; height:6px; margin-top:5px; accent-color:var(--blue) }
-.taskLimits { margin-top:12px; padding:12px 5px 0 }
-.taskLimits input { resize:none }
+.taskUsage > div { display:flex; flex-wrap:wrap; gap:0 8px; justify-content:space-between }
 .taskEvents { border-bottom:1px solid var(--line); margin-bottom:18px }
 .taskEvents summary { white-space:nowrap; text-overflow:ellipsis; overflow:hidden }
 .taskEvents p { display:flex; flex-wrap:wrap; gap:4px 20px }
@@ -58,6 +55,22 @@
 .codePanel.taskComparison { width:min(640px,94vw); max-height:90dvh; overflow:auto; overflow-wrap:anywhere }
 .taskComparison .compare { margin-bottom:0 }
 .taskComparison footer { flex-wrap:wrap }
+.taskEvidence { margin:14px auto; padding:14px 18px; border-radius:16px; background:var(--raised); border:1px solid var(--line);
+  line-height:1.65; text-align:left; overflow-wrap:anywhere; font-size:14px }
+.taskEvidence summary { color:var(--ink); cursor:pointer }
+.taskEvidence p,.taskEvidence small { color:var(--muted); font-size:13px; margin:8px 0 }
+.taskEvidence label { display:flex; align-items:center; gap:6px; margin:8px 0; font-size:13px }
+.taskEvidence input[type=checkbox] { width:16px; height:16px; accent-color:var(--blue) }
+.taskEvidence input[type=search] { width:100%; padding:10px 12px; background:var(--panel); border:1px solid var(--line);
+  margin-top:12px; border-radius:10px; color:var(--ink) }
+.traceRule,.historyHits details { border-top:1px solid var(--line); padding:10px 0 }
+.traceRule { display:grid; grid-template-columns:5em 1fr; gap:10px }
+.traceRule small { display:block; margin:3px 0 }
+.traceRule strong { font-size:13px; font-weight:500; color:var(--blue) }
+.traceRule [data-state=missing],.traceRule [data-state=review] { color:var(--warn) }
+.traceRule button { display:block; margin-top:6px; background:var(--fill); color:var(--blue); font-size:13px; padding:5px 10px }
+.historyHits { max-height:360px; overflow:auto }
+.historyHits a { color:var(--blue) }
 .taskDelivery { margin:12px 0 22px; border:1px solid var(--line); border-radius:20px; padding:18px 22px; background:var(--raised) }
 .taskDelivery h2 { font-size:17px }
 .taskDelivery h3 { font-size:15px }
@@ -109,7 +122,6 @@
 .roleSettings h3 { font-size:16px }
 .roleSettings select { width:100%; display:block; margin-top:5px; padding:9px; color:var(--ink); font-size:14px;
   background:var(--panel); border-radius:10px; border:1px solid var(--line); cursor:pointer }
-.roleSettings .budgetFields label { margin:0 }
 .roleSettings input { resize:none }
 @media (max-width:540px) {
   .taskInputs .taskDesign { flex-basis:110px }
@@ -123,8 +135,8 @@
   .taskInputs .fileChip { width:100% }
   .taskStart.start { margin-top:7vh }
   .taskStart h1 { font-size:24px }
-  .taskUsage,.budgetFields { gap:10px }
-  .taskUsage > div > div { display:grid }
+  .taskUsage { gap:10px }
+  .taskUsage > div { display:grid }
   .taskPanel.detail h1 { font-size:19px }
   .taskComposer footer .provider { width:100%; justify-content:flex-start }
   .taskComposer .primary { margin-left:auto }

@@ -195,6 +195,11 @@ class CodeService:
             current = {c["id"]: c["revision"] for c in idx.case_list(db, root["project_id"])}
             for c in data.get("recommendations", []):
                 c["outdated"] = current.get(c["id"]) != c["revision"]
+            if "changes" in data:
+                # Old snapshots remain immutable. Never credit obsolete or draft evidence.
+                accepted = {path for c in data["recommendations"] if c["confirmed"] and not c["outdated"]
+                            for path in c.get("evidence_paths", [c["path"]] if c["level"] == "direct" else [])}
+                data["gaps"] = sorted({c["path"] for c in data["changes"]} - accepted)
             jobs = [dict(r) for r in db.execute("""SELECT * FROM code_advice
                         WHERE report_id=? ORDER BY rowid DESC""", (rid,))]
             for job in jobs:
@@ -266,7 +271,7 @@ class CodeService:
                 return
             with self.ws.transaction() as db:
                 one(db, "SELECT id FROM models WHERE id=? AND active=1", job["model_id"])
-            key = provider.read_key(job["model_id"])
+            key = self.ws.model_keys.get(job["model_id"])
             if self.stop.is_set():
                 return
             payload = impact.context(binding, json.loads(report["body"]))

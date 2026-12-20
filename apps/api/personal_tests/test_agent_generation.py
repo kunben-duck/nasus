@@ -114,6 +114,7 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(self.history[1]["content"], case(expected="显示已提交"))
         data = json.loads(self.requests[0]["messages"][1]["content"])
         self.assertEqual([c["case_id"] for c in data["history"]], ["a", "b"])
+        self.assertEqual(data["revisable_ids"], ["b"])
         self.assertTrue(data["history"][1]["confirmed"])
         self.assertEqual(data["history"][1]["revision"], 3)
 
@@ -143,6 +144,42 @@ class GeneratorTests(unittest.TestCase):
         with self.assertRaisesRegex(provider.ModelError, "原文"):
             self.plan(proposal(revisions=[REVISION | {"source": "报告显示成功"}]),
                       history=self.history, context={"report": "报告显示成功"})
+
+    def test_review_flags_future_preconditions_and_skipped_verification(self):
+        from apps.api.app.personal.case_quality import review_issues
+        data = case(action="保存后打开新链接", expected="显示新标题")
+        data["precondition"] = "已获得该文章的新链接"
+        self.assertIn("前置条件", review_issues(data)[0])
+        data["precondition"] = "已获得该文章的原链接"
+        self.assertEqual(review_issues(data), [])
+        self.assertIn("回读", review_issues(case(expected="提示过长且不保存"))[0])
+        self.assertEqual(review_issues(case(action="保存并重新打开详情", expected="提示过长且不保存")), [])
+
+    def test_incomplete_revision_not_published_as_reuse(self):
+        with self.assertRaisesRegex(provider.ModelError, "缺少完整用例内容"):
+            self.plan(proposal(revisions=[REUSE]), history=self.history)
+
+    def test_boundary_rejection_requires_both_message_and_no_write(self):
+        rule = "标题设置为 81 个汉字并保存后，提示超长且不保存。"
+        with self.assertRaisesRegex(provider.ModelError, "遗漏并列"):
+            self.generate([item(1, case(expected="提示超长"))], [SAVE | {"source": rule}])
+        data = json.loads(self.requests[0]["messages"][1]["content"])
+        self.assertEqual(data["points"][0]["result_quote"], "提示超长且不保存")
+        correct = case(expected="提示超长且不保存")
+        self.assertEqual(self.generate([item(1, correct)], [SAVE | {"source": rule}]), [[correct]])
+
+    def test_group_write_with_delayed_readback(self):
+        expected = "刷新后显示新标题"
+        content = case(action="修改标题并保存", expected=expected)
+        content["steps"].append({"action": "刷新页面", "expected": expected})
+        result = self.generate([item(1, content)], [SAVE | {"source": expected}])
+        self.assertEqual(result[0][0]["steps"], [{"action": "修改标题并保存；刷新页面", "expected": expected}])
+        content["steps"][1]["action"] = "通过保存后返回的新链接刷新详情页"
+        result = self.generate([item(1, content)], [SAVE | {"source": expected}])
+        self.assertEqual(len(result[0][0]["steps"]), 1)
+        content["steps"][1]["action"] = "刷新页面并再次保存"
+        result = self.generate([item(1, content)], [SAVE | {"source": expected}])
+        self.assertEqual(len(result[0][0]["steps"]), 2)
 
     def test_cannot_remove_a_negation_from_either_source_or_expected(self):
         source = "点击保存后不发送通知"

@@ -4,7 +4,9 @@ from __future__ import annotations
 import ipaddress
 import json
 import socket
+from concurrent.futures import Future
 from dataclasses import dataclass
+from threading import Lock
 from urllib.parse import urlsplit
 
 import httpx
@@ -90,6 +92,48 @@ def read_key(reference: str) -> str:
     if not key:
         raise ModelError("无法读取模型密钥，请检查系统凭据库。")
     return key
+
+
+class ModelKeys:
+    """One in-memory key per immutable model ID for this workspace's lifetime."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._keys: dict[str, Future[str]] = {}
+
+    def remember(self, reference: str, key: str) -> None:
+        loaded = Future()
+        loaded.set_result(key)
+        with self._lock:
+            self._keys[reference] = loaded
+
+    def loaded(self, reference: str) -> bool:
+        with self._lock:
+            entry = self._keys.get(reference)
+            return entry is not None and entry.done()
+
+    def get(self, reference: str) -> str:
+        # Share the first OS read (including a denial) between concurrent tasks.
+        # Never hold the lock while a native prompt is waiting for the user.
+        with self._lock:
+            entry = self._keys.get(reference)
+            first = entry is None
+            if first:
+                entry = self._keys[reference] = Future()
+        if first:
+            try:
+                entry.set_result(read_key(reference))
+            except BaseException as exc:
+                entry.set_exception(exc)
+                with self._lock:
+                    if self._keys.get(reference) is entry:
+                        del self._keys[reference]
+                raise
+        return entry.result()
+
+    def clear(self) -> None:
+        with self._lock:
+            self._keys.clear()
 
 
 def request(config: ModelConfig, key: str, instruction: str, data: dict, limit: int) -> Reply:

@@ -41,14 +41,14 @@ async function checkTasks(api, headers, projectId) {
   const settings = await roles.json()
   for (const role of ['controller', 'analyst', 'generator']) assert.equal(settings[role], null)
   if (projectId) {
-    assert.equal(settings.max_calls, 7)
+    assert.ok(!("max_calls" in settings) && !("max_tokens" in settings))
     const tasks = await fetch(api + 'projects/' + projectId + '/tasks', { headers })
     assert.equal(tasks.status, 200)
     assert.deepEqual(await tasks.json(), [])
     return
   }
   const updated = await fetch(api + 'model-roles', { method: 'PUT', headers,
-    body: JSON.stringify({ controller: null, analyst: null, generator: null, max_calls: 7, max_tokens: 9000 }) })
+    body: JSON.stringify({ controller: null, analyst: null, generator: null }) })
   assert.equal(updated.status, 200)
   const blocked = await fetch(api + 'tasks', { method: 'POST',
     headers: { ...headers, 'Idempotency-Key': 'offline-no-model' },
@@ -72,6 +72,17 @@ async function checkFiles(api, headers) {
   })
   assert.equal(imported.status, 201)
   const { id } = await imported.json()
+  const space = await (await fetch(api + 'workspace', { headers })).json()
+  const project = space.designs.find(row => row.id === id).project_id
+  for (const term of ['A', '重置', '全部']) {
+    const response = await fetch(api + 'projects/' + project + '/case-search?q=' + encodeURIComponent(term), { headers })
+    assert.equal(response.status, 200)
+    const hits = await response.json()
+    assert.equal(hits.length, 1)
+    assert.equal(hits[0].design_id, id)
+    assert.equal(hits[0].confirmed, false)
+    assert.deepEqual(hits[0].content.steps, csv.examples[0].steps)
+  }
   const workbook = await fetch(api + 'designs/' + id + '/exports/cases.xlsx?revision=1', { headers })
   assert.equal(workbook.status, 200)
   const preview = await upload('cases.xlsx', await workbook.arrayBuffer())
@@ -136,4 +147,4 @@ async function check(id) {
 const id = await check()
 assert.ok(id)
 await check(id)
-console.log('Packaged dependencies, tasks, model roles, startup, second launch, offline save, reopen, Markdown, CSV & Excel passed:', home)
+console.log('Packaged dependencies, tasks, model roles, startup, second launch, offline save, reopen, Markdown, CSV, history & Excel passed:', home)

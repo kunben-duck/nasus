@@ -56,6 +56,7 @@ def create_app(workspace: Workspace, web: Path, origin: str):
                 agents.close()
             code.close()
             flow.close()
+            workspace.model_keys.clear()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.include_router(code_router(code))
@@ -72,7 +73,7 @@ def create_app(workspace: Workspace, web: Path, origin: str):
             return JSONResponse({"message": "应用已重启，请刷新页面。"}, status_code=403)
         if (not agent_enabled and request.method != "GET"
                 and "tasks" in request.url.path.split("/")):
-            return JSONResponse({"message": "Agent 已停用，请改用新需求，或启用后重启。"}, 409)
+            return JSONResponse({"message": "Agent 已停用，请启用后重启以继续对话。"}, 409)
         response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
         response.headers["Referrer-Policy"] = "no-referrer"
@@ -142,6 +143,8 @@ def create_app(workspace: Workspace, web: Path, origin: str):
 
     @app.post("/local/v1/designs", status_code=202)
     def start(command: Start, key: CommandKey):
+        if command.model_id is not None:
+            raise Conflict("独立需求生成已停用，请在主控对话中发送需求。")
         return flow.dispatch(key, command)
 
     @app.get("/local/v1/designs/{identifier}")
@@ -150,6 +153,8 @@ def create_app(workspace: Workspace, web: Path, origin: str):
 
     @app.post("/local/v1/designs/{identifier}/actions", status_code=202)
     def action(identifier: str, command: Action, key: CommandKey):
+        if command.action not in ("cancel", "save_scope", "revise_scope"):
+            raise Conflict("请将这条历史需求带入主控对话后继续。")
         return flow.dispatch(key, command, identifier)
 
     @app.post("/local/v1/designs/{identifier}/cases/{case_id}/revisions", status_code=201)

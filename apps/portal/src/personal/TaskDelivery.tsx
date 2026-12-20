@@ -9,17 +9,12 @@ type Controls = {
 }
 const priorities = { must: '必测', should: '建议测', verify: '待核实' }
 
-function Question({ item, disabled, submit, setDirty }: Controls & { item: Delivery['questions'][number] }) {
-  const [answer, setAnswer] = useState('')
-  return <section className="deliveryItem">
-    <h3>{item.text}</h3>
-    {item.answer ? <p className="answer">{item.answer}</p> : <fieldset disabled={disabled}>
-      <textarea rows={2} aria-label={'回答：' + item.text} placeholder="补充业务规则与预期…" maxLength={16000}
-        value={answer} onChange={e => { setAnswer(e.target.value); setDirty(!!e.target.value) }} />
-      <footer><button className="primary" disabled={!answer.trim()} onClick={async () => {
-        if (await submit({ action: 'answer', target: item.id, answer: answer.trim() })) setDirty(false)
-      }}>提交回答并继续</button></footer>
-    </fieldset>}
+function Question({ item, disabled, reply }: {
+  item: Delivery['questions'][number]; disabled: boolean; reply: (text: string) => void
+}) {
+  return <section className="deliveryItem"><h3>{item.text}</h3>
+    {item.answer ? <p className="answer">{item.answer}</p> :
+      <button disabled={disabled} onClick={() => reply(item.text)}>在对话中回复</button>}
   </section>
 }
 
@@ -76,9 +71,10 @@ function Regression({ report, project, disabled, submit, setDirty }: Controls & 
       <div className="regressionList">
         {report.recommendations.map(c => <div className="regressionRow" key={c.case_id}>
           <label>
-            <input type="checkbox" checked={selected.includes(c.case_id)} onChange={e => toggle(c.case_id, e.target.checked)} />
+            <input type="checkbox" checked={selected.includes(c.case_id)} disabled={c.outdated && !selected.includes(c.case_id)}
+              onChange={e => toggle(c.case_id, e.target.checked)} />
             <span><strong data-priority={c.priority}>{priorities[c.priority]}</strong> {c.number && c.number + ' · '}{c.title} · v{c.revision}
-              {c.confirmed === false && ' · 未确认'}
+              {c.confirmed === false && ' · 未确认'}{c.outdated && ' · 历史版本，请重新分析'}
               <small>{c.reason}</small>{c.paths.map(path => <code key={path}>{path}</code>)}</span>
           </label>
           {c.design_id && <a href={caseLink(c.design_id, c.case_id)} aria-label={'查看用例 ' + (c.number || c.title)}>查看用例</a>}
@@ -96,14 +92,14 @@ function Regression({ report, project, disabled, submit, setDirty }: Controls & 
     </fieldset> : <p className="muted">未匹配到历史用例，不代表无需回归。</p>}
     {!!report.gaps.length && <details open>
       <summary>潜在覆盖缺口 · {report.gaps.length} 项待核实</summary>
-      <p className="muted">以下路径缺少明确的用例关联，不代表一定漏测。请核对已有用例后再决定是否补测。</p>
+      <p className="muted">这些文件还没有已确认用例的直接行为依据。历史匹配或间接关联只能作为回归建议，不代表已经测过。</p>
       <ul>{report.gaps.map((gap, i) => <li key={i}>{gap}</li>)}</ul>
     </details>}
   </section>
 }
 
-export function TaskDelivery({ delivery, designs, project, status, disabled, submit, setDirty }: Controls & {
-  delivery: Delivery; designs: Summary[]; project: string; status: TaskStatus
+export function TaskDelivery({ delivery, designs, project, status, disabled, submit, setDirty, reply }: Controls & {
+  delivery: Delivery; designs: Summary[]; project: string; status: TaskStatus; reply: (text: string) => void
 }) {
   const edited = useRef(new Set<string>())
   const { questions, scopes, drafts, reuse, reports, change_warning: warning } = delivery
@@ -128,14 +124,15 @@ export function TaskDelivery({ delivery, designs, project, status, disabled, sub
       <button disabled={disabled || !canContinue} onClick={() => void submit({ action: 'accept_change', target: 'change' })}>
         确认变化并重新分析</button>
     </div>}
-    {questions.map(q => <Question key={q.id} item={q} {...controls(q.id, true)} />)}
+    {questions.map(q => <Question key={q.id} item={q} reply={reply} disabled={disabled} />)}
     {scopes.map(s => <Scope key={s.id} item={s} {...controls(s.id, true)} />)}
     {[...latestReports.values()].map(r => <Regression key={r.report_id} report={r} project={project} {...controls(r.report_id)} />)}
     {!!reuse.length && <details open>
-      <summary>可复用历史用例 · {reuse.length} 条</summary>
+      <summary>历史用例建议 · {reuse.length} 条</summary>
       {reuse.map((c, i) => <p key={c.case_id + ':' + i}>
         {c.design_id ? <a href={caseLink(c.design_id, c.case_id)}>{c.title}</a> : <strong title={c.case_id}>{c.title}</strong>}
-        {c.revision && ' · v' + c.revision}{c.confirmed === false && ' · 未确认'} · {c.reason}
+        {c.revision && ' · v' + c.revision}{c.confirmed === false && ' · 未确认'}{c.outdated && ' · 修订已变更'} · {c.reason}
+        {c.source && <small> · 依据：{c.source}</small>}
       </p>)}
     </details>}
     {!!drafts.length && <TaskDrafts drafts={drafts} designs={designs} {...controls('drafts')} />}

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from openpyxl import load_workbook
 
-from apps.api.app.personal import agent_cases, code_index
+from apps.api.app.personal import agent_cases, case_search, code_index
 from apps.api.app.personal.agent_tools import make_tools
 from apps.api.app.personal.design import Case
 from apps.api.app.personal.documents import preview
@@ -37,6 +37,41 @@ class AgentCasesTests(unittest.TestCase):
 
     def approve(self):
         self.ws.edit_case("main", self.cid, 1, sample("支付", "扫码", "余额扣减"), True)
+
+    def test_step_search_in_large_project_and_exact_number(self):
+        with self.ws.transaction(write=True) as db:
+            old = sample("文章编辑", "填写 Summer Notes 并保存", "回读显示修改后的标题")
+            old.precondition = "设置繁体语言"
+            cid = insert_case(db, "main", old, number="RW-ARTICLE-01")
+            short = insert_case(db, "main", sample("文章编辑"), number="A")
+            db.execute("UPDATE revisions SET confirmed=1 WHERE case_id=?", (cid,))
+            for i in range(2000):
+                insert_case(db, "main", sample(f"文章编辑 {i}", "点击保存", "标题未变"), number="RW-" + str(i))
+            insert_case(db, "other", old, number="RW-ARTICLE-01")
+            insert_case(db, "busy", old, number="RW-ARTICLE-01")
+            for query in ["繁体语言", "Summer Notes", "回读显示修改后的标题", "rw-article-01"]:
+                self.assertEqual(case_search.ranked(db, self.project, query, limit=1)[0]["case_id"], cid)
+            self.assertEqual(case_search.ranked(db, self.project, "A")[0]["case_id"], short)
+            self.assertEqual([r["case_id"] for r in case_search.ranked(db, self.project, "文章编辑 Summer Notes")], [cid])
+            self.assertEqual([r["case_id"] for r in case_search.ranked(db, self.project, "rw-article-01")], [cid])
+            self.assertEqual([x["case_id"] for x in agent_cases.history(db, self.project, "Summer Notes")], [cid])
+            self.assertFalse(case_search.ranked(db, self.project, "找不到的字段"))
+
+    def test_migrate_v5_and_rollback_index(self):
+        self.approve()
+        with self.ws.transaction(write=True) as db:
+            db.execute("DROP TABLE case_terms")
+            db.execute("PRAGMA user_version=5")
+        ws = Workspace(self.ws.path.parent)
+        self.assertEqual(len(list(ws.path.parent.glob("before-v6-*.sqlite3"))), 1)
+        with self.assertRaisesRegex(Conflict, "rollback"):
+            with ws.transaction(write=True) as db:
+                insert_case(db, "main", sample("不得留下索引"))
+                raise Conflict("rollback")
+        with ws.transaction() as db:
+            self.assertEqual(case_search.ranked(db, self.project, "余额扣减")[0]["revision"], 2)
+            self.assertFalse(case_search.ranked(db, self.project, "初始草稿"))
+            self.assertFalse(db.execute("SELECT 1 FROM case_terms WHERE term='留下'").fetchone())
 
     def test_effective_version_across_regression_tools_and_history(self):
         self.approve()

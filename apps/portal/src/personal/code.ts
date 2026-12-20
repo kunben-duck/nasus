@@ -1,5 +1,3 @@
-import type { Model } from './api'
-
 export type Mode = 'branch' | 'commit' | 'workspace' | 'snapshot'
 export const modes: Record<Mode, string> = { workspace: '工作区', branch: '分支', commit: '提交', snapshot: '目录快照' }
 export const states: Record<string, string> = {
@@ -43,8 +41,8 @@ export type Report = {
     served: string; usage: { total_tokens?: number }; elapsed?: number }[]
 }
 export type PanelProps = {
-  project: string; model?: Model; refresh: () => Promise<void>; draft: (text: string) => void
-  onReport: (comparison: { root_id: string; report_id: string }) => void
+  project: string; refresh: () => Promise<void>
+  onReport: (comparison: { root_id: string; report_id: string }, text?: string) => void
 }
 export function codeURL(project: string, root = '', report = '') {
   return '#code/' + [encodeURIComponent(project), root, report].join('/')

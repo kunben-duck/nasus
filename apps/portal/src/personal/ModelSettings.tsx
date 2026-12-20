@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, errorText, type Model } from './api'
-import { maxBudget, roleLabels, roles, type Capability, type ModelRoles, type RoleProps } from './tasks'
+import { roleLabels, roles, type Capability, type ModelRoles, type RoleProps } from './tasks'
 
 type Props = RoleProps & { saved: (value: ModelRoles) => void; refresh: () => Promise<void>; close: () => void }
 
@@ -42,12 +42,11 @@ export function ModelSettings({ models, config, saved, roleError, reloadRoles, r
     void perform(async () => {
       const next = await api<ModelRoles>('model-roles', {
         controller: data.get('controller') || null, analyst: data.get('analyst') || null,
-        generator: data.get('generator') || null, max_calls: Number(data.get('max_calls')),
-        max_tokens: Number(data.get('max_tokens')),
+        generator: data.get('generator') || null,
       }, crypto.randomUUID(), 'PUT')
       saved(next)
       await refresh()
-      setNotice('模型角色与默认预算已保存。')
+      setNotice('模型角色已保存。')
     })
   }
 
@@ -73,7 +72,7 @@ export function ModelSettings({ models, config, saved, roleError, reloadRoles, r
       <label>外部模型 URL<input name="url" type="url" placeholder="https://api.example.com/v1" required /></label>
       <label>模型名称<input name="model" required /></label>
       <label>API Key<input name="api_key" autoComplete="new-password" type="password" required /></label>
-      <p className="muted">支持 OpenAI 兼容的 HTTPS 接口。将发送一次 JSON 测试请求，成功后密钥保存在系统凭据库。</p>
+      <p className="muted">支持 OpenAI 兼容的 HTTPS 接口。连接测试成功后，密钥存入系统凭据库。本次运行期间，同一模型无需重复授权。</p>
       <footer>
         <button type="button" disabled={busy} onClick={() => { setAdding(false); setError('') }}>返回</button>
         <button className="primary" disabled={busy}>{busy ? '正在测试…' : '测试并保存'}</button>
@@ -103,7 +102,7 @@ export function ModelSettings({ models, config, saved, roleError, reloadRoles, r
         e.preventDefault()
         saveRoles(e.currentTarget)
       }}>
-        <h3>模型角色与任务预算</h3>
+        <h3>模型角色</h3>
         <p className="muted">新 Agent 任务的主控和分析模型需通过工具调用测试。生成模型用于用例设计。修改设置不会更换已有 Agent 任务的模型。</p>
         <fieldset disabled={busy}>
           {roles.map(role => <label key={role}>{roleLabels[role]}模型
@@ -112,15 +111,9 @@ export function ModelSettings({ models, config, saved, roleError, reloadRoles, r
               {models.map(m => <option key={m.id} value={m.id}>{m.name} · {m.model}</option>)}
             </select>
           </label>)}
-          <div className="budgetFields">
-            <label>默认调用次数<input name="max_calls" type="number" required min={1} max={maxBudget.max_calls}
-              defaultValue={config.max_calls} /></label>
-            <label>默认 Token 上限<input name="max_tokens" type="number" required min={1000} max={maxBudget.max_tokens}
-              defaultValue={config.max_tokens} /></label>
-          </div>
         </fieldset>
         <footer>{notice && <span className="good" role="status">{notice}</span>}
-          <button className="primary" disabled={busy}>保存角色与预算</button></footer>
+          <button className="primary" disabled={busy}>保存模型角色</button></footer>
       </form>}
     </>}
     {error && <p className="error" role="alert">{error}</p>}

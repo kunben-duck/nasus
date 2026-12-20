@@ -5,6 +5,7 @@ import json
 
 from pydantic import Field
 
+from .case_quality import check_batch, group_readback
 from .design import Case, Contract, GENERATE, REVIEW, Text
 from .storage import Conflict, encode, enqueue, insert_case, new_id, one, transition
 
@@ -113,17 +114,16 @@ def receive_outline(db, job):
 def receive_batch(db, job):
     batch = Batch.model_validate_json(job["reply"])
     expected = json.loads(job["input"])["points"]
-    by_number = {x.number: x.cases for x in batch.items}
+    by_number = {x.number: [group_readback(c) for c in x.cases] for x in batch.items}
     if len(by_number) != len(batch.items) or sorted(by_number) != [p["number"] for p in expected]:
         raise ValueError("回复未对应本批次编号")
     item = one(db, "SELECT scope FROM designs WHERE id=?", job["design_id"])
     included = [p for p in json.loads(item["scope"]) if p["included"]]
-    titles = [c.title for x in batch.items for c in x.cases]
-    previous = db.execute("""SELECT json_extract(r.content, '$.title') FROM revisions r
+    previous = db.execute("""SELECT r.content FROM revisions r
                              JOIN cases c ON c.id=r.case_id JOIN points p ON p.id=c.point_id
                              WHERE p.design_id=? AND r.revision=1""", (job["design_id"],))
-    if len(titles) != len(set(titles)) or set(titles).intersection(row[0] for row in previous):
-        raise ValueError("重复用例")
+    check_batch((c for group in by_number.values() for c in group),
+                [Case.model_validate_json(row[0]) for row in previous])
     for number in sorted(by_number):
         point = included[number - 1]
         pid = new_id()

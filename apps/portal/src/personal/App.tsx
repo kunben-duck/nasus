@@ -1,13 +1,12 @@
 import { useEffect, useEffectEvent, useRef, useState } from 'react'
-import { ChatPromptInput } from '../shared/ui/chat-composer/ChatPromptInput'
-import { api, download, errorText, pending, statusLabels, type Design, type Workspace, type Status, type Scope } from './api'
+import { api, download, errorText, pending, statusLabels, type Design, type Workspace, type Status } from './api'
 import { Cases } from './Cases'
 import { ModelSettings } from './ModelSettings'
 import { FileImport, type DocumentSource } from './FileImport'
-import { ScopeEditor } from './ScopeEditor'
 import { CodePanel } from './CodePanel'
 import { codeURL } from './code'
 import { TaskPanel } from './TaskPanel'
+import { CaseSearch, Coverage } from './TaskEvidence'
 import {
   defaultTaskOptions, taskLabels, taskPending, type Comparison, type ModelRoles, type TaskCommand, type TaskDetail, type TaskOptions,
 } from './tasks'
@@ -27,12 +26,11 @@ function titleOf(text: string) {
   const first = text.split('\n', 1)[0].trim().replace(/^#+\s+/, '')
   return first.length > 64 ? first.slice(0, 64) + '…' : first
 }
-const examples = ['支持修改文章', '购物车中可以修改商品数量', '订单列表按时间筛选']
 
 export function App() {
   const [space, setSpace] = useState(empty)
   const [design, setDesign] = useState<Design>()
-  const [taskPath, setTaskPath] = useState(() => taskRoute(location.hash.slice(1)))
+  const [taskPath, setTaskPath] = useState(() => taskRoute(location.hash.slice(1) || 'task'))
   const [task, setTask] = useState<TaskDetail>()
   const [taskOptions, setTaskOptions] = useState(defaultTaskOptions)
   const [roleConfig, setRoleConfig] = useState<ModelRoles>()
@@ -47,18 +45,12 @@ export function App() {
   const [busy, setBusy] = useState(false)
   const [editing, setEditing] = useState(false)
   const [scopeDirty, setScopeDirty] = useState(false)
-  const [staged, setStaged] = useState(false)
   const [importing, setImporting] = useState(false)
   const [source, setSource] = useState<DocumentSource>()
   const [collapsed, setCollapsed] = useState(window.innerWidth < 800)
   const [error, setError] = useState('')
-  const command = useRef<{ input: string; key: string } | null>(null)
   const taskCommands = useRef(new Map<string, { input: string; key: string }>())
-  const active = space.models.find(m => m.active)
-  const generator = space.models.find(m => m.id === space.generator_id) ?? active
   const last = design?.jobs.at(-1)
-  const waiting = design?.status === 'waiting'
-  const model = waiting ? space.models.find(m => m.id === last?.model_id) : generator
   const sending = pending(design?.status)
   const drafts = useRef(new Map<string, { prompt: string; source?: DocumentSource; options?: TaskOptions }>())
 
@@ -69,8 +61,6 @@ export function App() {
   const taskProjectId = task?.project_id ?? space.projects.find(p => p.name === project.trim())?.id
   const currentDraft = draftKey(taskPath || design?.id || '', project)
   const requestId = useRef(0)
-  const firstVisit = useRef(!location.hash)
-  const [notice, setNotice] = useState('')
   const selectedCount = design?.scope.filter(p => p.included).length ?? 0
   const partial = !!design?.points.length && !['ready', 'confirmed'].includes(design.status)
 
@@ -94,6 +84,7 @@ export function App() {
 
   async function refresh() {
     const request = ++requestId.current
+    if (!location.hash) history.replaceState(null, '', '#task')
     const id = location.hash.slice(1)
     const current = () => id === location.hash.slice(1) && request === requestId.current
     try {
@@ -101,14 +92,6 @@ export function App() {
       if (!current()) return
       result.tasks ??= []
       setSpace(result)
-      const openAgent = firstVisit.current && !id && result.agent_ready && result.agent_enabled
-      firstVisit.current = false
-      if (openAgent) {
-        history.replaceState(null, '', '#task')
-        setTaskPath('task')
-        setOpening(false)
-        return
-      }
       const [designId] = id.split('/case/')
       const found = result.designs.find(d => d.id === designId)
       const detail = found ? await api<Design>('designs/' + found.id) : undefined
@@ -150,15 +133,14 @@ export function App() {
     return () => { stopped = true; window.clearTimeout(timer) }
   }, [hasJobs, busy, opening])
 
-  async function navigate(id = '', nextProject?: string, prefill?: string, comparison?: Comparison) {
-    if (busy || (id && (design?.id === id || taskPath === id) && !loadError && !opening)) {
+  async function navigate(id = 'task', nextProject?: string, prefill?: string, comparison?: Comparison, designId?: string) {
+    if (busy || (id && (design?.id === id || taskPath === id) && (!nextProject || nextProject === project) && !prefill && !comparison && !designId && !loadError && !opening)) {
       if (window.innerWidth < 800) setCollapsed(true)
       return
     }
     if ((editing || scopeDirty) && !window.confirm('尚有未保存的修改，确定放弃本次编辑吗？')) return
     setEditing(false)
     setScopeDirty(false)
-    setNotice('')
     setError('')
     setLoadError('')
     if (!codeProject && !opening) drafts.current.set(currentDraft, {
@@ -171,11 +153,11 @@ export function App() {
     setCodeProject('')
     setOpening(true)
     const previous = drafts.current.get(draftKey(id, nextProject ?? project))
-    const restore = id === 'task' && !!previous?.prompt
+    const restore = !prefill && !designId && !!previous?.prompt
     const options = previous?.options ?? defaultTaskOptions
-    setPrompt(restore ? previous.prompt : prefill ?? previous?.prompt ?? '')
-    setTaskOptions(comparison ? { ...options, comparison } : options)
-    setSource(restore || !prefill ? previous?.source : id === 'task' ? source : undefined)
+    setPrompt(designId ? (prefill ?? '') : restore ? previous.prompt : prefill ?? previous?.prompt ?? '')
+    setTaskOptions(designId || comparison ? { ...defaultTaskOptions, design_id: designId, comparison } : options)
+    setSource(!designId && !prefill ? previous?.source : undefined)
     if (nextProject) setProject(nextProject)
     if (window.innerWidth < 800) setCollapsed(true)
     await reload()
@@ -186,7 +168,7 @@ export function App() {
     if (event.newURL !== location.href || (!taskPath && !taskRoute(path))) return
     // Restore the old address first in case the current edit prevents navigation.
     history.replaceState(null, '', event.oldURL)
-    void navigate(path)
+    void navigate(path || 'task')
   })
   useEffect(() => {
     window.addEventListener('hashchange', followTaskLink)
@@ -243,34 +225,13 @@ export function App() {
     }
   }
 
-  async function run(action: 'send' | 'save' | 'retry' | 'cancel' | 'start' | 'save_scope' | 'confirm_scope' | 'revise_scope' = 'send', points?: Scope[]) {
-    if (busy || taskPath || ((!design || waiting) && !prompt.trim())) return
-    if (!['save', 'save_scope', 'revise_scope', 'cancel'].includes(action) && !model) { setSettings(true); return }
-    if (action === 'retry' && !window.confirm('这会向当前模型重新发送本步请求，可能产生新的费用。继续吗？')) return
+  async function stopLegacyJob() {
+    if (!design || busy) return
     setBusy(true)
-    setNotice('')
-    setError('')
-    const target = design ? 'designs/' + design.id + '/actions' : 'designs'
-    const body = design ? {
-      revision: design.revision, action: action === 'send' ? 'answer' : action,
-      answer: waiting ? prompt : undefined, model_id: model?.id, scope: points ? { points } : undefined,
-    } : { project, requirement: prompt, model_id: action === 'save' ? undefined : model?.id,
-      mode: staged ? 'staged' : 'auto', source_id: source?.id }
-    const input = JSON.stringify([target, body])
-    if (command.current?.input !== input) command.current = { input, key: crypto.randomUUID() }
     try {
-      const result = await api<{ id: string }>(target, body, command.current.key)
-      history.replaceState(null, '', '#' + result.id)
-      setPrompt('')
-      setSource(undefined)
-      setScopeDirty(false)
-      if (action === 'save_scope') setNotice('范围草稿已保存，稍后可以继续。')
-      drafts.current.delete(design?.id ?? 'new:' + project)
+      await api('designs/' + design.id + '/actions', { action: 'cancel', revision: design.revision }, crypto.randomUUID())
       await refresh()
-      command.current = null
-    } catch (e) {
-      setError(errorText(e))
-    } finally { setBusy(false) }
+    } catch (e) { setError(errorText(e)) } finally { setBusy(false) }
   }
 
   async function exportFile(format: string) {
@@ -278,43 +239,17 @@ export function App() {
     try { await download(design, format) } catch (e) { setError(errorText(e)) }
   }
 
-  const historyInputs = design ? [design.requirement, ...design.dialogue.map(d => d.answer ?? '')] :
-    space.designs.filter(d => space.projects.find(p => p.id === d.project_id)?.name === project).map(d => d.title).reverse()
-  const composer = <div className="composer">
-    {!design && source && <button className="fileChip" onClick={() => setSource(undefined)} title="移除来源，保留文字">
-      <i>description</i>{source.name}<i>close</i></button>}
-    <ChatPromptInput key={design?.id ?? 'new'} testId="personal-prompt" prompt={prompt} setPrompt={setPrompt}
-      busy={busy} disabled={busy} promptHistory={historyInputs}
-      placeholder={waiting ? '补充你的业务规则和预期…' : '描述一条需求，让 Nasus 帮你设计测试用例…'}
-      runPrompt={() => void run()} />
-    <footer>
-      <button className="provider" title={model?.url} onClick={() => setSettings(true)}>
-        <i>tune</i>{model?.name ?? '配置外部模型'}</button>
-      {!design && <>
-        <button disabled={busy} onClick={() => setImporting(true)}><i>upload_file</i>导入</button>
-        <select aria-label="生成方式" value={staged ? 'staged' : 'auto'} disabled={busy}
-          onChange={e => setStaged(e.target.value === 'staged')}>
-          <option value="auto">一键生成</option><option value="staged">分阶段确认</option>
-        </select>
-        <button disabled={!prompt.trim() || busy} onClick={() => void run('save')}>保存草稿</button>
-      </>}
-      <button className="primary" disabled={!prompt.trim() || busy || !project.trim()} onClick={() => void run()}>
-        {waiting ? '提交回答' : staged ? '设计测试点' : '生成用例'}<i>arrow_upward</i></button>
-    </footer>
-  </div>
-
   const configProps = { models: space.models, config: roleConfig, roleError, reloadRoles: () => setRoleRequest(n => n + 1) }
   return <div className={'layout' + (collapsed ? ' compact' : '')}>
     {!collapsed && <aside>
       <div className="brand"><img src="/nasus.png" alt="" />Nasus Studio</div>
       <div className="newItems">
-        <button className="new" disabled={busy} onClick={() => void navigate()}><i>add</i>新需求</button>
         <button className="new" disabled={busy || !enabled} aria-pressed={taskPath === 'task'}
           onClick={() => void navigate('task')}><i aria-hidden="true">auto_awesome</i>新建 Agent 任务</button>
       </div>
       <nav aria-label="项目历史">
         {space.projects.map(p => <section key={p.id}>
-          <button className="project" disabled={busy} onClick={() => void navigate('', p.name)} title="在此项目中新建需求">
+          <button className="project" disabled={busy} onClick={() => void navigate('task', p.name)} title="在此项目中开启对话">
             <i>folder</i><span>{p.name}</span><i>add</i>
           </button>
           <button className="history" disabled={busy} aria-pressed={codeProject === p.name} onClick={() => showCode(p.name)}>
@@ -342,40 +277,27 @@ export function App() {
           <i>folder</i><input list="projects" maxLength={80} aria-label="项目名称" title="输入新名称或选择已有项目"
             placeholder="输入项目名称" value={project} disabled={busy || opening} onChange={e => {
               setProject(e.target.value)
+              setSource(undefined)
               if (taskPath) setTaskOptions({ ...taskOptions, design_id: undefined, comparison: undefined, imported: undefined })
             }} />
           <datalist id="projects">{space.projects.map(p => <option key={p.id}>{p.name}</option>)}</datalist>
         </label>}
         <span className="local"><i>desktop_mac</i>个人版</span>
       </header>
-      {!enabled && taskPath && <p className="error taskError">Agent 已停用，历史任务仅供查看。可使用“新需求”继续工作。</p>}
+      {!enabled && taskPath && <p className="error taskError">Agent 已停用，历史任务仅供查看。重新启用后即可继续对话。</p>}
       {error && <p className={taskPath ? 'error taskError' : 'error'} role="alert">{error}</p>}
       {loadError && <div className="error" role="alert">{loadError}
         <button disabled={busy} onClick={() => void reload()}><i aria-hidden="true">refresh</i>重新读取</button></div>}
       {opening ? <p className="detail muted" role="status">正在读取…</p> : taskPath ? (
         taskPath === 'task' || task ? <TaskPanel key={taskPath} {...configProps} task={task}
           project={project} prompt={prompt} setPrompt={setPrompt} busy={!enabled || busy || !!loadError}
-          designs={space.designs.filter(d => d.project_id === taskProjectId)}
+          projectId={taskProjectId} designs={space.designs.filter(d => d.project_id === taskProjectId)}
           source={source} removeSource={() => setSource(undefined)} importFile={() => setImporting(true)}
           showCode={() => showCode(project)} setDirty={setScopeDirty}
-          options={taskOptions} setOptions={setTaskOptions} submit={runTask} settings={() => setSettings(true)} refresh={reload}
-          newDesign={() => void navigate()} /> : null
-      ) : codeProject ? <CodePanel key={codeProject} project={codeProject} model={active} refresh={refresh}
-        onReport={comparison => void navigate('task', project, undefined, comparison)}
-        draft={text => {
-          if (drafts.current.get('new:' + project)?.prompt && !confirm('用补测建议替换未提交的需求草稿？')) return
-          setStaged(true)
-          void navigate('', project, text)
-        }} /> : !design ? <section className="start">
-        <h1>从需求生成测试用例<i>auto_awesome</i></h1>
-        {composer}
-        <div className="startLinks">
-          <button className="codeEntry" disabled={busy || !enabled} onClick={() => void navigate('task', project, prompt || undefined)}>
-            <i aria-hidden="true">auto_awesome</i>开启 Agent 任务</button>
-          <button className="codeEntry" disabled={!project.trim() || busy} onClick={() => showCode(project)}>
-            <i>account_tree</i>接入代码或分析变更</button>
-        </div>
-        <div className="examples">{examples.map(x => <button key={x} onClick={() => { setSource(undefined); setPrompt(x) }}>{x}</button>)}</div>
+          options={taskOptions} setOptions={setTaskOptions} submit={runTask} settings={() => setSettings(true)} refresh={reload} /> : null
+      ) : codeProject ? <CodePanel key={codeProject} project={codeProject} refresh={refresh}
+        onReport={(comparison, text) => void navigate('task', project, text, comparison)} /> : !design ? <section className="start">
+        <p>未找到该记录。</p><button onClick={() => void navigate()}>返回主控对话</button>
       </section> : <section key={design.id} className="detail">
         <header><h1>{titleOf(design.requirement)}</h1><span>{statusLabels[design.status]}</span></header>
         <div className="exchange">
@@ -394,9 +316,10 @@ export function App() {
           <summary>{design.mode === 'imported' ? '导入记录' : '需求原文'}</summary>
           <p>{design.requirement}</p>
         </details>}
-        {notice && <p className="good" role="status">{notice}</p>}
-        {design.status === 'scope' && <ScopeEditor key={design.revision} design={design} busy={busy}
-          model={generator?.name} submit={run} dirty={scopeDirty} setDirty={setScopeDirty} />}
+        {design.mode !== 'imported' && <button disabled={busy || sending} onClick={() =>
+          void navigate('task', project, undefined, undefined, design.id)}>带入主控对话</button>}
+        {design.status === 'scope' && <details open><summary>历史测试范围</summary>
+          <ul>{design.scope.map((p, i) => <li key={i}>{p.title}</li>)}</ul></details>}
         {!!selectedCount && design.status !== 'scope' && <p className="muted">
           已生成 {design.points.length}/{selectedCount} 个测试点的用例{partial ? ' · 部分结果，完成后可编辑' : ''}
         </p>}
@@ -405,23 +328,20 @@ export function App() {
           <ol>{d.questions.map((q, n) => <li key={n}>{q}</li>)}</ol>
           {d.answer && <p>{d.answer}</p>}
         </div>)}
-        {waiting && composer}
         {sending && last && <div className="progress" role="status">
           <i>progress_activity</i>{design.status === 'unlocking' ? '正在读取系统凭据，请查看授权弹窗' : stage[last.phase]} · {last.model}
-          <button disabled={busy} onClick={() => void run('cancel')}>停止</button></div>}
-        {design.status === 'draft' && <button disabled={busy} className="primary" onClick={() => void run('start')}>
-          {generator ? (design.mode === 'staged' ? '设计测试点 · ' : '生成用例 · ') + generator.name : '配置外部模型'}</button>}
-        {['failed', 'unknown', 'cancelled', 'paused'].includes(design.status) && <div className="error">
-          <p>{last?.error || '已停止。已发出的请求仍可能计费。'}</p>
-          {design.status !== 'unknown' && last?.phase === 'batch' && !design.points.length &&
-            <button disabled={busy} onClick={() => void run('revise_scope')}>重新核对测试范围</button>}
-          <button disabled={busy} onClick={() => void run('retry')}>继续当前步骤 · {generator?.name}</button>
-        </div>}
+          <button disabled={busy} onClick={() => void stopLegacyJob()}>停止</button></div>}
+        {last?.error && <p className="error">{last.error}</p>}
         {!!design.criteria.length && <details open={!design.points.length}>
           <summary>AI 整理的需求条件 · {design.criteria.length} 条</summary>
           <ol>{design.criteria.map((c, i) => <li key={i}>{c}</li>)}</ol>
         </details>}
+        {!!design.coverage?.length && <Coverage rows={design.coverage}
+          fill={editing || busy || scopeDirty ? undefined : rule => {
+            void navigate('task', project, rule, undefined, design.id)
+          }} />}
         {!!design.points.length && <Cases design={design} refresh={refresh} editing={editing} setEditing={setEditing} />}
+        <CaseSearch projectId={design.project_id} revision={design.revision} />
         {last && <details>
           <summary>模型任务记录 · {design.jobs.length} 条 · 已记录 {
             design.jobs.reduce((sum, job) => sum + (job.usage.total_tokens ?? 0), 0)} tokens</summary>
@@ -436,10 +356,9 @@ export function App() {
     {settings && <ModelSettings {...configProps} saved={setRoleConfig} refresh={refresh} close={() => setSettings(false)} />}
     {importing && <FileImport project={project} forTask={!!taskPath} close={() => setImporting(false)}
       onText={file => {
-        if (prompt.trim() && !window.confirm('用导入正文替换当前输入？')) return
         if (taskPath) setTaskOptions({ ...taskOptions, design_id: undefined })
         setSource(file)
-        setPrompt(file.text)
+        if (!prompt.trim()) setPrompt('请根据所附需求设计测试用例。')
         setImporting(false)
       }}
       onCases={id => {

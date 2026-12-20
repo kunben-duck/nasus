@@ -141,7 +141,7 @@ def current(ws: Workspace, task: dict, options: dict, previous: dict | None) -> 
         return False
     try:
         source = _source(ws, task, options)
-        if previous["version"] != source.version or previous["root_id"] != source.binding["id"]:
+        if previous.get("gap_policy") != 2 or previous["version"] != source.version or previous["root_id"] != source.binding["id"]:
             return False
         with ws.transaction() as db:
             _guard(db, source)
@@ -274,7 +274,6 @@ def _rank(rows, links, body, reused):
             if link["revision"] != row["revision"]:
                 matches.append((2, path, "关联的是旧修订，请核对当前步骤。"))
             elif path in direct:
-                covered.add(path)
                 matches.append((1, path, "当前修订显式关联变更文件，需核对影响范围。"))
             else:
                 matches.append((1, path, "当前修订关联的模块依赖变更代码。"))
@@ -293,13 +292,14 @@ def _rank(rows, links, body, reused):
                     cache.pop(path, None)
         if not matches:
             continue
-        covered.update(path for rank, path, _ in matches if rank == 0)
+        evidence_paths = sorted({path for rank, path, _ in matches if rank == 0 and row["confirmed"]})
+        covered.update(evidence_paths)
         matches.sort()
         rank, _, reason = matches[0]
         recommendations.append({"case_id": row["id"], "revision": row["revision"], "title": content["title"],
                                 "priority": _LABELS[rank], "reason": reason,
                                 "paths": list(dict.fromkeys(m[1] for m in matches))[:5],
-                                "confirmed": bool(row["confirmed"])})
+                                "confirmed": bool(row["confirmed"]), "evidence_paths": evidence_paths})
     recommendations.sort(key=lambda item: (_LABELS.index(item["priority"]), not item["confirmed"], item["case_id"]))
     return recommendations, sorted(direct - covered), evidence, cache
 
@@ -333,7 +333,7 @@ def _report_cases(rows, links, recommendations, files):
             level = "direct" if path in files else "dependency"
         yield {"id": cid, "revision": revision, "title": item["title"], "confirmed": item["confirmed"],
                "number": row["number"] or "TC-" + cid[:12], "design": row["design"], "point": row["point"],
-               "path": path, "level": level, "reason": item["reason"]}
+               "path": path, "level": level, "reason": item["reason"], "evidence_paths": item["evidence_paths"]}
 
 
 def _result(ws, source, body, report_id, previous, acknowledged, *, publish):
@@ -362,10 +362,10 @@ def _result(ws, source, body, report_id, previous, acknowledged, *, publish):
     counts = Counter(item["priority"] for item in recommendations)
     summary = (f"变更 {len(files)} 个文件，间接影响 {len(body['impacts'])} 个文件，"
                f"建议必测 {counts['must']} 条、应测 {counts['should']} 条、待核实 {counts['verify']} 条，"
-               f"覆盖缺口 {len(gaps)} 处，未解析线索 {int(body['unknown_count'])} 条。")
+               f"缺少已确认行为匹配的文件 {len(gaps)} 个，未解析线索 {int(body['unknown_count'])} 条。")
     if incremental and sum(delta.values()):
         summary += f"与上次相比：新增 {delta['added']}、更新 {delta['updated']}、移出 {delta['removed']} 个变更文件。"
-    return {"report_id": report_id, "root_id": binding["id"], "summary": summary,
+    return {"report_id": report_id, "root_id": binding["id"], "summary": summary, "gap_policy": 2,
             "recommendations": recommendations, "gaps": gaps, "selected": [],
             "evidence": {"summary": summary, "changes": evidence, "truncated": len(files) > len(evidence)},
             "lineage": source.lineage, "tips": source.tips, "version": source.version,

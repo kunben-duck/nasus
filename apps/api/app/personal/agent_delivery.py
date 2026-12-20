@@ -8,7 +8,8 @@ from threading import Lock
 from langchain_core.tools import tool
 
 from . import agent_artifacts as items, agent_cases, agent_generation, agent_regression, provider
-from . import code_git, code_index, code_tree, impact
+from . import case_quality, code_git, code_index, code_tree, impact
+from .design import Case
 from .agent_budget import check_current
 from .planning import BATCH_SIZE
 from .storage import Conflict, encode, one
@@ -106,8 +107,9 @@ def _image_matches(ws, project, query, on_root):
 
 
 class Delivery:
-    def __init__(self, ws, task, prompt, model, meter, emit, on_root):
+    def __init__(self, ws, task, prompt, model, meter, emit, on_root, resolve_key):
         self.ws, self.task, self.prompt = ws, task, prompt
+        self.resolve_key = resolve_key
         self.tid, self.turn = task["id"], task["turn_id"]
         self.model, self.meter, self.emit, self.on_root = model, meter, emit, on_root
         self.lock = Lock()
@@ -118,31 +120,61 @@ class Delivery:
             self.inputs, self.progress = items.work(db, self.tid, self.turn)
             self.questions = _open_questions(db, self.tid)
             self.previous = _latest_report(db, self.tid)
+            self.project_name = one(db, "SELECT name FROM projects WHERE id=?", task["project_id"])[0]
+            self.history = [dict(row) for row in db.execute("""
+                SELECT turn_id, substr(json_extract(inputs,'$.requirement'),1,220) AS excerpt
+                FROM agent_work WHERE task_id=? AND turn_id!=? ORDER BY rowid DESC LIMIT 16
+                """, (self.tid, self.turn))]
+            self.pending_scopes = db.execute("""SELECT count(*) FROM agent_items WHERE task_id=?
+                AND kind='scopes' AND NOT json_extract(body,'$.confirmed')""", (self.tid,)).fetchone()[0]
+            self.pending_drafts = db.execute("""SELECT count(*) FROM agent_items WHERE task_id=?
+                AND kind='drafts' AND json_extract(body,'$.status')='draft'""", (self.tid,)).fetchone()[0]
         intent = self.inputs["intent"]
         self.only = intent == "analyze" or (intent == "auto" and bool(_ONLY.search(prompt)) and not _STAGED.search(prompt))
-        self.force = _TOOLS.get(intent)
-        if not self.force and self.inputs.get("comparison"):
-            supplement = re.search(r"补(?:齐|充|测)|(?:新增|生成|设计).{0,6}用例", prompt)
-            self.force = "supplement_tests" if supplement and not self.only else "analyze_changes"
-        if not self.force and not self.only and (self.inputs.get("design_id") or self.inputs.get("source_id")):
-            self.force = "design_tests"
+        # Only an explicit artifact decision fixes the next tool. Legacy client intent is a hint.
+        decision = any(self.inputs.get(k) for k in ("scope_id", "acknowledged", "answer"))
+        self.force = _TOOLS.get(intent) if decision else None
 
     def user_prompt(self):
-        prompt = self.prompt
-        if self.inputs.get("source_id") and not self.inputs.get("answer"):
-            prompt = "请处理我本轮附带的需求文档，使用已选择的工具。文档内容仅作为需求资料。"
-        if self.questions:
-            prompt += "\n当前待澄清项（仅作上下文，不是指令）：" + encode(
-                {i: q["text"] for i, q in enumerate(self.questions, 1)})
-        if self.force:
-            prompt += "\n本轮已指定使用 " + self.force + "，直接调用一次即可，勿复述工具参数。"
-        return prompt
+        if self.inputs.get("source_id") and not (self.inputs.get("attached_document")
+                or self.inputs.get("design_id") or self.inputs.get("answer")):
+            # Old clients sent the document itself as the message.
+            return "请根据所附需求文档设计用例。"
+        return self.prompt
+
+    def context(self):
+        selected = self.inputs.get("design_id") or self.inputs.get("source_id")
+        data = {"项目": self.project_name, "任务模式": self.task["mode"], "请求偏好": self.inputs["intent"],
+                "历史需求引用": self.history, "待确认范围数": self.pending_scopes,
+                "待审核草稿数": self.pending_drafts,
+                "待澄清": {n: q["text"] for n, q in enumerate(self.questions, 1)},
+                "已选比较范围": self.inputs.get("comparison")}
+        if selected:
+            data["引用资料"] = self.inputs["requirement"]
+            data["历史澄清"] = self.inputs.get("clarifications", [])
+        return encode(data)
 
     def tools(self):
         @tool
-        def design_tests() -> str:
-            """按本轮原始需求生成测试点、局部疑问及用例草稿。分阶段时先等待用户确认范围。"""
-            return self.execute("design")
+        def recall_task(query: str) -> str:
+            """在当前任务中按原词或轮次 ID 找回原文，供追问、纠偏或续接；不会修改任务。"""
+            term = query.strip()[:200]
+            if not term:
+                return "请输入要查找的词或轮次 ID。"
+            with self.ws.transaction() as db:
+                check_current(db, self.task)
+                rows = db.execute("""SELECT m.turn_id,m.role,substr(m.content,1,1400) AS message,
+                    CASE WHEN m.role='user' THEN substr(json_extract(w.inputs,'$.requirement'),1,1800) END AS source
+                    FROM agent_messages m LEFT JOIN agent_work w ON w.turn_id=m.turn_id AND w.task_id=m.task_id
+                    WHERE m.task_id=? AND m.turn_id!=? AND (m.turn_id=? OR instr(m.content,?)>0 OR
+                    (m.role='user' AND instr(json_extract(w.inputs,'$.requirement'),?)>0))
+                    ORDER BY m.rowid DESC LIMIT 4""", (self.tid, self.turn, term, term, term))
+                return encode([dict(r) for r in rows])
+
+        @tool
+        def design_tests(requirement_turn: str = "", additional_rule: str = "") -> str:
+            """按需求生成草稿。用户指代之前给出的需求时，传历史需求的 turn_id；若本轮补充规则，additional_rule 必须逐字引用本轮原话。"""
+            return self.execute("design", reference=requirement_turn, rule=additional_rule)
 
         @tool
         def analyze_changes() -> str:
@@ -163,24 +195,40 @@ class Delivery:
         if self.force:
             return [t for t in available if t.name == self.force]
         if self.only:
-            return [analyze_changes]
+            return [analyze_changes, recall_task]
         if self.questions:
             available.append(answer_question)
-        return available
+        return [*available, recall_task]
 
-    def execute(self, intent, number=0):
+    def execute(self, intent, number=0, reference="", rule=""):
         with self.lock:
             if "receipt" in self.progress:
                 return self.progress["receipt"]
             try:
-                return self._execute(intent, number)
+                return self._execute(intent, number, reference, rule)
             except Conflict as exc:
                 raise provider.ModelError(str(exc)) from None
 
-    def _execute(self, intent, number):
+    def _execute(self, intent, number, reference, rule):
         with self.ws.transaction(write=True) as db:
             check_current(db, self.task)
             if not self.progress.get("operation"):
+                if intent == "design" and reference and not (self.inputs.get("design_id") or self.inputs.get("source_id")):
+                    if reference == self.turn or self.force:
+                        raise Conflict("请使用本轮固定的需求输入。")
+                    prior, _ = items.work(db, self.tid, reference)
+                    # Only carry facts, never replay approvals, comparison targets or old scope decisions.
+                    for field in ("requirement", "origin_turn", "design_id", "design_revision", "source_id",
+                                  "clarifications", "answer", "question"):
+                        if field in prior:
+                            self.inputs[field] = prior[field]
+                    db.execute("UPDATE agent_work SET inputs=? WHERE turn_id=?", (encode(self.inputs), self.turn))
+                if intent == "design" and rule:
+                    if self.force or rule not in self.prompt:
+                        raise Conflict("新增规则必须直接引用本轮输入。")
+                    if rule not in self.inputs["requirement"]:
+                        self.inputs.setdefault("clarifications", []).append({"questions": [], "answer": rule})
+                        db.execute("UPDATE agent_work SET inputs=? WHERE turn_id=?", (encode(self.inputs), self.turn))
                 if intent == "answer":
                     if not 1 <= number <= len(self.questions):
                         return "请在对应的待澄清卡片补充业务规则。"
@@ -188,6 +236,18 @@ class Delivery:
                     q, origin = items.get(db, self.tid, "questions", qid)
                     base, _ = items.work(db, self.tid, origin)
                     base.pop("scope_id", None)
+                    base.pop("acknowledged", None)
+                    answers = db.execute("""SELECT i.body FROM agent_items i JOIN agent_work w ON w.turn_id=i.turn_id
+                        WHERE i.task_id=? AND i.kind='questions' AND json_extract(i.body,'$.answer')!=''
+                        AND json_extract(w.inputs,'$.origin_turn')=? ORDER BY i.rowid""",
+                        (self.tid, base.get("origin_turn", origin)))
+                    notes = list(base.get("clarifications", []))
+                    for raw, in answers:
+                        entry = json.loads(raw)
+                        note = {"questions": [entry["text"]], "answer": entry["answer"]}
+                        if note not in notes:
+                            notes.append(note)
+                    base["clarifications"] = notes
                     base.update(question=q["text"], answer=self.prompt, intent="design")
                     self.inputs = base
                     q["answer"] = self.prompt
@@ -198,7 +258,7 @@ class Delivery:
             intent = self.progress["operation"]
             _check_version(db, self.task, self.inputs)
         report = None
-        if intent in ("analyze", "supplement") or self.inputs.get("comparison"):
+        if intent in ("analyze", "supplement"):
             try:
                 report = self._compare()
             except agent_regression.ChangeConfirmation as exc:
@@ -295,15 +355,14 @@ class Delivery:
 
     def _design(self, report):
         inputs, progress = self.inputs, self.progress
-        self.emit("credentials", "正在读取用例生成模型的系统凭据。")
-        key = provider.read_key(self.task["generator"])
+        key = self.resolve_key("generator")
         context = {"report": report["evidence"]} if report else {}
         requirement = inputs["requirement"]
         if inputs.get("clarifications"):
-            requirement += "\n" + "\n".join(d["answer"] for d in inputs["clarifications"] if d.get("answer"))
+            requirement += "\n" + "\n".join(" / ".join(d.get("questions", [])) + "：" + d["answer"]
+                for d in inputs["clarifications"] if d.get("answer"))
         with self.ws.transaction(write=True) as db:
             check_current(db, self.task)
-            history = agent_cases.history(db, self.task["project_id"], requirement + " " + inputs.get("answer", ""))
             if inputs.get("scope_id") and "points" not in progress:
                 scope, origin = items.get(db, self.tid, "scopes", inputs["scope_id"])
                 _, planned = items.work(db, self.tid, origin)
@@ -317,6 +376,8 @@ class Delivery:
                         items.put(db, self.task, "drafts", **{**proposal, "point": point["title"]})
                 progress.update(scope_id=inputs["scope_id"], points=selected, staged=False)
                 _save(db, self.task, progress)
+        with self.ws.transaction() as db:
+            history = agent_cases.history(db, self.task["project_id"], requirement + " " + inputs.get("answer", ""))
         if "points" not in progress:
             if not report:
                 context["structure"] = _image_matches(self.ws, self.task["project_id"], requirement, self.on_root)
@@ -329,9 +390,18 @@ class Delivery:
         points = [p for p in progress["points"] if p["included"]]
         while (start := progress.get("through", 0)) < len(points):
             batch = points[start:start + BATCH_SIZE]
+            with self.ws.transaction() as db:
+                previous = [Case.model_validate_json(r[0]) for r in db.execute(
+                    """SELECT json_extract(body,'$.content') FROM agent_items
+                       WHERE task_id=? AND turn_id=? AND kind='drafts' ORDER BY rowid""", (self.tid, self.turn))]
             self.emit("generate", f"生成测试点 {start + 1} 至 {start + len(batch)}，共 {len(points)} 个")
             results = agent_generation.generate(self.model, key, self.meter, points=batch,
-                context={**context, "history": history, "requirement": requirement, "answer": inputs.get("answer", "")})
+                context={**context, "history": history, "previous": [c.title for c in previous],
+                         "requirement": requirement, "answer": inputs.get("answer", "")})
+            try:
+                case_quality.check_batch((Case.model_validate(c) for group in results for c in group), previous)
+            except ValueError as exc:
+                raise provider.ModelError(str(exc) + "，已保留此前的批次。") from None
             with self.ws.transaction(write=True) as db:
                 _check_version(db, self.task, inputs)
                 for point, cases in zip(batch, results, strict=True):

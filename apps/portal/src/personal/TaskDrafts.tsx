@@ -100,6 +100,18 @@ export function TaskDrafts({ drafts, designs, disabled, submit, setDirty }: {
     <p><strong>{item.point}</strong>{item.case_id && <small title={item.case_id}> · 用例 {item.case_id.slice(0, 8)}
       {item.revision && ' v' + item.revision}</small>}</p>
     <p className="evidence">依据：{item.source}</p>
+    {item.outdated && <p className="changeWarning">历史修订，当前用例已变化。请重新核对需求。</p>}
+    {!edit && !!item.issues?.length && <ul className="changeWarning">{item.issues.map(issue => <li key={issue}>{issue}</li>)}</ul>}
+    {!edit && item.grouped && <button disabled={disabled} onClick={() => {
+      setEdit(item.grouped)
+      setSaved(false)
+      setDirty(true)
+    }}>预览合并回读步骤</button>}
+    {!!item.history?.length && <details>
+      <summary>对比初始草稿 · 已保存 {item.history.length} 次修改</summary>
+      <Differences before={item.history[0]} after={value} />
+    </details>}
+    {edit && item.grouped && <Differences before={item.content} after={edit} />}
     {item.reason && <p>建议理由：{item.reason}</p>}
     {item.conflict && <CurrentCase key={item.id} item={item} designs={designs} />}
     {item.original && <Differences before={item.original} after={value} />}

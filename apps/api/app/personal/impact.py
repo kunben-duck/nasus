@@ -113,7 +113,8 @@ def rank(changes, impacts, cases, links):
             reason = "代码关联的是旧用例修订，请重新核对" if stale else (
                 "显式关联的文件发生变化" if path in direct else "关联文件依赖发生变化的代码")
             level = "review" if stale else "direct" if path in direct else "dependency"
-            covered.update(l["path"] for l in candidates if l["revision"] == item["revision"])
+            if item["confirmed"]:
+                covered.update(l["path"] for l in candidates if l["revision"] == item["revision"])
         else:
             words = tokens(item["point"] + " " + item["title"])
             hits = [(words & terms[path], path) for path in sorted(direct)]

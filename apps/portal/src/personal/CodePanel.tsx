@@ -98,7 +98,7 @@ export function Compare({ profile, root, open, choose }: CompareProps) {
   </fieldset>
 }
 
-export function CodePanel({ project, model, refresh, draft, onReport }: PanelProps) {
+export function CodePanel({ project, refresh, onReport }: PanelProps) {
   const [, , initialRoot, initialReport] = location.hash.split('/')
   const [roots, setRoots] = useState<Root[]>([])
   const [id, setId] = useState(initialRoot || '')
@@ -217,6 +217,7 @@ export function CodePanel({ project, model, refresh, draft, onReport }: PanelPro
     {report?.state === 'done' && report.active && !!root?.active &&
       <button onClick={() => onReport({ root_id: report.root_id, report_id: report.id })}>
         <i aria-hidden="true">auto_awesome</i>用此报告新建 Agent 任务</button>}
-    {report && <ImpactReport key={report.id} report={report} model={model} draft={draft} refresh={reload} />}
+    {report && <ImpactReport key={report.id} report={report}
+      draft={text => onReport({ root_id: report.root_id, report_id: report.id }, text)} refresh={reload} />}
   </section>
 }
