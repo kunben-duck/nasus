@@ -13,8 +13,8 @@ type Upload = { id: string; name: string } & (
 const fields = { number: '用例编号', reference: '关联需求', point: '测试点', title: '用例标题 *',
   precondition: '前置条件', step: '步骤序号', action: '操作步骤 *', expected: '预期结果 *' }
 
-export function FileImport({ project, close, onText, onCases }: {
-  project: string; close: () => void; onText: (doc: DocumentSource) => void; onCases: (id: string) => void
+export function FileImport({ project, forTask, close, onText, onCases }: {
+  project: string; forTask?: boolean; close: () => void; onText: (doc: DocumentSource) => void; onCases: (id: string) => void
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const [source, setSource] = useState<Upload>()
@@ -55,7 +55,9 @@ export function FileImport({ project, close, onText, onCases }: {
   return <dialog className="importDialog" ref={dialog} onClose={close} aria-label="导入文件"
     onCancel={e => { if (busy) e.preventDefault() }}>
     <header><h2>导入文件</h2><button className="icon" aria-label="关闭" disabled={busy} onClick={close}><i>close</i></button></header>
-    <p className="muted">文件仅在本机解析和保存。生成时只发送你采用的需求正文。单个文件不超过 6 MB。</p>
+    <p className="muted">{forTask
+      ? '文档在本机解析，可编辑正文后再发送。发送时，正文和相关项目证据可能交给外部模型。确认导入 Excel 或 CSV 会直接保存到本项目的历史用例，不会启动任务。'
+      : '文件仅在本机解析和保存。生成时只发送你采用的需求正文。'}单个文件不超过 6 MB。</p>
     <label className="chooseFile">
       <i>upload_file</i>{source?.name || '选择需求文档或历史用例'}
       <input type="file" aria-label="选择文件" accept=".txt,.md,.pdf,.docx,.xlsx,.csv" disabled={busy}

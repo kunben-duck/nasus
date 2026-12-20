@@ -1,0 +1,38 @@
+.codeEntry { margin:18px auto 0; color:var(--blue); font-size:13px }
+.codePanel { width:min(920px,92%) }
+.codePanel header,.codePanel footer { flex-wrap:wrap }
+.codePanel h2 { font-size:17px; margin-right:auto }
+.codePanel h3 { font-size:15px; margin:16px 0 10px }
+.codePanel h3 i { vertical-align:middle; color:var(--blue) }
+.codePanel .directory,.portrait,.compare,.impact { border:1px solid var(--line); border-radius:20px; padding:20px 22px; margin:16px 0; background:var(--raised) }
+.codePanel p,.codePanel footer,.codePanel details:first-of-type { margin-top:12px }
+.codePanel select,.portrait input { display:block; background:var(--panel); border-radius:10px; padding:9px; border:1px solid var(--line); width:100%; font-size:13px; margin:10px 0 }
+.codePanel select { cursor:pointer }
+.codePanel header select { width:auto; margin:0 }
+.codePanel button { white-space:nowrap; font-size:13px }
+.codePanel button:not(.primary) { color:var(--blue); background:var(--fill) }
+.codePanel .gap,.candidate,.endpoints { display:flex; gap:10px; align-items:center; justify-content:space-between; margin-top:10px }
+.codePanel .endpoints > :not(i),.codePanel .gap > :not(button) { flex:1; min-width:0 }
+.codePanel .gap input,.endpoints input { margin-top:0 }
+.codePanel .gap span { font-size:13px }
+.facts { display:grid; grid-template-columns:repeat(4,1fr); padding:12px 0; margin:8px 0 }
+.facts div { display:flex; flex-direction:column; padding-left:15px; border-left:1px solid var(--line) }
+.facts div:first-child { padding-left:0; border:0 }
+.facts strong { font-size:24px; line-height:1.3; font-weight:450; font-variant-numeric:tabular-nums }
+.codeHunk { margin-top:10px }
+.codeHunk pre { font:13px/1.6 ui-monospace,monospace; white-space:pre-wrap; margin:2px 0; padding:6px 10px; background:light-dark(#ebf7f1,#18362f); border-left:2px solid #409978 }
+.codeHunk pre.removed { background:light-dark(#fff2f1,#432428); border-left-color:#c76869 }
+.candidate { justify-content:flex-start; padding:9px 0; border-bottom:1px solid var(--line) }
+.candidate small { display:block; font-size:12px; line-height:1.9 }
+.candidate a { color:var(--blue); text-decoration:none }
+.candidate input { flex:none; width:16px;height:16px;accent-color:var(--blue) }
+.aiNotes { background:var(--panel); padding:16px; border-radius:16px; margin-top:20px }
+.aiNotes h3 { margin:0 }
+@media (max-width:660px) {
+ .codePanel .directory,.portrait,.compare,.impact { padding:14px }
+ .codePanel .endpoints { display:block }
+ .codePanel .endpoints i { display:none }
+ .codePanel .gap { flex-wrap:wrap }
+ .codePanel .gap > :not(button) { flex-basis:100% }
+ .facts div { padding-left:6px }
+}

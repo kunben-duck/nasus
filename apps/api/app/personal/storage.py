@@ -161,19 +161,28 @@ class Workspace:
         db = self.connect()
         try:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, 2):
+            if version not in (0, 1, 2, 3, 4, 5):
                 raise RuntimeError("数据版本较新，请使用匹配的个人版打开。")
             db.execute("PRAGMA journal_mode=WAL")
             if version == 0:
                 db.executescript(SCHEMA)
-            if version == 1:
-                backup = home / f"before-v2-{new_id()}.sqlite3"
+            if version in (1, 2, 3, 4):
+                backup = home / f"before-v{version + 1}-{new_id()}.sqlite3"
                 with closing(sqlite3.connect(backup)) as copy:
                     db.backup(copy)
                     if copy.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                         raise RuntimeError("备份校验失败，未升级数据库。")
             if version < 2:
                 upgrade_v2(db)
+            if version < 3:
+                from .code_index import SCHEMA as code_schema
+                db.executescript(code_schema)
+            if version < 4:
+                from .agent_store import SCHEMA as task_schema
+                db.executescript(task_schema)
+            if version < 5:
+                from .agent_artifacts import SCHEMA as artifact_schema
+                db.executescript(artifact_schema)
         finally:
             db.close()
 
@@ -213,12 +222,21 @@ class Workspace:
             db.execute("UPDATE models SET active=1 WHERE id=?", (identifier,))
 
     def overview(self):
+        from .agent_store import model_map, settings, summaries
         with self.transaction() as db:
+            try:
+                model_map(db, settings(db))
+                ready = True
+            except Conflict:
+                ready = False
             return {
+                "agent_ready": ready,
+                "tasks": summaries(db),
+                "generator_id": one(db, "SELECT generator FROM agent_settings")[0],
                 "models": [dict(r) for r in db.execute("SELECT * FROM models ORDER BY rowid")],
                 "projects": [dict(r) for r in db.execute("SELECT * FROM projects ORDER BY rowid")],
                 "designs": [dict(r) for r in db.execute("""
-                    SELECT id, project_id, substr(requirement,1,80) AS title, status, revision, updated_at
+                    SELECT id, project_id, substr(requirement,1,80) AS title, status, mode, revision, updated_at
                     FROM designs ORDER BY updated_at DESC,rowid DESC""")],
             }
 

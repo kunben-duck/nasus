@@ -1,0 +1,38 @@
+name: Nasus Personal offline package checks
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  personal:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        id: python
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/portal/package-lock.json
+      - run: python -m pip install -r apps/api/app/personal/requirements.txt pyinstaller==6.22.3
+      - run: python -m pip check
+      - run: npm --prefix apps/portal ci
+      - run: npm run lint:portal
+      - name: Check personal application and package
+        env:
+          NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          npm run verify:personal
+          npm run package:personal
+          npm run verify:personal-package

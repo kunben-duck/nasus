@@ -1,0 +1,134 @@
+.newItems { display:grid; gap:6px }
+.newItems .new[aria-pressed=true] { background:var(--selected) }
+.startLinks { display:flex; align-items:center; justify-content:center; gap:0 12px; flex-wrap:wrap; margin-top:18px }
+.startLinks .codeEntry { margin:0 }
+.taskHistory i { font-size:16px; color:var(--blue) }
+.taskHistory small[data-status="running"],.taskPanel header [data-status="running"] { color:var(--blue) }
+.taskHistory small:is([data-status="unknown"],[data-status="failed"],[data-status="budget"]),
+.taskPanel header :is([data-status="unknown"],[data-status="failed"],[data-status="budget"]),
+.modelRow .unsupported { color:var(--warn) }
+.taskStart h1 { margin-bottom:10px }
+.taskStart > p { text-align:center; margin:14px 0 24px }
+.taskStart .codeEntry { white-space:normal }
+.taskPanel.detail { width:min(806px,92%) }
+.taskPanel.detail > header { margin-bottom:4px }
+.taskPanel h1 { flex:1; min-width:0; display:-webkit-box; -webkit-line-clamp:2;
+  -webkit-box-orient:vertical; overflow:hidden; line-height:1.45 }
+.taskPanel header [data-status] { padding:4px 10px; background:var(--fill); border-radius:10px }
+.taskPanel header [data-status="ready"] { color:var(--blue); background:var(--selected) }
+.taskUsage,.budgetFields { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px }
+.taskUsage { margin:20px 0; font-size:13px; font-variant-numeric:tabular-nums }
+.taskUsage > div > div { display:flex; flex-wrap:wrap; gap:0 8px; justify-content:space-between }
+.taskUsage progress { display:block; width:100%; height:6px; margin-top:5px; accent-color:var(--blue) }
+.taskLimits { margin-top:12px; padding:12px 5px 0 }
+.taskLimits input { resize:none }
+.taskEvents { border-bottom:1px solid var(--line); margin-bottom:18px }
+.taskEvents summary { white-space:nowrap; text-overflow:ellipsis; overflow:hidden }
+.taskEvents p { display:flex; flex-wrap:wrap; gap:4px 20px }
+.taskEvents ol { max-height:32dvh; overflow:auto; padding-left:28px; line-height:2 }
+.taskEvents li { white-space:pre-wrap }
+.transcript { max-height:55dvh; overflow:auto; position:relative; padding:2px 4px }
+.transcript article > h3 { display:flex; gap:10px; align-items:center; margin-bottom:5px; color:var(--blue) }
+.transcript article { margin-bottom:20px }
+.transcript .user p { white-space:pre-wrap; line-height:1.85 }
+.taskMarkdown { line-height:1.75; overflow-wrap:anywhere }
+.taskMarkdown p,.taskMarkdown ul,.taskMarkdown ol { margin:.55em 0 }
+.taskMarkdown pre { overflow:auto; padding:12px; background:var(--fill); border-radius:8px }
+.taskMarkdown table { display:block; overflow-x:auto; border-collapse:collapse }
+.taskMarkdown td,.taskMarkdown th { border:1px solid var(--line); padding:4px 8px }
+.transcript .user h3 { justify-content:flex-end; color:var(--muted) }
+.transcript .user p { background:var(--fill); border-radius:17px 17px 4px 17px; margin-left:auto;
+  max-width:86%; width:fit-content; padding:10px 16px }
+.taskPanel .error { width:100% }
+.taskPanel .progress,.taskAction { display:flex; align-items:center; gap:10px; flex-wrap:wrap;
+  background:var(--panel); color:var(--muted); font-size:13px; border-radius:14px; padding:12px 16px; margin:10px 0 18px }
+.taskAction > span { flex:1; min-width:min(220px,100%) }
+.taskAction p { flex-basis:100% }
+.taskAction label { flex:1; min-width:115px; margin:0 }
+.taskAction input { background:var(--raised); resize:none }
+.taskPanel .progress button,.taskAction button { margin-left:auto; background:var(--fill); color:var(--blue) }
+.taskPanel .taskComposer textarea { min-height:66px }
+.taskError.error { position:sticky; top:8px; z-index:1; border:1px solid var(--warn); overflow-wrap:anywhere }
+.taskInputs { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-bottom:10px }
+.taskInputs .taskDesign { flex:1 1 164px; text-overflow:ellipsis }
+.taskInputs button { padding:8px 10px; color:var(--blue); gap:6px }
+.taskInputs .fileChip { text-align:left; justify-content:flex-start; line-height:1.5 }
+.taskComposer .good { margin:5px 4px 10px }
+.taskComposer a,.taskDelivery a { font-size:13px; color:var(--blue); text-underline-offset:3px }
+.codePanel.taskComparison { width:min(640px,94vw); max-height:90dvh; overflow:auto; overflow-wrap:anywhere }
+.taskComparison .compare { margin-bottom:0 }
+.taskComparison footer { flex-wrap:wrap }
+.taskDelivery { margin:12px 0 22px; border:1px solid var(--line); border-radius:20px; padding:18px 22px; background:var(--raised) }
+.taskDelivery h2 { font-size:17px }
+.taskDelivery h3 { font-size:15px }
+.taskDelivery header,.taskDelivery footer { flex-wrap:wrap }
+.taskDelivery footer { margin-top:14px; justify-content:flex-end }
+.taskDelivery footer small { margin-right:auto }
+.taskDelivery > header { margin-bottom:10px }
+.taskDelivery > .muted { margin:6px 0 12px }
+.taskDelivery p,.taskDelivery li,.taskDelivery small { white-space:pre-wrap }
+.taskDelivery button { font-size:13px }
+.taskDelivery .answer,.casePreview { background:var(--panel); padding:12px 15px; border-radius:12px; margin:10px 0 0 }
+.deliveryItem { border-top:1px solid var(--line); padding:16px 0; line-height:1.75 }
+.deliveryItem:last-child { padding-bottom:0 }
+.deliveryItem > p,.deliveryItem > fieldset,.deliveryItem .scopePoint small,.deliveryItem details { margin-top:8px }
+.deliveryItem .scopePoint small { display:block; margin-left:26px }
+.changeWarning { margin:14px 0; background:var(--panel); color:var(--warn); border-left:3px solid var(--warn);
+  padding:12px 15px; border-radius:4px 12px 12px 4px }
+.changeWarning button { color:var(--ink); background:var(--fill); margin-top:10px }
+.changeWarning details { color:var(--ink); margin-top:10px }
+.regressionList,.regression ul,.scopeChoices { overflow:auto; max-height:42dvh }
+.scopeChoices { padding:3px }
+.regressionRow { display:flex; align-items:flex-start; gap:10px; border-bottom:1px solid var(--line) }
+.regressionRow:has(input:checked) { background:var(--panel) }
+.regressionRow a { flex:none; padding:12px 4px }
+.regressionRow label { display:flex; flex:1; min-width:0; gap:10px; color:var(--ink); margin:0; padding:12px 4px;
+  align-items:flex-start; cursor:pointer }
+.regressionList input[type=checkbox] { flex:none; width:16px; height:16px; margin:3px 0; accent-color:var(--blue) }
+.regressionList small,.regressionList code { display:block; margin-top:4px }
+.regressionList code { font:12px/1.5 ui-monospace,monospace; color:var(--muted) }
+.regressionList strong { margin-right:4px; color:var(--blue) }
+.regressionList [data-priority=must] { color:var(--warn) }
+.regressionList [data-priority=verify] { color:var(--muted) }
+.draftReview > select { width:100%; margin:12px 0 4px; text-overflow:ellipsis; cursor:pointer; background:var(--panel);
+  padding:10px; border:1px solid var(--line); border-radius:10px }
+.draftReview .evidence { border-left:2px solid var(--blue); color:var(--muted); padding-left:12px; font-size:13px }
+.draftDiff { border-collapse:collapse; table-layout:fixed; width:100%; font-size:13px; margin:14px 0; text-align:left }
+.draftDiff th,.draftDiff td { border:1px solid var(--line); vertical-align:top; padding:7px 10px; white-space:pre-wrap }
+.draftDiff th { width:6.5em; font-weight:500; color:var(--muted) }
+.draftDiff th:not(:first-child) { width:auto }
+.draftDiff td:nth-child(2) { background:light-dark(#fff4f2,#392926) }
+.draftDiff td:nth-child(3) { background:light-dark(#ebf7f1,#18362f) }
+.casePreview p { color:var(--muted); font-size:13px }
+.casePreview ol,.changeWarning ol { margin:8px 0 0; padding-left:20px }
+.casePreview li + li { margin-top:8px }
+.modelSettings { width:min(540px,94vw); max-height:90dvh; overflow:auto; overflow-wrap:anywhere }
+.modelActions { display:grid; justify-items:end; gap:6px; flex:none; font-size:13px }
+.modelActions button { white-space:nowrap; padding:6px 10px }
+.roleSettings { margin-top:20px; border-top:1px solid var(--line); padding-top:18px }
+.roleSettings h3 { font-size:16px }
+.roleSettings select { width:100%; display:block; margin-top:5px; padding:9px; color:var(--ink); font-size:14px;
+  background:var(--panel); border-radius:10px; border:1px solid var(--line); cursor:pointer }
+.roleSettings .budgetFields label { margin:0 }
+.roleSettings input { resize:none }
+@media (max-width:540px) {
+  .taskInputs .taskDesign { flex-basis:110px }
+  .taskDelivery,.taskComparison { padding:14px }
+  .taskDelivery footer { gap:6px }
+  .taskDelivery footer button { padding:8px 10px }
+  .taskDelivery .step { gap:5px }
+  .taskDelivery .step textarea { padding:8px }
+  .draftDiff th,.draftDiff td { padding:5px }
+  .draftDiff th:first-child { width:4.5em }
+  .taskInputs .fileChip { width:100% }
+  .taskStart.start { margin-top:7vh }
+  .taskStart h1 { font-size:24px }
+  .taskUsage,.budgetFields { gap:10px }
+  .taskUsage > div > div { display:grid }
+  .taskPanel.detail h1 { font-size:19px }
+  .taskComposer footer .provider { width:100%; justify-content:flex-start }
+  .taskComposer .primary { margin-left:auto }
+  .modelSettings { padding:16px }
+  .modelSettings .modelRow { flex-direction:column; align-items:stretch }
+  .modelActions { display:flex; align-items:center; justify-content:space-between }
+}

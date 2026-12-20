@@ -1,30 +1,66 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, errorText, type Model } from './api'
+import { maxBudget, roleLabels, roles, type Capability, type ModelRoles, type RoleProps } from './tasks'
 
-export function ModelSettings({ models, refresh, close }: {
-  models: Model[]; refresh: () => Promise<void>; close: () => void
-}) {
+type Props = RoleProps & { saved: (value: ModelRoles) => void; refresh: () => Promise<void>; close: () => void }
+
+export function ModelSettings({ models, config, saved, roleError, reloadRoles, refresh, close }: Props) {
   const dialog = useRef<HTMLDialogElement>(null)
   const [adding, setAdding] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [testing, setTesting] = useState('')
+  const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
+  const active = models.find(m => m.active)
   useEffect(() => { dialog.current?.showModal() }, [])
 
-  async function save(path: string, data: object) {
+  async function perform(operation: () => Promise<void>) {
+    if (busy) return
     setError('')
+    setNotice('')
     setBusy(true)
     try {
-      await api(path, data)
-      await refresh()
-      setAdding(false)
+      await operation()
     } catch (reason) {
       setError(errorText(reason))
     } finally {
+      setTesting('')
       setBusy(false)
     }
   }
 
-  return <dialog ref={dialog} onClose={close} aria-label="模型设置" onCancel={e => { if (busy) e.preventDefault() }}>
+  function save(path: string, data: object) {
+    return perform(async () => {
+      await api(path, data)
+      await refresh()
+      setAdding(false)
+    })
+  }
+
+  function saveRoles(form: HTMLFormElement) {
+    const data = new FormData(form)
+    void perform(async () => {
+      const next = await api<ModelRoles>('model-roles', {
+        controller: data.get('controller') || null, analyst: data.get('analyst') || null,
+        generator: data.get('generator') || null, max_calls: Number(data.get('max_calls')),
+        max_tokens: Number(data.get('max_tokens')),
+      }, crypto.randomUUID(), 'PUT')
+      saved(next)
+      await refresh()
+      setNotice('模型角色与默认预算已保存。')
+    })
+  }
+
+  function testTools(model: Model) {
+    if (!config || !window.confirm('测试「' + model.name + '」的工具调用能力需要两次外部模型调用，可能产生费用。继续吗？')) return
+    setTesting(model.id)
+    void perform(async () => {
+      const result = await api<Capability>('models/' + model.id + '/capabilities', {})
+      saved({ ...config, capabilities: { ...config.capabilities, [model.id]: result } })
+    })
+  }
+
+  return <dialog className="modelSettings" ref={dialog} onClose={close} aria-label="模型设置" onCancel={e => { if (busy) e.preventDefault() }}>
     <header>
       <h2>{adding ? '添加外部模型' : '模型设置'}</h2>
       <button className="icon" aria-label="关闭" disabled={busy} onClick={close}><i>close</i></button>
@@ -43,14 +79,49 @@ export function ModelSettings({ models, refresh, close }: {
         <button className="primary" disabled={busy}>{busy ? '正在测试…' : '测试并保存'}</button>
       </footer>
     </form> : <>
-      <p className="muted">仅在测试连接或发起生成时访问外部模型。未配置时也能保存需求和编辑已有用例。</p>
+      <p className="muted">启用的模型是全局默认。工具调用测试会访问外部模型两次，可能计费。未配置时仍能保存需求和编辑已有用例。</p>
       {!models.length && <p>尚未配置外部模型</p>}
-      {models.map(m => <div className="modelRow" key={m.id}>
-        <div><strong>{m.name}</strong><small>{m.model} · {m.url}</small></div>
-        {m.active ? <span className="good">已启用</span> : <button disabled={busy}
-          onClick={() => void save('models/' + m.id + '/activate', {})}>启用</button>}
-      </div>)}
-      <footer><button className="primary" disabled={busy} onClick={() => setAdding(true)}><i>add</i>添加模型</button></footer>
+      {models.map(m => {
+        const capability = config?.capabilities[m.id]
+        return <section className="modelRow" key={m.id} aria-label={m.name}>
+          <div><strong>{m.name}</strong><small>{m.model} · {m.url}</small>
+            {capability ? <small role="status" className={capability.tools ? 'good' : 'unsupported'}>
+              {capability.tools ? '支持工具调用' : '工具调用未通过'} · {capability.message}</small>
+              : <small>工具调用未测试</small>}</div>
+          <div className="modelActions">
+            {m.active ? <span className="good">已启用</span> : <button disabled={busy}
+              onClick={() => void save('models/' + m.id + '/activate', {})}>启用</button>}
+            <button disabled={busy || !config} onClick={() => testTools(m)}>
+              {testing === m.id ? '测试中…' : '测试工具调用 · 2 次'}</button>
+          </div>
+        </section>
+      })}
+      <footer><button disabled={busy} onClick={() => { setAdding(true); setError(''); setNotice('') }}>
+        <i>add</i>添加模型</button></footer>
+      {roleError && <div className="error" role="alert">{roleError}<button onClick={reloadRoles}>重新读取模型设置</button></div>}
+      {config && <form className="roleSettings" onChange={() => setNotice('')} onSubmit={e => {
+        e.preventDefault()
+        saveRoles(e.currentTarget)
+      }}>
+        <h3>模型角色与任务预算</h3>
+        <p className="muted">新 Agent 任务的主控和分析模型需通过工具调用测试。生成模型用于用例设计。修改设置不会更换已有 Agent 任务的模型。</p>
+        <fieldset disabled={busy}>
+          {roles.map(role => <label key={role}>{roleLabels[role]}模型
+            <select name={role} aria-label={roleLabels[role] + '模型'} defaultValue={config[role] ?? ''}>
+              <option value="">跟随启用{active && ' · ' + active.name}</option>
+              {models.map(m => <option key={m.id} value={m.id}>{m.name} · {m.model}</option>)}
+            </select>
+          </label>)}
+          <div className="budgetFields">
+            <label>默认调用次数<input name="max_calls" type="number" required min={1} max={maxBudget.max_calls}
+              defaultValue={config.max_calls} /></label>
+            <label>默认 Token 上限<input name="max_tokens" type="number" required min={1000} max={maxBudget.max_tokens}
+              defaultValue={config.max_tokens} /></label>
+          </div>
+        </fieldset>
+        <footer>{notice && <span className="good" role="status">{notice}</span>}
+          <button className="primary" disabled={busy}>保存角色与预算</button></footer>
+      </form>}
     </>}
     {error && <p className="error" role="alert">{error}</p>}
   </dialog>

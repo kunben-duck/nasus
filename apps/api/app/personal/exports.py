@@ -11,16 +11,20 @@ MIME = {"xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.she
         "csv": "text/csv", "md": "text/markdown"}
 
 
-def case_rows(design):
+def case_rows(design, *, drafts=False):
     yield [aliases[0] for aliases in HEADERS.values()] + ["修订", "确认状态"]
     for point in design["points"]:
         for case in point["cases"]:
-            version = case["versions"][-1]
+            versions = case["versions"]
+            latest = versions[-1]
+            if drafts and latest["confirmed"]:
+                continue
+            version = latest if drafts else next((v for v in reversed(versions) if v["confirmed"]), latest)
             for n, step in enumerate(version["steps"], 1):
                 yield [case["number"], case["requirement_ref"] or design["id"], point["title"],
                        version["title"], version["precondition"], str(n), step["action"],
                        step["expected"], f"v{version['revision']}",
-                       "个人确认" if version["confirmed"] else "待复核"]
+                       "个人确认" if version["confirmed"] else "草稿（待复核）"]
 
 
 def point_rows(design):
@@ -65,9 +69,9 @@ def excel(rows, title):
 
 
 def export(design, kind, fmt):
-    if kind == "cases" and fmt in ("xlsx", "csv"):
-        rows = list(case_rows(design))
-        title = "测试用例"
+    if kind in ("cases", "drafts") and fmt in ("xlsx", "csv"):
+        rows = list(case_rows(design, drafts=kind == "drafts"))
+        title = "用例草稿" if kind == "drafts" else "测试用例"
     elif kind == "points" and fmt in ("xlsx", "md"):
         rows = list(point_rows(design))
         title = "测试点"

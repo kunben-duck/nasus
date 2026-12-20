@@ -12,7 +12,7 @@ const [command, ...args] = process.argv.slice(2)
 const commands = {
   start: ['-m', 'apps.api.app.personal', ...args],
   test: ['-m', 'unittest', 'discover', '-s', 'apps/api/personal_tests', '-v'],
-  package: ['-m', 'PyInstaller', '--noconfirm', '--distpath', 'output/personal/app',
+  package: ['-m', 'PyInstaller', '--noconfirm', '--distpath', process.env.NASUS_PERSONAL_DISTPATH || 'output/personal/app',
     '--workpath', 'output/personal/build', 'scripts/personal.spec'],
 }
 const result = spawnSync(python, commands[command], { stdio: 'inherit' })

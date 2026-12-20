@@ -1,10 +1,18 @@
+import type { TaskSummary } from './tasks'
+
 export type Model = { id: string; name: string; url: string; model: string; active: number }
 export type Status = 'draft' | 'queued' | 'unlocking' | 'sending' | 'waiting' | 'failed' | 'unknown' | 'cancelled' | 'ready' | 'confirmed' | 'scope' | 'paused'
-export type Summary = { id: string; project_id: string; title: string; status: Status; revision: number }
+export type Summary = {
+  id: string; project_id: string; title: string; status: Status; revision: number; mode?: 'auto' | 'staged' | 'imported'
+}
 export type Workspace = {
+  agent_enabled?: boolean
+  agent_ready?: boolean
   models: Model[]
+  generator_id: string | null
   projects: { id: string; name: string }[]
   designs: Summary[]
+  tasks: TaskSummary[]
 }
 export type Content = {
   title: string
@@ -40,13 +48,13 @@ export function pending(status?: Status) {
 
 const session = document.querySelector<HTMLMetaElement>('meta[name="personal-session"]')!.content
 
-async function request(path: string, body?: unknown, key?: string) {
+async function request(path: string, body?: unknown, key?: string, method: 'POST' | 'PUT' = 'POST') {
   const result = await fetch('/local/v1/' + path, {
-    method: body ? 'POST' : 'GET',
+    method: body === undefined ? 'GET' : method,
     headers: {
       'X-Personal-Session': session,
       ...(body && !(body instanceof File) ? { 'Content-Type': 'application/json' } : {}),
-      ...(key ? { 'Idempotency-Key': key } : {}),
+      ...(body === undefined ? {} : { 'Idempotency-Key': key ?? crypto.randomUUID() }),
     },
     body: body instanceof File ? body : body ? JSON.stringify(body) : undefined,
   })
@@ -57,8 +65,8 @@ async function request(path: string, body?: unknown, key?: string) {
   return result
 }
 
-export async function api<T>(path: string, body?: unknown, key?: string): Promise<T> {
-  return (await request(path, body, key)).json()
+export async function api<T>(path: string, body?: unknown, key?: string, method?: 'POST' | 'PUT'): Promise<T> {
+  return (await request(path, body, key, method)).json()
 }
 
 export async function download(design: Design, format: string) {

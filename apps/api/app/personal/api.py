@@ -1,6 +1,7 @@
 """Loopback-only web app. A fresh browser session is issued on every launch."""
 from __future__ import annotations
 
+import os
 import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -19,6 +20,10 @@ from .provider import Connection, ModelError
 from .storage import Conflict, Workspace
 from .tables import ImportCases, Selection, spreadsheet
 from .workflow import Action, Start, Workflow
+from .code_api import router as code_router
+from .code_service import CodeService
+from .agent_api import router as agent_router
+from .agent_service import AgentService
 
 
 class SaveCase(Contract):
@@ -32,18 +37,29 @@ CommandKey = Annotated[str, Header(alias="Idempotency-Key", min_length=8, max_le
 
 def create_app(workspace: Workspace, web: Path, origin: str):
     flow = Workflow(workspace)
+    code = CodeService(workspace)
+    agents = AgentService(workspace)
+    agent_enabled = os.environ.get("NASUS_PERSONAL_DISABLE_AGENT") != "1"
     token = secrets.token_urlsafe(32)
     index = (web / "personal.html").read_text(encoding="utf-8")
 
     @asynccontextmanager
     async def lifespan(app):
         flow.start()
+        code.start()
+        if agent_enabled:
+            agents.start()
         try:
             yield
         finally:
+            if agent_enabled:
+                agents.close()
+            code.close()
             flow.close()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.include_router(code_router(code))
+    app.include_router(agent_router(agents))
 
     @app.middleware("http")
     async def guard(request: Request, call_next):
@@ -54,6 +70,9 @@ def create_app(workspace: Workspace, web: Path, origin: str):
         if request.url.path.startswith("/local/") and not secrets.compare_digest(
                 headers.get("x-personal-session", "").encode(), token.encode()):
             return JSONResponse({"message": "应用已重启，请刷新页面。"}, status_code=403)
+        if (not agent_enabled and request.method != "GET"
+                and "tasks" in request.url.path.split("/")):
+            return JSONResponse({"message": "Agent 已停用，请改用新需求，或启用后重启。"}, 409)
         response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
         response.headers["Referrer-Policy"] = "no-referrer"
@@ -83,7 +102,7 @@ def create_app(workspace: Workspace, web: Path, origin: str):
 
     @app.get("/local/v1/workspace")
     def overview():
-        return workspace.overview()
+        return {**workspace.overview(), "agent_enabled": agent_enabled}
 
     @app.post("/local/v1/files")
     async def upload(request: Request, name: Annotated[str, Query(min_length=1, max_length=240)]):

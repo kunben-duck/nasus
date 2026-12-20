@@ -38,6 +38,16 @@ class Action(Contract):
     scope: Outline | None = None
 
 
+def is_generator(db, model_id):
+    return one(db, """SELECT COALESCE(generator,(SELECT id FROM models WHERE active=1))
+                      FROM agent_settings""")[0] == model_id
+
+
+def require_generator(db, model_id):
+    if not model_id or not is_generator(db, model_id):
+        raise Conflict("用例生成模型已变化，请刷新后重试。")
+
+
 def submit(db, identifier, command):
     if isinstance(command, Start):
         project = project_id(db, command.project)
@@ -72,7 +82,7 @@ def submit(db, identifier, command):
             set_outline(db, identifier, command.scope, confirm)
             if not confirm:
                 return {"id": identifier}
-            one(db, "SELECT id FROM models WHERE id=? AND active=1", command.model_id)
+            require_generator(db, command.model_id)
             return {"id": identifier, "job_id": schedule_batch(db, identifier, command.model_id)}
         if command.action == "answer" and status == "waiting" and command.answer:
             history[-1]["answer"] = command.answer
@@ -88,7 +98,7 @@ def submit(db, identifier, command):
         if previous["model_id"] != model_id:
             raise Conflict("请按原模型继续澄清。")
     else:
-        one(db, "SELECT id FROM models WHERE active=1 AND id=?", model_id)
+        require_generator(db, model_id)
     inputs = {"requirement": item["requirement"], "clarifications": history}
     phase = "review"
     if status in ("failed", "unknown", "cancelled", "paused"):
@@ -252,8 +262,7 @@ class Workflow:
                 db, job["design_id"], job["model_id"], job["phase"], job["input"]):
             reason = "任务输入或范围已变化，旧任务不能继续。"
         elif job["state"] == "queued":
-            active = one(db, "SELECT active FROM models WHERE id=?", job["model_id"])
-            if job["version"] != PROMPT_VERSION or not job["input_digest"] or not active["active"]:
+            if job["version"] != PROMPT_VERSION or not job["input_digest"] or not is_generator(db, job["model_id"]):
                 reason = "模型、模板或任务版本发生变化。已暂停，请核对当前模型后继续。"
         if not reason:
             return True

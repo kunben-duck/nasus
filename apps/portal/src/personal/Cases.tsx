@@ -6,6 +6,31 @@ function fields(version: Version): Content {
   return { title, precondition, steps }
 }
 
+export function CaseFields({ value, editing, busy, onChange }: {
+  value: Content; editing: boolean; busy: boolean; onChange: (value: Content) => void
+}) {
+  return <fieldset disabled={busy} className={editing ? 'editing' : ''}>
+    <label>用例标题<input aria-label="用例标题" readOnly={!editing} value={value.title} maxLength={2000}
+      onChange={e => onChange({ ...value, title: e.target.value })} /></label>
+    <label>前置条件<textarea rows={2} readOnly={!editing} value={value.precondition} maxLength={2000}
+      onChange={e => onChange({ ...value, precondition: e.target.value })} /></label>
+    <div className="step headings"><span>#</span><span>操作步骤</span><span>预期结果</span></div>
+    {value.steps.map((step, i) => <div key={i} className="step">
+      <span>{i + 1}</span>
+      {(['action', 'expected'] as const).map(key => <textarea key={key} rows={3}
+        aria-label={`第 ${i + 1} 步${key === 'action' ? '操作' : '预期'}`}
+        value={step[key]} readOnly={!editing} maxLength={2000}
+        onChange={e => onChange({ ...value, steps: value.steps.map((s, n) =>
+          n === i ? { ...s, [key]: e.target.value } : s) })} />)}
+      {editing && <button className="icon" aria-label="移除步骤" disabled={value.steps.length === 1}
+        onClick={() => onChange({ ...value, steps: value.steps.filter((_, n) => n !== i) })}><i>remove</i></button>}
+    </div>)}
+    {editing && <button disabled={value.steps.length >= 16} onClick={() => onChange({
+      ...value, steps: [...value.steps, { action: '', expected: '' }],
+    })}><i>add</i>添加步骤</button>}
+  </fieldset>
+}
+
 function Revision({ item, designId, refresh, setEditing, imported, partial }: {
   item: TestCase; designId: string; refresh: () => Promise<void>; setEditing: (value: boolean) => void
   imported: boolean; partial: boolean
@@ -50,26 +75,7 @@ function Revision({ item, designId, refresh, setEditing, imported, partial }: {
         : current.confirmed ? <span className="good">已确认</span> : <span>待复核</span>}
     </header>
     <small>{item.number}{item.source_row && ' · 表格第 ' + item.source_row + ' 行'}{item.requirement_ref && ' · ' + item.requirement_ref}</small>
-    <fieldset disabled={busy} className={draft ? 'editing' : ''}>
-      <label>用例标题<input aria-label="用例标题" readOnly={!draft} value={value.title} maxLength={2000}
-        onChange={e => setDraft({ ...value, title: e.target.value })} /></label>
-      <label>前置条件<textarea rows={2} readOnly={!draft} value={value.precondition} maxLength={2000}
-        onChange={e => setDraft({ ...value, precondition: e.target.value })} /></label>
-      <div className="step headings"><span>#</span><span>操作步骤</span><span>预期结果</span></div>
-      {value.steps.map((step, i) => <div key={i} className="step">
-        <span>{i + 1}</span>
-        {(['action', 'expected'] as const).map(key => <textarea key={key} rows={3}
-          aria-label={`第 ${i + 1} 步${key === 'action' ? '操作' : '预期'}`}
-          value={step[key]} readOnly={!draft} maxLength={2000}
-          onChange={e => setDraft({ ...value, steps: value.steps.map((s, n) =>
-            n === i ? { ...s, [key]: e.target.value } : s) })} />)}
-        {draft && <button className="icon" aria-label="移除步骤" disabled={value.steps.length === 1}
-          onClick={() => setDraft({ ...value, steps: value.steps.filter((_, n) => n !== i) })}><i>remove</i></button>}
-      </div>)}
-      {draft && <button disabled={value.steps.length >= 16} onClick={() => setDraft({
-        ...value, steps: [...value.steps, { action: '', expected: '' }],
-      })}><i>add</i>添加步骤</button>}
-    </fieldset>
+    <CaseFields value={value} editing={!!draft} busy={busy} onChange={setDraft} />
     {error && <p className="error" role="alert">{error}</p>}
     {!partial && (!historical || draft) && <footer>
       {draft ? <>
@@ -90,7 +96,7 @@ export function Cases({ design, refresh, editing, setEditing }: {
   design: Design; refresh: () => Promise<void>; editing: boolean; setEditing: (value: boolean) => void
 }) {
   const all = design.points.flatMap(p => p.cases)
-  const [selected, setSelected] = useState(all[0].id)
+  const [selected, setSelected] = useState(() => location.hash.split('/case/')[1] || all[0].id)
   const count = all.filter(c => c.versions.at(-1)?.confirmed).length
   const item = all.find(c => c.id === selected) ?? all[0]
   useEffect(() => {
