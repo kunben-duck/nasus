@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, field_validator
 
-from . import cycle_events, cycle_quality, cycle_runner, cycle_ui
+from . import cycle_events, cycle_login, cycle_quality, cycle_runner, cycle_ui
 from .agent_cases import EFFECTIVE_CASES
 from .design import Contract
 from .storage import Conflict, encode, new_id, one
@@ -80,6 +80,7 @@ class Start(Contract):
 
 class AutoOptions(Contract):
     url: str = Field(min_length=1, max_length=2048)
+    login_id: str = Field(default="", max_length=100)
     authorized: bool
     browser_authorized: bool
     title: str = Field(default="", max_length=120)
@@ -109,7 +110,9 @@ class Delegate(AutoOptions):
 class Action(Contract):
     revision: int = Field(ge=1)
     action: Literal["pause", "resume", "retry", "regress", "file", "assign", "fixed",
-                    "sign", "return", "supplement", "clarify"]
+                    "sign", "return", "supplement", "clarify", "reauth"]
+    login_id: str = Field(default="", max_length=100)
+    confirm_repeat: bool = False
     issue_id: str = Field(default="", max_length=100)
     owner: str = Field(default="", max_length=80)
     name: str = Field(default="", max_length=80)
@@ -132,6 +135,9 @@ def fingerprint(project, identifier, command):
         del fields["browser_authorized"]
     if not fields.get("auto_cases"):
         fields.pop("auto_cases", None)
+    for name in ("login_id", "confirm_repeat"):
+        if not fields.get(name):
+            fields.pop(name, None)
     payload = json.dumps([project, identifier, fields], sort_keys=True, allow_nan=False)
     return hashlib.sha256(payload.encode()).hexdigest()
 
@@ -149,10 +155,11 @@ def get(db, project, identifier):
 
 
 def summaries(db, project):
-    return [dict(row) for row in db.execute("""
+    return [dict(row, login_required=bool(row["login_required"])) for row in db.execute("""
         SELECT id,project_id,status,revision,created_at,updated_at,
                json_extract(data,'$.title') AS title, json_extract(data,'$.environment') AS environment,
                json_extract(data,'$.build') AS build,
+                json_extract(data,'$.login_required') AS login_required,
                json_extract(data,'$.delegation.design_id') AS design_id,
                json_extract(data,'$.delegation.stage') AS stage
         FROM test_cycles WHERE project_id=? ORDER BY updated_at DESC, rowid DESC""", (project,))]
@@ -247,7 +254,16 @@ def queue(cycle, kind, build, reason):
     record(cycle, reason + " · " + build, run_id=run["id"])
 
 
-def new(db, project, command):
+def _require_login(logins, project, origin, identifier):
+    if not logins or not identifier:
+        raise Conflict("请先完成本项目的统一认证登录。")
+    try:
+        logins.require(project, origin, identifier)
+    except cycle_login.LoginRequired:
+        raise Conflict("请先在本项目的被测系统专用窗口登录并确认。") from None
+
+
+def new(db, project, command, *, logins=None):
     one(db, "SELECT id FROM projects WHERE id=?", project)
     if not command.authorized:
         raise Conflict("请先核对执行范围并授权测试。")
@@ -256,7 +272,7 @@ def new(db, project, command):
     automatic = isinstance(command, AutoOptions)
     try:
         if automatic:
-            origin, entry = cycle_ui.entry_url(command.url)
+            origin, entry = (cycle_login.entry(command.url) if command.login_id else cycle_ui.entry_url(command.url))
         else:
             origin = cycle_runner.validate_origin(command.origin)
         if command.build_path:
@@ -272,7 +288,11 @@ def new(db, project, command):
                               FROM agent_settings""")[0]
         if not model_id:
             raise Conflict("用例理解或并行复核需要配置分析模型。可关闭模型选项后直接执行。")
-    cycle = command.model_dump(exclude={"cases", "origin", "url", "design_id", "design_revision", "include_code", "remember"})
+    cycle = command.model_dump(exclude={"cases", "origin", "url", "design_id", "design_revision",
+                                        "include_code", "remember", "login_id"})
+    if automatic and command.login_id:
+        _require_login(logins, project, origin, command.login_id)
+        cycle.update(login_required=True, _login_id=command.login_id, login_resume="", login_message="")
     identifier = new_id()
     if automatic:
         host = origin.split("://", 1)[1]
@@ -285,6 +305,8 @@ def new(db, project, command):
     cycle.update(id=identifier, project_id=project, revision=0, created_at=now(), origin=origin,
                  browser_authorized=False,
                  issues=[], runs=[], cases=[], signature=None, history=[], stale_reason="", _model=model_id)
+    if cycle.get("login_required"):
+        record(cycle, "已授权本周期及回归使用本项目同源的专用登录窗口")
     if isinstance(command, Delegate):
         from . import delegate_store
         delegate_store.start(db, cycle, command)
@@ -325,10 +347,23 @@ def check_action(db, cycle, command):
             raise Conflict("请填写准出人。")
 
 
-def act(db, cycle, command):
+def act(db, cycle, command, *, logins=None):
     check_action(db, cycle, command)
     kind, note, state = command.action, command.note.strip(), cycle["status"]
     run = cycle["runs"][-1]
+    if kind == "reauth":
+        if (not cycle.get("login_required") or state != "waiting_login" or cycle.get("_active")
+                or cycle["login_resume"] not in {"queued", "waiting_fix", "awaiting_signoff"}
+                or command.cases or command.auto_cases):
+            raise Conflict("当前任务不需要重新授权登录。")
+        if cycle["allow_writes"] and cycle["login_resume"] == "queued" and not command.confirm_repeat:
+            raise Conflict("本轮可能已经写入数据，请核实中断用例并明确同意重新执行。")
+        _require_login(logins, cycle["project_id"], cycle["origin"], command.login_id)
+        cycle.update(_login_id=command.login_id, status=cycle["login_resume"], login_resume="", login_message="")
+        record(cycle, "已重新授权同源专用登录窗口，保留原测试范围与完成记录", run_id=run["id"])
+        return
+    if command.login_id or command.confirm_repeat:
+        raise Conflict("只能在等待登录时重新绑定专用窗口。")
     if "delegation" in cycle:
         from . import delegate_store
         if command.cases or command.auto_cases:

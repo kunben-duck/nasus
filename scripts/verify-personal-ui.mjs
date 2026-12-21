@@ -8,6 +8,7 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as pause } from 'node:timers/promises'
+import { verifyLogin } from './verify-personal-login.mjs'
 
 const mode = process.argv[2]
 assert.ok(['--source', '--packaged'].includes(mode), 'Specify --source or --packaged')
@@ -30,7 +31,9 @@ const python = resolve(process.env.NASUS_PERSONAL_PYTHON || join('.nasus', 'pers
   win ? 'Scripts/python.exe' : 'bin/python'))
 const executable = resolve(process.env.NASUS_PERSONAL_DISTPATH || 'output/personal/app', desktop)
 const handoff = process.argv.includes('--with-handoff')
+const withLogin = process.argv.includes('--with-login')
 assert.ok(!handoff || packaged, '--with-handoff requires --packaged and a source Python environment')
+assert.ok(!withLogin || !packaged || handoff, 'Use --with-handoff to check login recovery in the packaged app')
 
 // No HTML id or selector matching the case. The expected text appears only after
 // the correct form interaction makes a real, same-origin request.
@@ -78,7 +81,7 @@ async function connect(url) {
       headers: { 'X-Personal-Session': session, 'Idempotency-Key': randomUUID(),
         'Content-Type': file ? 'application/octet-stream' : 'application/json' },
       body: file ? body : JSON.stringify(body),
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(path.endsWith('/login') ? 60000 : 15000),
     })
     if (expectedError) {
       assert.equal(response.status, expectedError, path)
@@ -128,7 +131,7 @@ async function verifyOriginal(api, targetUrl) {
   console.log('Passed', process.platform, mode, 'startup, approved case, automatic browser operation, assertion, replay and gate')
 }
 
-async function verifyGate(api, path) {
+async function verifyGate(api, path, observed = requests) {
   let detail
   for (let n = 0; n < 240; n++) {
     detail = await api(path)
@@ -140,7 +143,7 @@ async function verifyGate(api, path) {
     JSON.stringify([detail.status, detail.delegation?.issue, run.error, run.results.map(r => r.summary)]))
   assert.equal(run.report.passed, detail.delegation ? 2 : 1)
   assert.equal(detail.signature, null)
-  assert.deepEqual(requests.splice(0).sort(), detail.delegation ? ['/availability', '上海'] : ['上海'])
+  assert.deepEqual(observed.splice(0).sort(), detail.delegation ? ['/availability', '上海'] : ['上海'])
   const log = (await api('cycles/' + detail.id + '/output?limit=500')).filter(e => e.run_id === run.id)
   assert.ok(log.some(e => e.kind === 'activity.dependencies'))
   assert.ok(log.some(e => e.kind === 'report.created'))
@@ -258,6 +261,7 @@ try {
     })
     if (handoff) await launch(isolated, false, api => verifyHandoff(api, record))
   }
+  if (withLogin) await verifyLogin({ launch, handoff, page, importRequirement, verifyGate, sign })
 } finally {
   target.close()
   target.closeAllConnections()

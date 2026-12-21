@@ -13,8 +13,8 @@
 .dgStages [data-past=true] span { background:var(--cyTint) }
 .dgStages [aria-current] { color:var(--blue); font-weight:550 }
 .dgStages [aria-current] span { background:var(--selected) }
-.dgStages:is([data-state=blocked],[data-state=stale],[data-state=paused]) [aria-current] { color:var(--cyWaiting) }
-.dgStages:is([data-state=blocked],[data-state=stale],[data-state=paused]) [aria-current] span { background:var(--cyAlert) }
+.dgStages:is([data-state=blocked],[data-state=stale],[data-state=paused],[data-state=waiting_login]) [aria-current] { color:var(--cyWaiting) }
+.dgStages:is([data-state=blocked],[data-state=stale],[data-state=paused],[data-state=waiting_login]) [aria-current] span { background:var(--cyAlert) }
 .dgAssessment { padding:10px 0 0; font-size:13px }
 .dgAssessment summary { color:var(--blue) }
 .dgBody { margin-top:8px; padding:12px 14px; border-radius:12px; background:var(--raised); max-height:46dvh; overflow:auto }

@@ -67,6 +67,10 @@ def portal() -> Path:
 
 
 def _browser_cache():
+    if sys.platform == "win32":
+        # The Playwright driver also validates HTTPS when testing an authenticated
+        # application. Include trusted enterprise roots without disabling validation.
+        os.environ.setdefault("NODE_USE_SYSTEM_CA", "1")
     # When frozen, Playwright otherwise selects a private .local-browsers
     # directory inside the bundle. This package ships only its driver.
     if not getattr(sys, "frozen", False) or "PLAYWRIGHT_BROWSERS_PATH" in os.environ:

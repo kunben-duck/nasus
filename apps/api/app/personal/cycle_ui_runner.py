@@ -42,10 +42,12 @@ class _Traffic:
     Chromium never follows a server redirect unobserved. Playwright does not
     re-dispatch a route handler on all redirects, so never fulfill a redirect.
     """
+    observe_reads = frozenset()
+
     def __init__(self, origin, writes, stopping):
         self.url = httpx.URL(origin)
         self.methods = _READ | {"POST", "PUT", "PATCH", "DELETE"} if writes else _READ
-        self.writing = 0
+        self.pending = 0
         self.stopping = stopping
         self.problem = ""
         self.closing = False
@@ -72,6 +74,9 @@ class _Traffic:
         if self.problem:
             raise _Unavailable(self.problem)
 
+    async def check_page(self, page):
+        """Dedicated login windows additionally validate the current page."""
+
     async def deny_socket(self, route):
         self.problem = "浏览器用例不支持 WebSocket，已阻止连接。"
         await route.close()
@@ -79,7 +84,8 @@ class _Traffic:
     async def handle(self, route):
         from playwright.async_api import Error
         write = route.request.method not in _READ
-        self.writing += int(write)
+        observed = write or route.request.resource_type in self.observe_reads
+        self.pending += int(observed)
         try:
             await self._forward(route)
         except Error:
@@ -87,20 +93,27 @@ class _Traffic:
             if write:
                 self.problem = self.problem or "未确认页面写入结果，请检查测试数据。"
         finally:
-            self.writing -= int(write)
+            self.pending -= int(observed)
 
     async def settle(self, snapshot):
         # An optimistic update can appear before the server has accepted the
         # change. Never finish the step while its mutation is still in flight.
         end = monotonic() + ACTION_SECONDS
-        while self.writing:
+        while self.pending:
             self.check()
             if monotonic() >= end:
-                raise _Unavailable("页面仍有写入未完成，请核实结果后再操作。")
+                raise _Unavailable("页面仍有请求未完成，请核实结果后再操作。")
             await asyncio.sleep(LIVE_INTERVAL)
-            if self.writing:
+            if self.pending:
                 await snapshot("live")
         self.check()
+
+    def validate(self, req, url):
+        if not self.permitted(url):
+            raise _Unavailable("页面请求超出授权的测试环境，已阻止访问。")
+        if req.method not in self.methods:
+            raise _Unavailable("页面尝试发送未授权的请求，已阻止写入。")
+        cycle_runner.validate_path(url.raw_path.decode("ascii"))
 
     async def _forward(self, route):
         req = route.request
@@ -109,11 +122,7 @@ class _Traffic:
                 await route.abort()
                 return
             url = httpx.URL(req.url)
-            if not self.permitted(url):
-                raise _Unavailable("页面请求超出授权的测试环境，已阻止访问。")
-            if req.method not in self.methods:
-                raise _Unavailable("页面尝试发送未授权的请求，已阻止写入。")
-            cycle_runner.validate_path(url.raw_path.decode("ascii"))
+            self.validate(req, url)
             # No browser profile, saved identities, cookies or ambient HTTP credentials.
             headers = {k: v for k, v in req.headers.items() if k not in {
                 "host", "cookie", "authorization", "proxy-authorization", "connection",
@@ -173,6 +182,7 @@ async def _launch(playwright):
 async def _capture(page, target, scope):
     """Mark the target on the masked screenshot without changing page state."""
     from playwright.async_api import Error
+    await scope.check_page(page)
     if not scope.permitted(httpx.URL(page.url)):
         return None
     try:
@@ -182,6 +192,7 @@ async def _capture(page, target, scope):
                 box = await target.bounding_box(timeout=150)
         image = await page.screenshot(type="jpeg", quality=74, timeout=1200, caret="hide",
                                       mask=[page.locator(_MASK)], mask_color="#64748b")
+        await scope.check_page(page)
         if box and box["width"] and box["height"]:
             with Image.open(BytesIO(image)) as shot, BytesIO() as buf:
                 x, y = box["x"], box["y"]
@@ -245,6 +256,7 @@ async def _drive(page, origin, step, target, scope, live):
     """Sample during waits as well as at boundaries. Do not re-issue the action."""
     from playwright.async_api import Error
     scope.check()
+    await scope.check_page(page)
     automatic = isinstance(step, cycle_ui.Intent)
     unclear = ("无法确认唯一的页面目标，请核对用例描述和页面状态。" if automatic else
                "无法确认唯一的断言目标，请核对选择器。")
@@ -321,7 +333,6 @@ async def _discover(page, step, scope, snapshot):
 async def _run(origin, steps, allow_writes, progress, frame, stopping):
     from playwright.async_api import async_playwright, Error
     scope = _Traffic(origin, allow_writes, stopping)
-    evidence = []
     async with AsyncExitStack() as stack:
         try:
             await scope.start(stack)
@@ -338,42 +349,47 @@ async def _run(origin, steps, allow_writes, progress, frame, stopping):
             context.on("page", scope.popup)
         except (Error, OSError, cycle_runner._Unverified) as exc:
             raise _Unavailable("浏览器或测试环境不可用，请检查本机安装和网络。") from exc
-        for index, step in enumerate(steps, 1):
-            begin = monotonic()
-            if stopping():
-                raise InterruptedError("cycle stopped")
-            target = None
+        return await _run_steps(page, scope, origin, steps, progress, frame)
 
-            async def snapshot(phase):
-                frame(_meta(step, index, phase), await _capture(page, target, scope))
 
-            try:
-                if isinstance(step, cycle_ui.Intent):
-                    target = await _discover(page, step, scope, snapshot)
-                elif step.selector:
-                    target = page.locator("css=" + step.selector)
-                await snapshot("before")
-                status, actual = await _drive(page, origin, step, target, scope, lambda: snapshot("live"))
+async def _run_steps(page, scope, origin, steps, progress, frame):
+    """One plan, one set of evidence rules for both browser modes."""
+    evidence = []
+    for index, step in enumerate(steps, 1):
+        begin = monotonic()
+        if scope.stopping():
+            raise InterruptedError("cycle stopped")
+        target = None
+
+        async def snapshot(phase):
+            frame(_meta(step, index, phase), await _capture(page, target, scope))
+
+        try:
+            await scope.check_page(page)
+            if isinstance(step, cycle_ui.Intent):
+                target = await _discover(page, step, scope, snapshot)
+            elif step.selector:
+                target = page.locator("css=" + step.selector)
+            await snapshot("before")
+            status, actual = await _drive(page, origin, step, target, scope, lambda: snapshot("live"))
+            image = await _capture(page, target, scope)
+            if scope.pending:
+                await scope.settle(snapshot)
                 image = await _capture(page, target, scope)
-                if scope.writing:
-                    await scope.settle(snapshot)
-                    image = await _capture(page, target, scope)
-                scope.check()
-            except _Unavailable as exc:
-                status, actual = "unverified", str(exc)
-                image = None if scope.problem else await _capture(page, target, scope)
-            frame(_meta(step, index, "after", status, actual), image)
-            evidence.append(_evidence(step, index, status, actual, begin))
-            progress(evidence[-1].copy())
-            if status != "passed":
-                break
-        scope.closing = True
+            scope.check()
+        except _Unavailable as exc:
+            status, actual = "unverified", str(exc)
+            image = None if scope.problem else await _capture(page, target, scope)
+        frame(_meta(step, index, "after", status, actual), image)
+        evidence.append(_evidence(step, index, status, actual, begin))
+        progress(evidence[-1].copy())
+        if status != "passed":
+            break
+    scope.closing = True
     return evidence
 
 
-def execute(origin: str, case: dict, progress: Callable[[dict], None], *, allow_writes: bool,
-            frame: Callable[[dict, bytes | None], None], stopping: Callable[[], bool]) -> dict:
-    start = monotonic()
+def _validate_case(origin, case, allow_writes):
     try:
         origin = cycle_runner.validate_origin(origin)
         if not case["case_id"] or not isinstance(allow_writes, bool):
@@ -384,6 +400,20 @@ def execute(origin: str, case: dict, progress: Callable[[dict], None], *, allow_
             steps = cycle_ui.validate_plan(case["steps"])
     except (TypeError, KeyError, ValueError):
         raise Conflict("浏览器测试计划无效，请核对环境和步骤。") from None
+    return origin, steps
+
+
+def _result(case, evidence, start):
+    last = evidence[-1]
+    summary = f"{len(evidence)} 步全部通过" if last["status"] == "passed" else f"第 {last['index']} 步 · {last['actual']}"
+    return dict(case_id=case["case_id"], status=last["status"], summary=summary, steps=evidence,
+                duration_ms=round((monotonic()-start) * 1000))
+
+
+def execute(origin: str, case: dict, progress: Callable[[dict], None], *, allow_writes: bool,
+            frame: Callable[[dict, bytes | None], None], stopping: Callable[[], bool]) -> dict:
+    start = monotonic()
+    origin, steps = _validate_case(origin, case, allow_writes)
     if stopping():
         raise InterruptedError("cycle stopped")
     try:
@@ -393,7 +423,4 @@ def execute(origin: str, case: dict, progress: Callable[[dict], None], *, allow_
         evidence = [_evidence(steps[0], 1, "unverified", message, start)]
         frame(_meta(steps[0], 1, "after", "unverified", message), None)
         progress(evidence[0].copy())
-    last = evidence[-1]
-    summary = f"{len(evidence)} 步全部通过" if last["status"] == "passed" else f"第 {last['index']} 步 · {last['actual']}"
-    return dict(case_id=case["case_id"], status=last["status"], summary=summary, steps=evidence,
-                duration_ms=round((monotonic()-start) * 1000))
+    return _result(case, evidence, start)

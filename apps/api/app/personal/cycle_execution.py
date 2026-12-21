@@ -132,8 +132,13 @@ def _case(service, cycle, case, requires):
         from . import cycle_ui_runner
         if case.get("auto_ui"):
             case = {**case, "entry_path": cycle["entry_path"]}
-        result = cycle_ui_runner.execute(cycle["origin"], case, progress, allow_writes=cycle["allow_writes"],
-                                         frame=frame, stopping=service.stop.is_set)
+        if cycle.get("login_required"):
+            result = service.logins.execute_ui(cycle, case, progress, frame=frame, stopping=service.stop.is_set)
+        else:
+            result = cycle_ui_runner.execute(cycle["origin"], case, progress, allow_writes=cycle["allow_writes"],
+                                             frame=frame, stopping=service.stop.is_set)
+    elif cycle.get("login_required"):
+        result = service.logins.execute_http(cycle, case, progress)
     else:
         result = cycle_runner.execute(cycle["origin"], case, progress)
     status = {"passed": "completed", "failed": "failed", "unverified": "unknown"}[result["status"]]
@@ -148,7 +153,7 @@ def _case(service, cycle, case, requires):
     return node[0]
 
 
-def _batches(cases, priority, allow_writes=False):
+def _batches(cases, priority, allow_writes=False, *, max_batch=3):
     # Reproduce previous failures first. Never overlap a mutation with other cases.
     for first in (True, False):
         batch = []
@@ -161,7 +166,7 @@ def _batches(cases, priority, allow_writes=False):
                 yield batch
                 batch = []
             batch.append(case)
-            if write or len(batch) == 3:
+            if write or len(batch) == max_batch:
                 yield batch
                 batch = []
         if batch:
@@ -221,8 +226,11 @@ def execute(service, cycle, check_build):
     if not error:
         completed = {r["case_id"] for r in run["results"]}
         remaining = [case for case in cycle["cases"] if case["case_id"] not in completed]
-        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="cycle-case") as pool:
-            for batch in _batches(remaining, run["priority"], cycle["allow_writes"]):
+        # A signed-in run owns one interactive tab. Never queue another authorized
+        # operation behind an expired login or overlap that tab across cases.
+        parallelism = 1 if cycle.get("login_required") else 3
+        with ThreadPoolExecutor(max_workers=parallelism, thread_name_prefix="cycle-case") as pool:
+            for batch in _batches(remaining, run["priority"], cycle["allow_writes"], max_batch=parallelism):
                 with service.ws.transaction(write=True) as db:
                     if not _checkpoint(db, cycle):
                         return

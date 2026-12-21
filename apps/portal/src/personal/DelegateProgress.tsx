@@ -11,7 +11,7 @@ type Controls = {
 export function DelegateProgress({ cycle, ...controls }: Controls) {
   const data = cycle.delegation
   if (!data) return null
-  const current = position(data.stage, cycle.status)
+  const current = position(data.stage, cycle.status, cycle.login_resume)
   const needsInput = cycle.status === 'blocked' && data.stage !== 'execution'
   return <section className="dgFlow" aria-label="全程测试进度">
     <ol className="dgStages" data-state={cycle.status}>

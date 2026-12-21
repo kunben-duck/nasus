@@ -1,6 +1,7 @@
 import type { Summary } from './api'
 import type { CycleStatus } from './cycles'
 import { blankTarget, buildOptions, startAddress, type Target } from './cycleConfig.ts'
+import { loginBinding, type LoginChoice } from './cycleLogin.ts'
 import type { OutputEvent } from './nodeOutput'
 
 export type Delegation = {
@@ -13,11 +14,12 @@ export type Delegation = {
 
 export type ProjectDefaults = Partial<Pick<Target, 'environment' | 'build_path' | 'build_field'
   | 'auto_regress' | 'auto_bug' | 'parallel_review'> & {
-    url: string; include_code: boolean; model_planning: boolean
+    url: string; include_code: boolean; model_planning: boolean; login_required: boolean
   }>
 
 export type Settings = {
   target: Target; url: string; allow_writes: boolean
+  login: LoginChoice
   include_code: boolean; model_planning: boolean; remember: boolean
 }
 
@@ -30,6 +32,7 @@ export function fromDefaults(defaults: ProjectDefaults): Settings {
   }
   return {
     target, url: defaults.url ?? '', allow_writes: false, remember: true,
+    login: defaults.login_required ? 'required' : 'off',
     include_code: !!defaults.include_code, model_planning: !!defaults.model_planning,
   }
 }
@@ -37,6 +40,7 @@ export function fromDefaults(defaults: ProjectDefaults): Settings {
 export function changeAddress(data: Settings, url: string): Settings {
   return {
     ...data, url, allow_writes: false,
+    login: data.login === 'off' ? 'off' : 'required',
     target: { ...data.target, build: '', environment: '', build_path: '', build_field: 'build', auto_regress: false },
   }
 }
@@ -48,6 +52,7 @@ export function requestFor(projectId: string, design: Summary, settings: Setting
   const { build_path, build_field } = buildOptions(target)
   return {
     design_id: design.id, design_revision: design.revision, url: startAddress(url),
+    ...loginBinding(settings.login, projectId, url),
     authorized: true, browser_authorized: true, allow_writes, include_code, remember, model_planning,
     auto_bug: target.auto_bug, auto_regress: target.auto_regress, parallel_review: target.parallel_review,
     ...(target.environment.trim() && { environment: target.environment.trim() }),
@@ -59,7 +64,8 @@ export function requestFor(projectId: string, design: Summary, settings: Setting
 
 export const stages = ['需求评估', '测试设计', '用例复核', '测试执行', '缺陷与报告', '人工准出']
 
-export function position(stage: Delegation['stage'], status: CycleStatus) {
+export function position(stage: Delegation['stage'], status: CycleStatus, resume?: CycleStatus | '') {
+  if (status === 'waiting_login' && resume) status = resume
   if (stage === 'analysis') return 0
   if (stage === 'planning' || stage === 'generation') return 1
   if (stage === 'review' || stage === 'admission') return 2

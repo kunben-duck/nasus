@@ -6,20 +6,43 @@ import logging
 import time
 from threading import Event, Thread
 
-from . import cycle_events, cycle_execution, cycle_quality, cycle_runner, cycle_store as store, delegate_store
+from . import (cycle_events, cycle_execution, cycle_login, cycle_quality, cycle_runner,
+               cycle_store as store, delegate_store)
 from .storage import Conflict, new_id
 
 LOG = logging.getLogger(__name__)
 WATCH_SECONDS = 30
 
 
-def check_build(cycle):
+def _read_build(cycle, logins):
+    if cycle.get("login_required"):
+        return logins.read_build(cycle)
+    return cycle_runner.read_build(cycle["origin"], cycle["build_path"], cycle["build_field"])
+
+
+def check_build(cycle, logins=None):
     if cycle["build_path"]:
-        actual = cycle_runner.read_build(cycle["origin"], cycle["build_path"], cycle["build_field"])
+        actual = _read_build(cycle, logins)
         if cycle.get("_bind_build"):
             return actual
         if actual != cycle["build"]:
             raise Conflict("环境构建与本轮授权版本不一致，不能沿用本轮结论。请核对构建或发起新构建回归。")
+
+
+def _wait_login(db, cycle, resume):
+    """Preserve the frozen run. Reauthorizing a build check must never sign a report."""
+    run_id = cycle["runs"][-1]["id"]
+    message = "专用窗口已关闭、登录过期或访问受限，请登录被测系统并重新授权。"
+    if resume == "queued":
+        message += "已完成用例会保留，中断的用例将从头执行。"
+        cycle_events.finish_open(db, cycle["id"], run_id, "activity.blocked", message)
+    elif resume == "awaiting_signoff":
+        message += "恢复后仍需人工重新签署。"
+    cycle.update(status="waiting_login", login_resume=resume, login_message=message, _active=False)
+    node = (new_id(), "controller", "统一认证")
+    cycle_execution.event(db, cycle, *node, "activity.waiting", message)
+    cycle["_login_node"] = node[0]
+    store.record(cycle, message, run_id=run_id)
 
 
 def _interrupt(db, cycle, message):
@@ -53,6 +76,8 @@ def _manual_event(db, cycle, action):
         return
     if action in ("sign", "return"):
         node_id, role, label = run["gate_id"], "gate", "人工准出"
+    elif action == "reauth":
+        node_id, role, label = cycle.pop("_login_node"), "controller", "统一认证"
     elif action in ("file", "assign", "fixed"):
         node_id, role, label = new_id(), "defects", "缺陷跟踪"
     else:
@@ -69,6 +94,7 @@ def _manual_event(db, cycle, action):
 class CycleService:
     def __init__(self, workspace):
         self.ws = workspace
+        self.logins = cycle_login.LoginManager()
         self.stop = Event()
         self.wake = Event()
         self.worker = Thread(target=self._loop, name="personal-cycles", daemon=True)
@@ -83,29 +109,38 @@ class CycleService:
     def close(self):
         self.stop.set()
         self.wake.set()
+        self.logins.close()
         for thread in (self.worker, self.watcher):
             thread.join(timeout=2)
 
     def dispatch(self, project, command, key, identifier=None):
         digest = store.fingerprint(project, identifier, command)
+        expired = False
         if identifier and command.action == "sign":
             with self.ws.transaction() as db:
                 if prior := store.replay(db, key, digest):
                     return {"id": prior}
                 cycle = store.get(db, project, identifier)
                 store.check_action(db, cycle, command)
-            check_build(cycle)
+            try:
+                check_build(cycle, self.logins)
+            except cycle_login.LoginRequired:
+                expired = True
         with self.ws.transaction(write=True) as db:
             if prior := store.replay(db, key, digest):
                 return {"id": prior}
             if identifier:
                 cycle = store.get(db, project, identifier)
-                store.act(db, cycle, command)
-                if command.action == "resume" and cycle.get("_active"):
-                    cycle["status"] = "running"
-                _manual_event(db, cycle, command.action)
+                if expired:
+                    store.check_action(db, cycle, command)
+                    _wait_login(db, cycle, "awaiting_signoff")
+                else:
+                    store.act(db, cycle, command, logins=self.logins)
+                    if command.action == "resume" and cycle.get("_active"):
+                        cycle["status"] = "running"
+                    _manual_event(db, cycle, command.action)
             else:
-                cycle = store.new(db, project, command)
+                cycle = store.new(db, project, command, logins=self.logins)
             store.save(db, cycle)
             db.execute("INSERT INTO cycle_receipts VALUES(?,?,?)", (key, digest, cycle["id"]))
         self.wake.set()
@@ -138,11 +173,13 @@ class CycleService:
                 return False
             snapshot = json.loads(row[0])
             reason = store.stale(db, snapshot)
-        build, message = "", ""
+        build, message, expired = "", "", False
         if not reason:
             try:
-                build = cycle_runner.read_build(snapshot["origin"], snapshot["build_path"], snapshot["build_field"])
+                build = _read_build(snapshot, self.logins)
                 message = "等待新构建 · 当前 " + build
+            except cycle_login.LoginRequired:
+                expired = True
             except Conflict as exc:
                 message = str(exc)
         with self.ws.transaction(write=True) as db:
@@ -152,6 +189,9 @@ class CycleService:
             if reason or (reason := store.stale(db, cycle)):
                 cycle.update(status="stale", stale_reason=reason)
                 store.record(cycle, reason)
+                store.save(db, cycle)
+            elif expired:
+                _wait_login(db, cycle, "waiting_fix")
                 store.save(db, cycle)
             elif build and not any(r["build"] == build for r in cycle["runs"]):
                 store.queue(cycle, "regression", build, "检测到新构建，自动回归")
@@ -184,7 +224,13 @@ class CycleService:
                 cycle = delegate_flow.advance(self, cycle)
                 if cycle is None:
                     return True
-            cycle_execution.execute(self, cycle, check_build)
+            cycle_execution.execute(self, cycle, lambda current: check_build(current, self.logins))
+        except cycle_login.LoginRequired:
+            with self.ws.transaction(write=True) as db:
+                current = store.get(db, cycle["project_id"], cycle["id"])
+                if current.get("_active") and current["runs"][-1]["id"] == run["id"]:
+                    _wait_login(db, current, "queued")
+                    store.save(db, current)
         except Exception:
             LOG.exception("Cycle interrupted")
             with self.ws.transaction(write=True) as db:

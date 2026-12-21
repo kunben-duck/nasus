@@ -2,10 +2,11 @@ import type { Content } from './api'
 import type { Delegation } from './delegation'
 
 export type CycleStatus = 'queued' | 'running' | 'paused' | 'blocked' | 'awaiting_issue'
-  | 'waiting_fix' | 'awaiting_signoff' | 'returned' | 'released' | 'stale'
+  | 'waiting_fix' | 'waiting_login' | 'awaiting_signoff' | 'returned' | 'released' | 'stale'
 
 export type CycleSummary = {
   design_id?: string; stage?: Delegation['stage']
+  login_required?: boolean
   id: string; project_id: string; title: string; environment: string; build: string
   status: CycleStatus; revision: number; updated_at: string; created_at: string
 }
@@ -57,7 +58,8 @@ export type Start = {
 
 export type Action = {
   revision: number; action: 'pause' | 'resume' | 'retry' | 'regress' | 'file' | 'assign'
-    | 'fixed' | 'sign' | 'return' | 'supplement' | 'clarify'
+    | 'fixed' | 'sign' | 'return' | 'supplement' | 'clarify' | 'reauth'
+  login_id?: string; confirm_repeat?: boolean
   issue_id?: string; owner?: string; note?: string; build?: string; name?: string
   report_id?: string; cases?: Binding[]; browser_authorized?: boolean; auto_cases?: CaseRef[]
 }
@@ -85,6 +87,7 @@ export type Issue = {
 }
 export type Cycle = CycleSummary & {
   delegation?: Delegation
+  login_message?: string; login_resume?: '' | 'queued' | 'waiting_fix' | 'awaiting_signoff'
   auto_ui?: boolean; entry_path?: string; model_planning?: boolean; build_source?: 'manual' | 'probe' | 'unknown'
   origin: string; build_path: string; build_field: string; auto_regress: boolean; auto_bug: boolean
   allow_writes: boolean; browser_authorized?: boolean; parallel_review: boolean; cases: TestCase[]
@@ -95,7 +98,7 @@ export type Cycle = CycleSummary & {
 
 export const cycleLabels: Record<CycleStatus, string> = {
   queued: '已排队', running: '执行中', paused: '已暂停', blocked: '执行受阻',
-  awaiting_issue: '待提单', waiting_fix: '待修复与回归', awaiting_signoff: '待人工准出',
+  awaiting_issue: '待提单', waiting_fix: '待修复与回归', waiting_login: '等待登录', awaiting_signoff: '待人工准出',
   returned: '已退回补测', released: '已准出', stale: '版本已变化',
 }
 export const runLabels: Record<Run['kind'], string> = {

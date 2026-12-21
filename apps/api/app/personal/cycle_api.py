@@ -1,9 +1,9 @@
 """Project-scoped commands and immutable test evidence."""
 from fastapi import APIRouter, Response
 
-from . import cycle_quality, cycle_store as store
+from . import cycle_login, cycle_quality, cycle_store as store
 from .agent_api import Key
-from .storage import Conflict
+from .storage import Conflict, one
 
 
 def validation_message(exc):
@@ -44,6 +44,12 @@ def router(service):
     @api.post("/auto")
     def auto_start(project_id: str, command: store.AutoStart, key: Key):
         return service.dispatch(project_id, command, key)
+
+    @api.post("/login")
+    def login(project_id: str, command: cycle_login.LoginCommand, key: Key):
+        with service.ws.transaction() as db:
+            one(db, "SELECT id FROM projects WHERE id=?", project_id)
+        return service.logins.command(project_id, command.action, command.url, command.login_id)
 
     @api.get("/delegate-defaults")
     def defaults(project_id: str):

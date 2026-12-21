@@ -185,14 +185,26 @@ def _resolve(host, port, deadline):
     return addresses[0][4][0]
 
 
-async def _exchange(url, step, target, remaining):
-    # One fresh, direct connection. Pin the validated address, preserve Host and
-    # TLS identity, do not inherit cookies, retry requests or follow redirects.
+def _request_parts(step):
     headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
     payload = None
     if step.body is not None:
         headers["Content-Type"] = "application/json"
         payload = _serialize(step.body).encode()
+    return headers, payload
+
+
+def _check_response(status, media, encoding):
+    if _indeterminate(status):
+        raise _Unverified(f"HTTP {status}，请核对环境、访问权限和服务状态。")
+    if media in ("text/html", "text/event-stream") or encoding.lower() != "identity":
+        raise _Unverified(f"HTTP {status}，无法确认业务响应格式。")
+
+
+async def _exchange(url, step, target, remaining):
+    # One fresh, direct connection. Pin the validated address, preserve Host and
+    # TLS identity, do not inherit cookies, retry requests or follow redirects.
+    headers, payload = _request_parts(step)
     request = httpx.Request(step.method, url, headers=headers, content=payload,
                             extensions={"timeout": httpx.Timeout(remaining).as_dict()})
     verify = True
@@ -206,12 +218,8 @@ async def _exchange(url, step, target, remaining):
         response = await transport.handle_async_request(request)
         try:
             status = response.status_code
-            if _indeterminate(status):
-                raise _Unverified(f"HTTP {status}，请核对环境、访问权限和服务状态。")
             media = response.headers.get("content-type", "").split(";")[0].strip().lower()
-            if media in ("text/html", "text/event-stream") or response.headers.get(
-                    "content-encoding", "identity").lower() != "identity":
-                raise _Unverified(f"HTTP {status}，无法确认业务响应格式。")
+            _check_response(status, media, response.headers.get("content-encoding", "identity"))
             raw = bytearray()
             async for chunk in response.aiter_raw():
                 if len(raw) + len(chunk) > MAX_RESPONSE:
@@ -249,6 +257,10 @@ def _request(origin, step):
         raise _Unverified("测试环境响应超时，未重发请求。") from None
     except (OSError, ValueError, httpx.HTTPError, httpx.InvalidURL):
         raise _Unverified("测试环境连接或传输异常，未重发请求。") from None
+    return _decode(step, status, raw, media)
+
+
+def _decode(step, status, raw, media):
     data = None
     if step.field or (status not in (204, 205) and (media == "application/json" or media.endswith("+json"))):
         try:
@@ -281,12 +293,13 @@ def _same(left, right):
     return left == right
 
 
-def read_build(origin: str, path: str, field: str) -> str:
+def read_build(origin: str, path: str, field: str, *, fetch=None) -> str:
     try:
         if not field:
             raise ValueError
+        origin = validate_origin(origin)
         step = Step(method="GET", path=path, status=200, field=field, expected=None)
-        status, data = _request(validate_origin(origin), step)
+        status, data = fetch(step) if fetch is not None else _request(origin, step)
         value = _lookup(data, field)
         if status == 200 and type(value) in (str, int):
             name = str(value).strip()
@@ -300,9 +313,9 @@ def read_build(origin: str, path: str, field: str) -> str:
     raise Conflict("构建探测未返回可用的版本号，请检查环境、路径和构建字段。")
 
 
-def _evaluate(origin, step):
+def _evaluate(origin, step, fetch=None):
     try:
-        status, data = _request(origin, step)
+        status, data = fetch(step) if fetch is not None else _request(origin, step)
     except _Unverified as exc:
         return "unverified", str(exc)
     if status != step.status:
@@ -320,7 +333,7 @@ def _evaluate(origin, step):
     return "passed", f"HTTP {status}" + (f"，字段 {step.field} 与预期一致。" if step.field else "。")
 
 
-def execute(origin: str, case: dict, progress: Callable[[dict], None]) -> dict:
+def execute(origin: str, case: dict, progress: Callable[[dict], None], *, fetch=None, allow_writes=False) -> dict:
     """Stop at the first failed or indeterminate step. Progress can pause the caller."""
     start = monotonic()
     try:
@@ -330,10 +343,14 @@ def execute(origin: str, case: dict, progress: Callable[[dict], None]) -> dict:
         steps = [Step.model_validate(s.model_dump() if isinstance(s, Step) else s) for s in case["steps"]]
     except (ValueError, TypeError, KeyError):
         raise Conflict("执行计划无效，请核对测试环境和步骤。") from None
+    # A user-authorized browser transport must check the complete scope before
+    # issuing even the first GET of a mixed read/write case.
+    if fetch is not None and allow_writes is not True and any(step.method != "GET" for step in steps):
+        raise Conflict("本次任务未授权接口写入，未发送任何请求。")
     evidence = []
     for index, step in enumerate(steps, 1):
         begin = monotonic()
-        status, actual = _evaluate(origin, step)
+        status, actual = _evaluate(origin, step, fetch)
         expected = f"HTTP {step.status}"
         if step.field:
             expected += f"，{step.field} = " + _serialize(step.expected)[:200]

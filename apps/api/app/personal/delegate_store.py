@@ -53,7 +53,8 @@ def start(db, cycle, command):
     cycle["title"] = command.title.strip() or "全程测试 · " + " ".join(text.split())[:70]
     if command.remember:
         cycle["_template"] = {name: cycle[name] for name in _TEMPLATE}
-        cycle["_template"].update(url=command.url.strip(), include_code=command.include_code)
+        cycle["_template"].update(url=command.url.strip(), include_code=command.include_code,
+                                  login_required=bool(command.login_id))
     store.queue(cycle, "initial", cycle["build"], "已授权 nasus 全程测试 · 需求 v" + str(command.design_revision))
     store.record(cycle, "仅纳入本需求复核通过的用例 · 隔离浏览器与同源接口 · " +
                  ("允许写入" if command.allow_writes else "只读请求") + " · 最终由人工准出")

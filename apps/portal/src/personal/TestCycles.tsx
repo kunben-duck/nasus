@@ -5,6 +5,7 @@ import { AutoCycleSetup } from './AutoCycleSetup'
 import { CycleOutput } from './CycleOutput'
 import { DelegateSetup, type DelegateProps } from './DelegateSetup'
 import { DelegateProgress, DelegateSupplement } from './DelegateProgress'
+import { CycleLogin } from './LoginPanel'
 import { position, stages } from './delegation'
 import type { BrowserTarget } from './browserTracks'
 import {
@@ -257,6 +258,7 @@ function CycleDetails({ cycle, path, onAsk, start, supplement, ...controls }: Co
         </button>}
       </div>}
       {status === 'paused' && <p className="cyHint">已暂停调度。已发出的请求会保留结果。</p>}
+      {cycle.login_required && <CycleLogin key={status} cycle={cycle} {...controls} />}
       {cycle.stale_reason && <p className="cyWarn">{cycle.stale_reason}</p>}
       {cycle.watch_message && <p className="cyHint">{cycle.watch_message}</p>}
       <div className="cyLine cyActions">
@@ -330,7 +332,8 @@ function RunControls({ cycle, send, disabled }: Controls & { cycle: Cycle }) {
       </label>}
       {action === 'regress' && !!build.trim() && !validBuild && <p className="cyWarn">该构建已有运行记录，请使用新构建。</p>}
       <p>目标 {cycle.environment} · {cycle.origin}{cycle.entry_path} · {cycle.cases.length} 条用例。请先核对测试范围。</p>
-      {browser && <p>本次将重新启动隔离浏览器，并在本机保存新的操作画面。</p>}
+      {cycle.login_required && <p>本次将复用专用窗口的登录，登录失效时暂停并等待你重新登录。</p>}
+      {browser && <p>本次将{cycle.login_required ? '使用专用浏览器' : '重新启动隔离浏览器'}，并在本机保存新的操作画面。</p>}
       {cycle.auto_ui && browser && <p>已生成的步骤保持不变，执行时重新识别页面元素。未生成计划的用例将重新解析。</p>}
       {cycle.model_planning && cycle.cases.some(c => !c.steps.length) &&
         <p>本地无法解析的用例将发送给分析模型，可能产生费用。</p>}
@@ -537,6 +540,12 @@ function ReportView({ cycle, run, latest, path, ...controls }: Controls & {
     <div className="cyReport taskMarkdown">
       <Suspense fallback={<pre>{report.markdown}</pre>}><MarkdownRenderer content={report.markdown} /></Suspense>
     </div>
+    {latest && cycle.status === 'waiting_login' && cycle.login_resume === 'awaiting_signoff' &&
+      <p role="alert" className="cyWarn">登录已失效，本次签署尚未完成。
+        <button type="button" className="cyLink"
+          onClick={() => document.getElementById('cycle-reauth')?.scrollIntoView({ block: 'center' })}>
+          前往登录</button>
+      </p>}
     {allowed && <Approval report={report} build={run.build} {...controls} />}
   </>
 }

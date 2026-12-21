@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, errorText, pending, type Design, type Summary } from './api'
 import type { RoleProps } from './tasks'
 import { cyclePath } from './cycles'
 import { changeAddress, fromDefaults, requestFor, type ProjectDefaults } from './delegation'
 import { EnvironmentFields } from './CycleSetup'
+import { LoginOption } from './LoginPanel'
+import { loginReady, type LoginChoice } from './cycleLogin'
 import './cycle-setup.css'
 
 export type DelegateProps = RoleProps & {
@@ -52,7 +54,12 @@ function DelegateForm({ projectId, project, initialId, designs, models, config, 
   const active = models.find(m => m.active)
   const analyst = models.find(m => m.id === (config?.analyst ?? active?.id))
   const generator = models.find(m => m.id === (config?.generator ?? active?.id))
-  const ready = design && !pending(design.status) && url.trim() && config && analyst && generator
+  const authenticated = loginReady(data.login, projectId, url)
+  const ready = design && !pending(design.status) && url.trim() && config && analyst && generator && authenticated
+  const changeLogin = useCallback((login: LoginChoice) => {
+    set(previous => ({ ...previous, login, allow_writes: false }))
+    warn('')
+  }, [])
   const usingDefaults = defaults.url && defaults.url === url
 
   async function start() {
@@ -104,7 +111,8 @@ function DelegateForm({ projectId, project, initialId, designs, models, config, 
         placeholder="https://qa.example.com/app#/orders" aria-required="true"
         onChange={e => { set(changeAddress(data, e.target.value)); warn('') }} /></label>
       <small>{usingDefaults && '已带入项目默认设置。'}请使用同源测试环境的最终入口，勿包含账号、密码或令牌。</small>
-      <label className="csCheck"><input type="checkbox" checked={allow_writes}
+      <LoginOption projectId={projectId} url={url} value={data.login} onChange={changeLogin} />
+      <label className="csCheck"><input type="checkbox" checked={allow_writes} disabled={!authenticated}
         onChange={e => set({ ...data, allow_writes: e.target.checked })} />
         允许同源写入和删除，仅本次任务及其回归有效</label>
       <label className="csCheck"><input type="checkbox" checked={target.auto_bug}
@@ -136,6 +144,9 @@ function DelegateForm({ projectId, project, initialId, designs, models, config, 
           : <p className="csWarn">请先在模型设置中添加并启用支持 JSON 输出的模型。</p>}
         <p>将向所选外部模型发送需求、补充说明和相关已确认用例{include_code && '，含项目代码分析摘要'}。多次模型调用可能计费。</p>
         <p>nasus 将自动纳入复核通过的用例（最多 50 条），使用隔离浏览器或按需求中明确的接口执行测试，并在本机保存证据与截图。最终准出由你签署。</p>
+        {data.login !== 'off' && <p>{authenticated
+          ? '授权后，nasus 会使用已确认的登录执行同源页面操作、接口用例和构建检查。'
+          : '请先在上方完成统一认证。'}</p>}
         <p className={allow_writes ? 'csWarn' : ''}>{allow_writes
           ? '已允许修改和删除数据，补测或回归可能再次写入。请使用隔离数据。'
           : '只执行只读请求。涉及写入的步骤会受阻。'}</p>
