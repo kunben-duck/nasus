@@ -37,7 +37,7 @@ class Node:
         recorder.protect(key)
         with recorder.bind():
             try:
-                return function(config, key, *args)
+                return function(config, key, *args, explore=bool(self.cycle.get("explore")))
             except provider.ModelError as exc:
                 raise provider.ModelError(recorder.safe(str(exc))[:300], unknown=exc.unknown) from None
 

@@ -17,15 +17,23 @@ def respond(url, key, body, *, on_delta=None):
     user = json.loads(body["messages"][1]["content"])
     ui = "在城市输入框输入“上海”，点击“查询”按钮，页面显示“可配送”。"
     api = "GET /availability 返回 HTTP 200，available = true。"
+    goal = "查询上海的配送范围，页面显示“可配送”。"
     if user == {"test": True}:
         result = {"ok": True}
     elif "需求质量评估" in system and user["requirement"] == ui + "\n" + api:
         result = dict(summary="可验证", risks=[], questions=[], criteria=[ui, api])
+    elif "需求质量评估" in system and user["requirement"] == goal:
+        result = dict(summary="有业务预期", risks=[], questions=[], criteria=[goal])
+    elif "revisable_ids" in user and user["requirement"] == goal:
+        result = dict(questions=[], points=[dict(title="配送范围查询", source=goal)], reuse=[], revisions=[])
     elif "revisable_ids" in user:
         result = dict(questions=[], points=[dict(title="配送查询", source=ui), dict(title="配送接口", source=api)],
                       reuse=[], revisions=[])
     elif "points" in user:
         cases = {
+            # Supply neither navigation instructions nor the names of controls.
+            goal: dict(title="配送范围查询", precondition="", steps=[
+                dict(action="查询上海的配送范围", expected="页面显示“可配送”")]),
             ui: dict(title="配送查询", precondition="", steps=[
                 dict(action="在城市输入框输入“上海”，点击“查询”按钮", expected="页面显示“可配送”")]),
             api: dict(title="配送接口", precondition="", steps=[

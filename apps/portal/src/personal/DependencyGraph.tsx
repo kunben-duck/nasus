@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
-import { cycleRoles, type OutputEvent } from './nodeOutput'
+import { activityRole, cycleRoles, type OutputEvent } from './nodeOutput'
 import './dependency-graph.css'
 
 type Props = { events: OutputEvent[]; replay: boolean; onSelect: (activityId: string) => void }
@@ -192,6 +192,7 @@ export function DependencyGraph({ events, replay, onSelect }: Props) {
         </svg>
         {nodes.map(n => {
           const upstream = [...n.requires].map(id => byId.get(id)?.number ?? '?')
+          const parent = byId.get(n.first.parent_activity_id ?? '')
           const relation = upstream.length > 1 ? '汇合' : '依赖'
           const count = n.products.size || n.notices
           const summary = [n.parallel && '并行', upstream.length && relation + ' #' + upstream.join('、#')]
@@ -199,7 +200,7 @@ export function DependencyGraph({ events, replay, onSelect }: Props) {
           return <button type="button" key={n.id} data-index={n.number} className="dgCard"
             data-state={n.status} style={{ left: n.x, top: n.y, width: cardWidth, height: cardHeight }}
             onFocus={() => setFocus(n.id)} onMouseEnter={() => setFocus(n.id)} onClick={() => onSelect(n.id)}>
-            <span className="dgMeta"><span>#{n.number} · {names[n.first.role] ?? '任务'}</span>
+            <span className="dgMeta"><span>#{n.number} · {activityRole(n.first.role, parent?.first.role, names)}</span>
               <span className="nmBadge" data-state={n.status}>{n.status}</span></span>
             <strong title={n.first.label}>{n.first.label}</strong>
             <span className="dgAction" title={n.action}>{n.action || '等待进度更新'}</span>

@@ -132,6 +132,10 @@ def _case(service, cycle, case, requires):
         from . import cycle_ui_runner
         if case.get("auto_ui"):
             case = {**case, "entry_path": cycle["entry_path"]}
+            if cycle.get("explore"):
+                from .cycle_explore import Explorer
+                from .cycle_journey import Journey
+                case["_explorer"] = Explorer(Journey(service.ws, cycle, case, node[0]), case)
         if cycle.get("login_required"):
             result = service.logins.execute_ui(cycle, case, progress, frame=frame, stopping=service.stop.is_set)
         else:
@@ -145,6 +149,8 @@ def _case(service, cycle, case, requires):
     with service.ws.transaction(write=True) as db:
         current = _current(db, cycle)
         run = current["runs"][-1]
+        if case.get("_explorer"):
+            case["_explorer"].finish(db, result)
         run["results"].append(result)
         run.setdefault("activities", {})[cid] = node[0]
         event(db, current, *node, "execution.result", result["summary"])

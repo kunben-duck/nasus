@@ -8,7 +8,9 @@ on:
       - .github/workflows/personal-package.yml
       - scripts/verify-personal-ui.mjs
       - scripts/verify-personal-login.mjs
+      - scripts/verify-personal-explore.mjs
       - scripts/verify_personal_delegate.py
+      - scripts/verify_personal_portal.py
       - scripts/personal.spec
       - scripts/personal_entry.py
       - apps/api/app/personal/delegate*.py
@@ -50,22 +52,22 @@ jobs:
         run: npm run verify:personal
       - run: npm run build:personal
         if: github.event_name == 'push'
-      - name: Test Windows startup, browser login, automatic regression and signoff
+      - name: Test Windows startup, browser exploration, login, regression and signoff
         if: runner.os == 'Windows'
         env:
           NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}
         run: |
           node scripts/personal.mjs start --help
-          node scripts/verify-personal-ui.mjs --source --with-login
+          node scripts/verify-personal-ui.mjs --source --with-login --with-explore
       - name: Build desktop package
         env:
           NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}
         run: node scripts/personal.mjs package
-      - name: Test Windows executable startup, login renewal, browser retest and signoff
+      - name: Test Windows executable startup, login renewal, new browser paths and signoff
         if: runner.os == 'Windows'
         env:
           NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}
-        run: node scripts/verify-personal-ui.mjs --packaged --with-handoff --with-login
+        run: node scripts/verify-personal-ui.mjs --packaged --with-handoff --with-login --with-explore
       - name: Exercise packaged workspace, Excel and history lookup
         if: github.event_name == 'workflow_dispatch'
         run: npm run verify:personal-package

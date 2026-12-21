@@ -13,7 +13,7 @@ test('delegation sends one saved requirement revision with explicit authorizatio
   assert.deepEqual(requestFor('p1', design, settings), {
     design_id: 'd1', design_revision: 2, url, authorized: true, browser_authorized: true,
     auto_bug: true, auto_regress: false, parallel_review: false, allow_writes: false,
-    remember: true, model_planning: false, include_code: false,
+    remember: true, model_planning: false, include_code: false, explore: true, visual_assist: false,
   })
   for (const invalid of [{ id: '' }, { revision: 0 }, { project_id: 'p2' }, { mode: 'imported' }, { mode: 'delegated' }]) {
     assert.throws(() => requestFor('p1', { ...design, ...invalid }, settings), /项目/)

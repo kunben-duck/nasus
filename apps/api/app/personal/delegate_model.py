@@ -17,11 +17,23 @@ _QUALITY = (
     '只问影响执行和判定的具体问题，最多 5 个。已明确的内容不要重复提问。'
     '不得将猜测、示例或风险当作预期。不要输出工具调用、执行指令或准出结论。'
 )
-_EXECUTION = (
+_EXPLORATION = (
+    '本次允许 nasus 在已授权页面寻找业务入口。对于有具体条件和结果的业务查询，不要求用户提供菜单、'
+    '页面路径、控件名或点击步骤。仅当缺少必要的业务数据或可核验结果时提问。'
+    '每条 criteria 和 source 要逐字摘录一条完整要求，含业务范围、输入、限制和全部预期。'
+    '每项查询作为单独用例，action 逐字摘录查询目标，expected 逐字摘录完整结果，保留否定词。'
+    '同一查询的组合条件保持原顺序和全部字段、数值，不拆分、不省略。或关系或重复字段有歧义时提问。'
+    '如「查询订单 A1001 的状态，应显示“已发货”」对应 action「查询订单 A1001 的状态」、'
+    'expected「应显示“已发货”」。不得臆测控件、地址、具体菜单、业务数据或写入操作。'
+    '如果用户已明确操作顺序，必须逐项遵循。不得用浏览首页、查看提示或输入回显替代业务操作。'
+)
+_EXPLICIT = (
     '为独立执行设计功能测试，操作要写明控件、具体输入和先后次序。'
     '系统会先打开已授权入口。浏览器用例使用页面上实际的名称，不写选择器、脚本、凭据或完整网址。'
     '操作格式示例「在“城市”输入框输入“上海”，点击“查询”按钮」「在“地区”下拉框选择“华东”」「勾选“通知”」。'
     '多个动作只有一个可见结果时合在同一步，避免把实际操作留在前置条件里。'
+)
+_EXECUTION = (
     '预期逐字摘录用户原文，例如「页面显示“可配送”」「提交按钮不可用」「路径为 /orders」。'
     '仅当需求明确给出请求方法、相对路径和预期状态码时才生成接口用例。仅支持 GET 和明确给出 JSON 请求体的 POST、PUT、PATCH。'
     '每个接口单独摘录其请求及预期作为 source。每步一个请求，操作逐字引用如 GET /items/42 或'
@@ -86,8 +98,9 @@ def _analysis(config: ModelConfig, key: str, instruction: str, inputs: dict, sch
     return _checked(result)
 
 
-def quality(config: ModelConfig, key: str, requirement: str, meter=None) -> dict:
-    result = _analysis(config, key, _QUALITY, {"requirement": requirement}, _Quality, meter)
+def quality(config: ModelConfig, key: str, requirement: str, meter=None, *, explore=False) -> dict:
+    guide = _QUALITY + (_EXPLORATION if explore else "")
+    result = _analysis(config, key, guide, {"requirement": requirement}, _Quality, meter)
     criteria = result["criteria"]
     if not criteria and not result["questions"]:
         raise ModelError("需求分析未提取到可验证的条件，也没有给出澄清问题。")
@@ -96,13 +109,14 @@ def quality(config: ModelConfig, key: str, requirement: str, meter=None) -> dict
     return result
 
 
-def plan(config: ModelConfig, key: str, requirement: str, history: list, context: dict, meter=None) -> dict:
+def plan(config: ModelConfig, key: str, requirement: str, history: list, context: dict, meter=None,
+         *, explore=False) -> dict:
     from . import agent_generation
 
     eligible = [item for item in history if item.get("confirmed") is True]
     result = agent_generation.plan(config, key, meter, requirement=requirement, question="", answer="",
                                    history=eligible, context={k: context[k] for k in ("quality", "code") if k in context},
-                                   execution_guide=_EXECUTION + _SCOPE)
+                                   execution_guide=(_EXPLORATION if explore else _EXPLICIT) + _EXECUTION + _SCOPE)
     by_id = {item["case_id"]: item for item in eligible}
     for reuse in result["reuse"]:
         source = reuse.get("source")
@@ -113,17 +127,19 @@ def plan(config: ModelConfig, key: str, requirement: str, history: list, context
     return _checked(result)
 
 
-def generate(config: ModelConfig, key: str, points: list, context: dict, meter=None) -> list[list[dict]]:
+def generate(config: ModelConfig, key: str, points: list, context: dict, meter=None, *, explore=False) -> list[list[dict]]:
     from . import agent_generation
 
     data = {k: context[k] for k in ("requirement", "previous") if k in context}
     data["history"] = [item for item in context.get("history", []) if item.get("confirmed") is True]
+    guide = (_EXPLORATION if explore else _EXPLICIT) + _EXECUTION
     return _checked(agent_generation.generate(config, key, meter, points=points, context=data,
-                                              execution_guide=_EXECUTION))
+                                              execution_guide=guide))
 
 
-def review(config: ModelConfig, key: str, requirement: str, rows: list, meter=None) -> dict:
+def review(config: ModelConfig, key: str, requirement: str, rows: list, meter=None, *, explore=False) -> dict:
     if not 1 <= len(rows) <= 50:
         raise ModelError("复核范围须包含 1 至 50 条用例。")
     cases = [{field: row[field] for field in ("point", "source", "content")} for row in rows]
-    return _analysis(config, key, _REVIEW, {"requirement": requirement, "cases": cases}, _Review, meter)
+    guide = _REVIEW + (_EXPLORATION if explore else "")
+    return _analysis(config, key, guide, {"requirement": requirement, "cases": cases}, _Review, meter)

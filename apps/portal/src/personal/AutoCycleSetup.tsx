@@ -3,6 +3,7 @@ import { api, errorText } from './api'
 import { cyclePath, type Candidate, type CaseRef, type Cycle } from './cycles'
 import { blankTarget, buildOptions, initialScope, maxCases, selectedCases, startAddress } from './cycleConfig'
 import { EnvironmentFields } from './CycleSetup'
+import { ExploreOptions } from './ExploreOptions'
 import { LoginOption } from './LoginPanel'
 import { loginBinding, loginReady, type LoginChoice } from './cycleLogin'
 import './cycle-setup.css'
@@ -67,12 +68,14 @@ export function AutoCycleSetup(props: Props) {
   const [url, enter] = useState('')
   const [writes, allow] = useState(cycle?.allow_writes ?? false)
   const [planning, plan] = useState(cycle?.model_planning ?? false)
+  const [options, configure] = useState({ explore: false, visual_assist: false })
   const [note, explain] = useState('')
   const [error, warn] = useState('')
   const [login, choice] = useState<LoginChoice>('off')
   const changeLogin = useCallback((value: LoginChoice) => {
     choice(value)
     allow(false)
+    configure(previous => ({ ...previous, visual_assist: false }))
     warn('')
   }, [])
   const [busy, block] = useState(false)
@@ -107,6 +110,7 @@ export function AutoCycleSetup(props: Props) {
         const { build_path, build_field } = buildOptions(target)
         const body = {
           url: startAddress(url), cases, authorized: true, browser_authorized: true,
+          ...options,
           ...loginBinding(login, props.projectId, url),
           allow_writes: writes, auto_bug: target.auto_bug, model_planning: planning,
           parallel_review: target.parallel_review, auto_regress: target.auto_regress,
@@ -150,12 +154,16 @@ export function AutoCycleSetup(props: Props) {
             changeLogin(login === 'off' ? 'off' : 'required')
           }} /></label>
         <small>可带页面路径或 #/ 路由。请勿包含账号、密码或令牌。</small>
+        <ExploreOptions options={options} change={configure} />
         <LoginOption projectId={props.projectId} url={url} value={login} onChange={changeLogin} />
       </>}
       {failure ? <p className="csWarn" role="alert">{failure}
         <button type="button" onClick={() => { failed(''); retry(reload + 1) }}>重新读取用例</button></p>
         : !candidates ? <p role="status">正在读取已确认用例…</p>
-        : <Scope candidates={candidates} previous={existing.size} selected={selected} select={select} />}
+        : <Scope candidates={candidates} previous={existing.size} selected={selected} select={ids => {
+          select(ids)
+          configure({ ...options, visual_assist: false })
+        }} />}
       {!cycle && <>
         <label className="csCheck"><input type="checkbox" checked={target.auto_bug}
           onChange={e => set({ ...target, auto_bug: e.target.checked })} />断言失败时自动创建本地缺陷单</label>
@@ -175,6 +183,7 @@ export function AutoCycleSetup(props: Props) {
           : <p>仅允许 GET、HEAD 和 OPTIONS 请求。被拦截或无法确定结果的用例会标为未验证。</p>}
         {(cycle ?? target).auto_regress && <p>将轮询构建版本，并在发现新版本时自动回归。</p>}
         {planning && <p>允许向分析模型发送本地无法解析的已确认用例，可能产生费用。</p>}
+        {(cycle ?? options).visual_assist && <p>本次任务及其回归已允许模型根据控件布局辅助选路，可能计费。</p>}
         {(cycle ?? target).parallel_review && <p>已开启并行复核，将发送匿名执行摘要，可能产生费用。</p>}
       </div>
       {error && <p role="alert" className="csWarn">{error}</p>}

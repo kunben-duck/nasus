@@ -23,6 +23,9 @@
 .csBlock label.csCheck { display:flex; align-items:flex-start; gap:9px; cursor:pointer; color:var(--ink); margin-top:14px }
 .csBlock label.csCheck:has(:disabled) { color:var(--muted); cursor:default }
 .csBlock .csCheck input { accent-color:var(--blue); width:16px; height:16px; margin:2px 0 0; flex:none }
+.csExplore small { display:block; margin:3px 0 0 25px; line-height:1.5 }
+.csExplore .csCheck + small + .csCheck { margin:8px 0 0 25px }
+.csExplore small ~ small { margin-left:50px }
 .csBlock details { margin-top:12px; padding:12px 0 0 }
 .csBlock summary { color:var(--blue) }
 .csOriginal { white-space:pre-wrap }

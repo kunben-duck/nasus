@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { readOutput } from './api'
-import { browserSelection, browserTracks, type BrowserFocus, type BrowserFrame } from './browserTracks'
+import { browserSelection, browserTracks, exploreLabels, type BrowserFocus, type BrowserFrame } from './browserTracks'
 import type { OutputEvent } from './nodeOutput'
 import './cycle-browser.css'
 
@@ -55,11 +55,19 @@ type Props = {
 export function CycleBrowser({ events, runId, focus, replay, onSelect, compact, connection }: Props) {
   const tracks = useMemo(() => browserTracks(events, runId), [events, runId])
   const [pin, setPin] = useState<BrowserFocus | undefined>(focus)
+  const [showSteps, setSteps] = useState(false)
   const { track, current } = browserSelection(tracks, pin)
   const held = !!pin && !('node' in pin)
   const frames = track?.frames ?? []
   const offset = current ? frames.indexOf(current) : -1
   const steps = track ? [...track.steps.values()] : []
+  const decisions = track?.decisions ?? []
+  const showPath = !!decisions.length && !showSteps
+  const cursor = pin && 'decision' in pin ? pin.decision : held ? current?.seq ?? 0 : Infinity
+  const prefix = decisions.filter(d => d.seq <= cursor)
+  const latest = prefix.at(-1)
+  const trail = prefix.filter(d => d.phase === 'recover' || (d.phase === 'navigate' && d.label))
+    .map(d => d.phase === 'recover' ? '调整' : d.label)
   const all = tracks.flatMap(t => [...t.steps.values()])
   const active = tracks.filter(t => t.status === '进行中')
   const rail = useRef<HTMLDivElement>(null)
@@ -77,7 +85,7 @@ export function CycleBrowser({ events, runId, focus, replay, onSelect, compact, 
     observer.observe(panel)
     observer.observe(row)
     return () => observer.disconnect()
-  }, [track?.id, current?.step])
+  }, [track?.id, current?.step, showPath, latest?.seq])
 
   function seek(frame: BrowserFrame) { setPin({ seq: frame.seq }) }
   function locate(result: 'failed' | 'unverified') {
@@ -115,12 +123,19 @@ export function CycleBrowser({ events, runId, focus, replay, onSelect, compact, 
     {current.assertion && <p>{current.assertion}</p>}
     <small>{phases[current.phase]} · {time(current.time)} · 第 {current.index} 帧</small>
   </div>
+  const progress = latest && <div className="cbProgress" aria-label="探索进度">
+    <strong>{exploreLabels[latest.phase]}</strong>
+    {latest.target && <span>当前目标 · {latest.target}</span>}
+    {!!trail.length && <small>尝试路径 · {trail.join(' → ')}</small>}
+    {compact && <small>{latest.text}</small>}
+  </div>
 
   if (compact) return <section className="cbInline" aria-label="浏览器实时画面">
     {stage}
     <div className="cbSummary">
       <strong>浏览器实时画面</strong><small>{connection}</small>
       {picker}
+      {progress}
       {caption}
     </div>
   </section>
@@ -134,6 +149,7 @@ export function CycleBrowser({ events, runId, focus, replay, onSelect, compact, 
       </button>
     </div>
     <div className="cbFocus">
+      {progress}
       {stage}
       <div className="cbSeek">
         <button type="button" aria-label="上一帧" disabled={offset <= 0} onClick={() => seek(frames[offset - 1])}>
@@ -149,17 +165,30 @@ export function CycleBrowser({ events, runId, focus, replay, onSelect, compact, 
     </div>
     <div className="cbHistory">
       <div className="cbHead">
-        <strong>操作步骤 · {steps.length}</strong>
-        {track && <button type="button" onClick={() => onSelect?.(track.id)}>查看来源节点</button>}
+        {decisions.length ? <>
+          <button type="button" aria-pressed={showPath} onClick={() => setSteps(false)}>探索路径 · {decisions.length}</button>
+          <button type="button" aria-pressed={!showPath} onClick={() => setSteps(true)}>操作步骤 · {steps.length}</button>
+        </> : <strong>操作步骤 · {steps.length}</strong>}
+        {track && <button type="button" aria-label="查看来源节点" title="查看来源节点"
+          onClick={() => onSelect?.(showPath && latest ? latest.node : track.id)}>
+          {decisions.length ? <i aria-hidden="true">account_tree</i> : '查看来源节点'}
+        </button>}
       </div>
-      <div className="cbSteps" ref={rail} aria-label="浏览器操作步骤">
+      {showPath ? <div className="cbSteps cbPath" ref={rail} aria-label="浏览器探索路径">
+        {decisions.map(d => <button key={d.seq} type="button" aria-pressed={d.seq === latest?.seq}
+          data-phase={d.phase} onClick={() => setPin({ decision: d.seq })}>
+          <span>{exploreLabels[d.phase]}{d.label && !d.text.includes(d.label) && ' · ' + d.label}</span>
+          <small>{d.text}</small>
+          <small>步骤 {d.step} · {time(d.time)}{d.count !== undefined && ' · ' + d.count + ' 项候选'}</small>
+        </button>)}
+      </div> : <div className="cbSteps" ref={rail} aria-label="浏览器操作步骤">
         {steps.map(frame => <button key={frame.step} type="button" aria-pressed={frame.step === current?.step}
           onClick={() => seek(frame)}>
           <span>{frame.step}. {frame.action}</span>
           <small><span data-result={frame.result}>{labels[frame.result]}</span> · {phases[frame.phase]} · {time(frame.time)}</small>
         </button>)}
         {!steps.length && <small>操作与断言将按执行顺序显示。</small>}
-      </div>
+      </div>}
     </div>
   </section>
 }

@@ -4,6 +4,7 @@ import type { RoleProps } from './tasks'
 import { cyclePath } from './cycles'
 import { changeAddress, fromDefaults, requestFor, type ProjectDefaults } from './delegation'
 import { EnvironmentFields } from './CycleSetup'
+import { ExploreOptions } from './ExploreOptions'
 import { LoginOption } from './LoginPanel'
 import { loginReady, type LoginChoice } from './cycleLogin'
 import './cycle-setup.css'
@@ -57,7 +58,7 @@ function DelegateForm({ projectId, project, initialId, designs, models, config, 
   const authenticated = loginReady(data.login, projectId, url)
   const ready = design && !pending(design.status) && url.trim() && config && analyst && generator && authenticated
   const changeLogin = useCallback((login: LoginChoice) => {
-    set(previous => ({ ...previous, login, allow_writes: false }))
+    set(previous => ({ ...previous, login, allow_writes: false, visual_assist: false }))
     warn('')
   }, [])
   const usingDefaults = defaults.url && defaults.url === url
@@ -94,7 +95,7 @@ function DelegateForm({ projectId, project, initialId, designs, models, config, 
           onChange={e => {
             const id = e.target.value
             select({ id, revision: designs.find(d => d.id === id)?.revision })
-            set({ ...data, allow_writes: false })
+            set({ ...data, allow_writes: false, visual_assist: false })
             warn('')
           }}>
           <option value="">请选择已保存的需求</option>
@@ -111,6 +112,7 @@ function DelegateForm({ projectId, project, initialId, designs, models, config, 
         placeholder="https://qa.example.com/app#/orders" aria-required="true"
         onChange={e => { set(changeAddress(data, e.target.value)); warn('') }} /></label>
       <small>{usingDefaults && '已带入项目默认设置。'}请使用同源测试环境的最终入口，勿包含账号、密码或令牌。</small>
+      <ExploreOptions options={data} change={options => set({ ...data, ...options })} />
       <LoginOption projectId={projectId} url={url} value={data.login} onChange={changeLogin} />
       <label className="csCheck"><input type="checkbox" checked={allow_writes} disabled={!authenticated}
         onChange={e => set({ ...data, allow_writes: e.target.checked })} />
@@ -130,7 +132,7 @@ function DelegateForm({ projectId, project, initialId, designs, models, config, 
       </details>
       <label className="csCheck"><input type="checkbox" checked={remember}
         onChange={e => set({ ...data, remember: e.target.checked })} />
-        保存为项目默认设置，下次预填环境与测试选项，写入权限需重新选择</label>
+        保存为项目默认设置，写入和模型辅助选路需重新授权</label>
       {!remember && defaults.url && <p className="cyHint">启动本次任务时将清除此项目的默认设置。</p>}
       <div className="csPrivacy">
         <div className="cyLine">
@@ -143,6 +145,7 @@ function DelegateForm({ projectId, project, initialId, designs, models, config, 
           ? <p>分析 · {analyst.name} · 用例生成 · {generator.name}</p>
           : <p className="csWarn">请先在模型设置中添加并启用支持 JSON 输出的模型。</p>}
         <p>将向所选外部模型发送需求、补充说明和相关已确认用例{include_code && '，含项目代码分析摘要'}。多次模型调用可能计费。</p>
+        {data.visual_assist && <p>本次任务及其回归已允许模型根据控件布局辅助选路。</p>}
         <p>nasus 将自动纳入复核通过的用例（最多 50 条），使用隔离浏览器或按需求中明确的接口执行测试，并在本机保存证据与截图。最终准出由你签署。</p>
         {data.login !== 'off' && <p>{authenticated
           ? '授权后，nasus 会使用已确认的登录执行同源页面操作、接口用例和构建检查。'

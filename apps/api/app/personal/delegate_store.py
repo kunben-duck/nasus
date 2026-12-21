@@ -7,7 +7,7 @@ from . import cycle_events, cycle_runner, cycle_store as store, delegate_scope
 from .storage import Conflict, one
 
 _TEMPLATE = ("environment", "build_path", "build_field", "auto_regress", "auto_bug",
-             "parallel_review", "model_planning")
+             "parallel_review", "model_planning", "explore")
 
 
 def defaults(db, project):

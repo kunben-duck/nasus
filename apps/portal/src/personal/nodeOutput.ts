@@ -19,6 +19,15 @@ export const cycleRoles = {
   report: '测试报告', gate: '准出评估', release: '人工准出',
 }
 
+export function activityRole(role: string, parent: string | undefined, names: Record<string, string>) {
+  if (parent === 'browser') {
+    if (role === 'analyst') return '页面分析'
+    if (role === 'generator') return '路径规划'
+    if (role === 'reviewer') return '结果验证'
+  }
+  return names[role] ?? '任务节点'
+}
+
 type Subscription = {
   source?: 'tasks' | 'cycles'
   id: string; active: boolean; watch?: boolean; after: number; signal: AbortSignal

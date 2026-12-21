@@ -74,6 +74,11 @@
 .cyFold summary small { margin-left:12px; font-size:12px }
 .cyFold summary .cyBadge { margin-right:9px; padding:2px 8px }
 .cyEvidence { border-radius:10px; background:var(--panel); padding:10px 14px; margin-top:7px }
+.cyPath summary { color:var(--blue); margin-top:6px }
+.cyPath ol { padding-left:24px; max-height:320px; overflow:auto; font-size:13px }
+.cyPath li { padding:5px; border-bottom:1px solid var(--line) }
+.cyPath li small { margin-left:10px }
+.cyPath li p { color:var(--muted); margin:3px 0 }
 .cyEvidence code { overflow-wrap:anywhere; min-width:0 }
 .cyEvidence dl { margin:6px 0 0; display:grid; grid-template-columns:auto minmax(0,1fr); gap:4px 14px }
 .cyEvidence dt { color:var(--muted) }

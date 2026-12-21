@@ -81,6 +81,8 @@ class Start(Contract):
 class AutoOptions(Contract):
     url: str = Field(min_length=1, max_length=2048)
     login_id: str = Field(default="", max_length=100)
+    explore: bool = False
+    visual_assist: bool = False
     authorized: bool
     browser_authorized: bool
     title: str = Field(default="", max_length=120)
@@ -135,7 +137,7 @@ def fingerprint(project, identifier, command):
         del fields["browser_authorized"]
     if not fields.get("auto_cases"):
         fields.pop("auto_cases", None)
-    for name in ("login_id", "confirm_repeat"):
+    for name in ("login_id", "confirm_repeat", "explore", "visual_assist"):
         if not fields.get(name):
             fields.pop(name, None)
     payload = json.dumps([project, identifier, fields], sort_keys=True, allow_nan=False)
@@ -270,6 +272,8 @@ def new(db, project, command, *, logins=None):
     if command.auto_regress and not command.build_path:
         raise Conflict("自动回归需要提供构建查询路径。")
     automatic = isinstance(command, AutoOptions)
+    if automatic and command.visual_assist and not command.explore:
+        raise Conflict("请先启用浏览器自主探索，再授权布局辅助选路。")
     try:
         if automatic:
             origin, entry = (cycle_login.entry(command.url) if command.login_id else cycle_ui.entry_url(command.url))
@@ -283,11 +287,12 @@ def new(db, project, command, *, logins=None):
     except ValueError:
         raise Conflict("请核对测试环境地址、构建查询路径和版本字段。") from None
     model_id = None
-    if not isinstance(command, Delegate) and (command.parallel_review or (automatic and command.model_planning)):
+    if not isinstance(command, Delegate) and (command.parallel_review or (
+            automatic and (command.model_planning or command.visual_assist))):
         model_id = one(db, """SELECT coalesce(analyst,(SELECT id FROM models WHERE active=1))
                               FROM agent_settings""")[0]
         if not model_id:
-            raise Conflict("用例理解或并行复核需要配置分析模型。可关闭模型选项后直接执行。")
+            raise Conflict("用例理解、视觉辅助或并行复核需要配置分析模型。可关闭模型选项后直接执行。")
     cycle = command.model_dump(exclude={"cases", "origin", "url", "design_id", "design_revision",
                                         "include_code", "remember", "login_id"})
     if automatic and command.login_id:
@@ -307,6 +312,9 @@ def new(db, project, command, *, logins=None):
                  issues=[], runs=[], cases=[], signature=None, history=[], stale_reason="", _model=model_id)
     if cycle.get("login_required"):
         record(cycle, "已授权本周期及回归使用本项目同源的专用登录窗口")
+    if cycle.get("explore"):
+        record(cycle, "已授权在业务操作前从可见的同源入口只读探索" +
+               ("，允许使用匿名控件布局图辅助选路" if cycle["visual_assist"] else "，仅本机选路"))
     if isinstance(command, Delegate):
         from . import delegate_store
         delegate_store.start(db, cycle, command)

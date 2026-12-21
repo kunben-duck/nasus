@@ -1,5 +1,6 @@
 import type { Content } from './api'
 import type { Delegation } from './delegation'
+import type { Exploration } from './browserTracks'
 
 export type CycleStatus = 'queued' | 'running' | 'paused' | 'blocked' | 'awaiting_issue'
   | 'waiting_fix' | 'waiting_login' | 'awaiting_signoff' | 'returned' | 'released' | 'stale'
@@ -37,7 +38,7 @@ export type CaseRef = Pick<Candidate, 'case_id' | 'revision' | 'design_revision'
 export type Binding = CaseRef & { steps: Step[] }
 type TestCase = Candidate & Binding & {
   reused?: boolean; basis?: string
-  auto_ui?: boolean; plan_error?: string; plan_source?: '' | 'local' | 'model' | 'unresolved'
+  auto_ui?: boolean; plan_error?: string; plan_source?: '' | 'local' | 'model' | 'goal' | 'unresolved'
 }
 
 export function supportsBrowser(cycle: Pick<Cycle, 'auto_ui' | 'cases' | 'delegation'>) {
@@ -65,11 +66,13 @@ export type Action = {
 }
 
 export type Evidence = {
-  index: number; method: string; action?: UIStep['action']; source_step?: number; path: string; expected: string; actual: string
+  index: number; method: string; action?: UIStep['action']; actual_action?: UIStep['action']
+  source_step?: number; path: string; expected: string; actual: string
   status: 'passed' | 'failed' | 'unverified'; duration_ms: number
 }
 export type Result = {
   case_id: string; status: Evidence['status']; summary: string; steps: Evidence[]; duration_ms: number
+  exploration?: Exploration[]; route?: string[]
 }
 export type Report = {
   id: string; passed: number; failed: number; unverified: number; total: number; eligible: boolean
@@ -87,6 +90,7 @@ export type Issue = {
 }
 export type Cycle = CycleSummary & {
   delegation?: Delegation
+  explore?: boolean; visual_assist?: boolean
   login_message?: string; login_resume?: '' | 'queued' | 'waiting_fix' | 'awaiting_signoff'
   auto_ui?: boolean; entry_path?: string; model_planning?: boolean; build_source?: 'manual' | 'probe' | 'unknown'
   origin: string; build_path: string; build_field: string; auto_regress: boolean; auto_bug: boolean

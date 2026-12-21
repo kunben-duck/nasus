@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { cycleRoles, type OutputEvent } from './nodeOutput'
+import { activityRole, cycleRoles, type OutputEvent } from './nodeOutput'
 import { resultLabels, runLabels, type Run as CycleRun } from './cycles'
 import { BrowserPreview } from './BrowserPreview'
 import { CycleBrowser } from './CycleBrowser'
@@ -33,6 +33,7 @@ const statuses: Record<string, string> = {
 }
 const names: Record<string, string> = {
   'execution.step': '执行步骤', 'execution.result': '用例结果', 'issue.updated': '缺陷更新',
+  'browser.explore': '页面探索',
   'report.created': '报告生成', 'release.signed': '人工准出',
   'activity.started': '开始', 'activity.completed': '结束', 'activity.failed': '失败',
   'activity.stopped': '已停止', 'activity.unknown': '结果未知', 'activity.waiting': '等待中',
@@ -55,7 +56,7 @@ function clock(raw: string) {
 }
 function category(kind: string) {
   if (kind.endsWith('.failed') || kind.endsWith('.unknown') || kind === 'activity.blocked' || kind === 'error') return '异常'
-  if (kind.startsWith('execution.')) return '执行'
+  if (kind.startsWith('execution.') || kind === 'browser.explore') return '执行'
   if (kind.startsWith('issue.') || kind.startsWith('report.') || kind.startsWith('release.')) return '产物'
   if (kind.startsWith('output.')) return '正文'
   if (kind.startsWith('tool.')) return '工具'
@@ -127,6 +128,7 @@ function activitiesAt(events: OutputEvent[], count: number) {
       if (e.kind === 'output.completed' && !e.text && !e.detail) continue
       entry = { seq: e.seq, kind: e.kind, text: e.text, created_at: e.created_at, detail: e.detail, updates: 1 }
       if (e.kind === 'execution.step') Object.assign(entry, stepEvidence(e.detail))
+      if (e.kind === 'browser.explore') entry.detail = ''
       node.entries.push(entry)
       if (e.kind === 'output.delta') items.set(e.item_id, entry)
     } else {
@@ -278,7 +280,7 @@ function NodeView({ events, count, replay, selected, show }: {
       </div>
       <div className="nmPanes" data-split={panes.length === 2}>
         {panes.map((node, index) => {
-          const tabs = node.first.role === 'executor' || node.entries.some(e => e.kind === 'execution.step')
+          const tabs = node.first.role === 'executor' || node.entries.some(e => category(e.kind) === '执行')
             ? executionCategories : categories
           const filter = filters.get(node.id) ?? '全部'
           const parent = nodes.get(node.first.parent_activity_id ?? '')
@@ -289,7 +291,7 @@ function NodeView({ events, count, replay, selected, show }: {
               <div>
                 <h3 title={node.first.label}>{node.first.label}</h3>
                 <small title={parent?.first.label}>
-                  {roles[node.first.role] ?? '任务节点'}{parent && ' · 上级 ' + parent.first.label}
+                  {activityRole(node.first.role, parent?.first.role, roles)}{parent && ' · 上级 ' + parent.first.label}
                 </small>
               </div>
               <NodeBadge node={node} />

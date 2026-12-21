@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from . import case_quality, cycle_planning, cycle_ui, delegate_http, delegate_store
+from . import case_quality, cycle_goal, cycle_planning, cycle_ui, delegate_http, delegate_store
 from .design import Case
 from .storage import Conflict
 
@@ -141,6 +141,14 @@ def compile_case(ws, cycle, row, notify):
         raise NeedsInput(str(exc)[:240]) from None
     if steps is not None:
         return dict(auto_ui=False, steps=steps, plan_source="local")
+    if cycle.get("explore"):
+        try:
+            steps = cycle_goal.plan(content, source, requirement, cycle["entry_path"])
+        except ValueError as exc:
+            raise NeedsInput(str(exc)[:200]) from None
+        if steps:
+            notify("已核对业务目标、测试数据与全部原文预期。执行时依据可见入口规划路径。")
+            return dict(auto_ui=True, steps=steps, plan_source="goal")
     steps, mode, error = cycle_planning.prepare(ws, cycle, dict(content=content, steps=[]), notify)
     if not steps:
         if "模型" in error or "计费" in error:

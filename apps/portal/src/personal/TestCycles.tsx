@@ -7,11 +7,11 @@ import { DelegateSetup, type DelegateProps } from './DelegateSetup'
 import { DelegateProgress, DelegateSupplement } from './DelegateProgress'
 import { CycleLogin } from './LoginPanel'
 import { position, stages } from './delegation'
-import type { BrowserTarget } from './browserTracks'
+import { exploreLabels, readExploration, type BrowserTarget } from './browserTracks'
 import {
   cycleLabels, cyclePath, issueLabels, resultLabels, runLabels, supportsBrowser, browserLabels, uiStepText,
   type Action, type Cycle,
-  type CycleStatus, type CycleSummary, type Issue, type Report, type Run,
+  type CycleStatus, type CycleSummary, type Issue, type Report, type Result, type Run,
 } from './cycles'
 import './cycles.css'
 
@@ -252,6 +252,7 @@ function CycleDetails({ cycle, path, onAsk, start, supplement, ...controls }: Co
       </div>}
       {cycle.auto_ui && <div className="cyLine">
         <small>{cycle.delegation ? '全程测试' : '自主 UI 测试'} · {cycle.origin}{cycle.entry_path}</small>
+        {cycle.explore && <small>自主探索{cycle.visual_assist && ' · 允许模型辅助选路'}</small>}
         {cycle.build_source === 'unknown' && <small>构建版本未核实</small>}
         {!preparing && <button className="cyLink" onClick={() => show('plan')}>
           查看执行计划 · 已生成 {cycle.cases.filter(c => c.steps.length).length} / {cycle.cases.length} 条
@@ -335,6 +336,7 @@ function RunControls({ cycle, send, disabled }: Controls & { cycle: Cycle }) {
       {cycle.login_required && <p>本次将复用专用窗口的登录，登录失效时暂停并等待你重新登录。</p>}
       {browser && <p>本次将{cycle.login_required ? '使用专用浏览器' : '重新启动隔离浏览器'}，并在本机保存新的操作画面。</p>}
       {cycle.auto_ui && browser && <p>已生成的步骤保持不变，执行时重新识别页面元素。未生成计划的用例将重新解析。</p>}
+      {cycle.explore && browser && <p>将根据当前页面重新探索路径。{cycle.visual_assist && '仍允许分析模型根据控件布局辅助选路，可能计费。'}</p>}
       {cycle.model_planning && cycle.cases.some(c => !c.steps.length) &&
         <p>本地无法解析的用例将发送给分析模型，可能产生费用。</p>}
       {writes && <p className="cyWarn">本次可能再次提交写入请求。请先检查上次的执行结果和测试数据。</p>}
@@ -365,6 +367,26 @@ function RunSummary({ run, total }: { run: Run; total: number }) {
   </>
 }
 
+function RecordedPath({ result, replay }: { result: Result; replay: (step: number) => void }) {
+  const events = result.exploration?.map(readExploration).filter(row => row !== undefined)
+  if (!events?.length) return null
+  const route = result.route?.filter(label => typeof label === 'string' && label).join(' → ')
+  return <div className="cyEvidence cyPath">
+    <div className="cyLine">
+      <strong>{route ? '实际路径 · ' + route : '页面探索'}</strong>
+      <button className="cyLink cyPush" type="button" onClick={() => replay(events[0].step)}>回放探索路径</button>
+    </div>
+    <details>
+      <summary>探索记录 · {events.length} 条</summary>
+      <ol>{events.map((entry, index) => <li key={index}>
+        <strong>{exploreLabels[entry.phase]}{entry.label && !entry.text.includes(entry.label) && ' · ' + entry.label}</strong>
+        <small>步骤 {entry.step}{entry.target && ' · ' + entry.target}</small>
+        <p>{entry.text}</p>
+      </li>)}</ol>
+    </details>
+  </div>
+}
+
 function Results({ cycle, run, focus, inspect }: {
   cycle: Cycle; run: Run; focus: string; inspect: (target: BrowserTarget) => void
 }) {
@@ -379,6 +401,7 @@ function Results({ cycle, run, focus, inspect }: {
           <small>{run.priority.includes(row.case_id) ? '优先回归 · ' : ''}{row.duration_ms} ms</small>
         </summary>
         <p>{row.summary}</p>
+        <RecordedPath result={row} replay={step => inspect({ runId: run.id, caseId: row.case_id, step })} />
         {row.status === 'unverified' && <p className="cyHint">{item?.auto_ui && !row.steps.length
           ? '请在测试范围中查看执行计划，核对用例中的操作与预期结果。' : '证据不足，请核对环境和构建后再验证。'}</p>}
         {row.steps.map(step => <div key={step.index} className="cyEvidence">
@@ -386,6 +409,8 @@ function Results({ cycle, run, focus, inspect }: {
             <strong>步骤 {step.index}</strong>
             {step.source_step !== undefined && <small>{step.source_step ? '来自用例第 ' + step.source_step + ' 步' : '起始页'}</small>}
             <code>{step.action ? browserLabels[step.action] : step.method} {step.path}</code>
+            {step.actual_action && step.actual_action !== step.action &&
+              <small>适配页面 · 改为{browserLabels[step.actual_action]}</small>}
             {step.method === 'UI' && <button className="cyLink" type="button"
               onClick={() => inspect({ runId: run.id, caseId: row.case_id, step: step.index })}>查看画面</button>}
             <small className="cyPush">{step.duration_ms} ms</small>
@@ -411,6 +436,8 @@ function Plan({ cycle }: { cycle: Cycle }) {
         : cycle.auto_ui ? '未通过接口核实构建版本' : '构建标识由人工指定'}</p>
       {cycle.delegation && <p>全程测试 · 本次需求 v{cycle.delegation.design_revision} · nasus 自动纳入 {cycle.delegation.generated} 条 · 复用 {cycle.delegation.reused} 条</p>}
       {cycle.auto_ui && supportsBrowser(cycle) && <p>浏览器步骤 · {cycle.model_planning ? '允许分析模型辅助理解用例' : '仅在本地解析用例'} · 回归时沿用已生成步骤并重新识别页面元素</p>}
+      {cycle.explore && <p>自主探索 · 执行时根据页面规划同源入口，实际路径见各轮执行结果。
+        {cycle.visual_assist && '已允许分析模型根据控件布局辅助选路，含回归，可能计费。'}</p>}
       {supportsBrowser(cycle) && <p>本机隔离浏览器 · 已授权操作与画面记录</p>}
       <p>{cycle.allow_writes ? '已授权计划中的写入步骤' : '仅允许只读请求'} · {cycle.parallel_review ? '已授权并行评审' : '未启用并行评审'}</p>
     </div>
@@ -426,7 +453,8 @@ function Plan({ cycle }: { cycle: Cycle }) {
       {item.content.precondition && <p>前置条件 · {item.content.precondition}</p>}
       <ol>{item.content.steps.map((step, i) => <li key={i}>{step.action} → {step.expected}</li>)}</ol>
       <h3>{item.auto_ui ? '自主执行步骤' : '已授权的执行步骤'}
-        {item.plan_source === 'model' ? ' · 模型辅助' : item.plan_source === 'local' ? ' · 本地解析' : ''}</h3>
+        {item.plan_source === 'goal' ? ' · 业务目标' : item.plan_source === 'model' ? ' · 模型辅助'
+          : item.plan_source === 'local' ? ' · 本地解析' : ''}</h3>
       {item.auto_ui && !item.steps.length && (item.plan_error
         ? <p className="cyWarn">{item.plan_error}</p> : <p>等待 nasus 根据用例生成操作与检查步骤。</p>)}
       {item.steps.map((step, i) => step.method === 'UI'

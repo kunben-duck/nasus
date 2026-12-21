@@ -43,6 +43,21 @@ def _result(case, result):
     return status, result["summary"]
 
 
+def _explored(case, row):
+    """Each reviewed action needs a corresponding decision, independent of navigation clicks."""
+    observed = [(entry.get("step"), entry.get("phase")) for entry in row.get("exploration", [])
+                if entry.get("phase") in ("match", "verify")]
+    expected = []
+    for step in row["steps"]:
+        action = step["action"]
+        if step.get("actual_action", action) != action and not (
+                case.get("plan_source") == "goal" and action == "fill" and step["actual_action"] == "select"):
+            return False
+        if action != "open":
+            expected.append((step["index"], "verify" if action.startswith("expect_") else "match"))
+    return bool(expected) and observed == expected
+
+
 def _evaluate(cycle, run):
     # Iterate the authorized scope, not the available results. Duplicates,
     # unknown cases and missing evidence must never inflate the pass rate.
@@ -83,6 +98,8 @@ def _evaluate(cycle, run):
                     cycle_ui.check_coverage(case["steps"], case["content"], cycle["entry_path"])
                 except (ValueError, KeyError, TypeError):
                     status, summary = "unverified", "操作和断言未完整覆盖已确认用例"
+                if cycle.get("explore") and not _explored(case, row):
+                    status, summary = "unverified", "探索中的控件匹配或结果验证记录与用例不一致"
         assessed.append((case, row, status, summary))
     if not assessed:
         blockers.append("未纳入已确认用例")
@@ -226,6 +243,24 @@ def _evidence(assessed, priority):
     return lines
 
 
+def _routes(assessed):
+    if not any(case.get("auto_ui") for case, *_ in assessed):
+        return []
+    lines = ["", "## 浏览器探索路径", "", "导航尝试单独记录，只有原用例中的断言参与结果判定。", "",
+             "| 用例 | 尝试的入口 | 最终入口路径 | 已匹配控件 | 调整次数 |", "| --- | --- | --- | --- | --- |"]
+    for case, row, _, _ in assessed:
+        if not case.get("auto_ui"):
+            continue
+        entries = (row or {}).get("exploration", [])
+        choices = [e["label"] for e in entries if e["phase"] == "navigate"]
+        matches = [e["label"] for e in entries if e["phase"] == "match"]
+        path = (row or {}).get("route", [])
+        lines.append(_row(case["number"], " → ".join(choices) or "—",
+                          " → ".join(path) or ("直接定位" if matches else "—"), " → ".join(matches) or "—",
+                          sum(e["phase"] == "recover" for e in entries)))
+    return lines
+
+
 def _delegated_scope(cycle):
     d = cycle["delegation"]
     lines = ["", "## 需求分析与用例复核", "",
@@ -281,6 +316,8 @@ def make_report(cycle, run):
         lines.extend(["", "本轮原因 " + _md(run["reason"])])
     if cycle.get("delegation"):
         lines.extend(_delegated_scope(cycle))
+    if cycle.get("explore"):
+        lines.extend(_routes(assessed))
     lines.extend(["", *_evidence(assessed, run.get("priority", [])), "", "## 本地缺陷", "",
                   f"累计 {len(cycle['issues'])} 条，尚未关闭 {len(unresolved)} 条。"])
     for issue in cycle["issues"]:

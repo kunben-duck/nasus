@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as pause } from 'node:timers/promises'
 import { verifyLogin } from './verify-personal-login.mjs'
+import { verifyExplore, verifyExplorationNodes } from './verify-personal-explore.mjs'
 
 const mode = process.argv[2]
 assert.ok(['--source', '--packaged'].includes(mode), 'Specify --source or --packaged')
@@ -32,8 +33,10 @@ const python = resolve(process.env.NASUS_PERSONAL_PYTHON || join('.nasus', 'pers
 const executable = resolve(process.env.NASUS_PERSONAL_DISTPATH || 'output/personal/app', desktop)
 const handoff = process.argv.includes('--with-handoff')
 const withLogin = process.argv.includes('--with-login')
+const withExplore = process.argv.includes('--with-explore')
 assert.ok(!handoff || packaged, '--with-handoff requires --packaged and a source Python environment')
 assert.ok(!withLogin || !packaged || handoff, 'Use --with-handoff to check login recovery in the packaged app')
+assert.ok(!withExplore || !packaged || handoff, 'Use --with-handoff to check browser exploration in the packaged app')
 
 // No HTML id or selector matching the case. The expected text appears only after
 // the correct form interaction makes a real, same-origin request.
@@ -81,22 +84,25 @@ async function connect(url) {
       headers: { 'X-Personal-Session': session, 'Idempotency-Key': randomUUID(),
         'Content-Type': file ? 'application/octet-stream' : 'application/json' },
       body: file ? body : JSON.stringify(body),
-      signal: AbortSignal.timeout(path.endsWith('/login') ? 60000 : 15000),
+      signal: AbortSignal.timeout(path.endsWith('/stream') ? 90000 : path.endsWith('/login') ? 60000 : 15000),
     })
     if (expectedError) {
       assert.equal(response.status, expectedError, path)
       return response.json()
     }
     if (!response.ok) throw new Error(path + ' failed: ' + response.status + ' ' + await response.text())
+    if (response.headers.get('content-type')?.startsWith('text/event-stream')) {
+      return response.body.pipeThrough(new TextDecoderStream())
+    }
     if (response.headers.get('content-type') === 'image/jpeg') return Buffer.from(await response.arrayBuffer())
     if (response.headers.get('content-type')?.startsWith('text/markdown')) return response.text()
     return response.json()
   }
 }
 
-async function importRequirement(api, base, project, targetUrl) {
-  const source = await api('files?name=delivery.md', '在城市输入框输入“上海”，点击“查询”按钮，页面显示“可配送”。\n' +
-    'GET /availability 返回 HTTP 200，available = true。')
+async function importRequirement(api, base, project, targetUrl, requirement) {
+  const source = await api('files?name=delivery.md', requirement ??
+    '在城市输入框输入“上海”，点击“查询”按钮，页面显示“可配送”。\nGET /availability 返回 HTTP 200，available = true。')
   const { id } = await api('designs', { project, source_id: source.id, requirement: source.text })
   const design = await api('designs/' + id)
   assert.equal(design.requirement, source.text)
@@ -145,6 +151,7 @@ async function verifyGate(api, path, observed = requests) {
   assert.equal(detail.signature, null)
   assert.deepEqual(observed.splice(0).sort(), detail.delegation ? ['/availability', '上海'] : ['上海'])
   const log = (await api('cycles/' + detail.id + '/output?limit=500')).filter(e => e.run_id === run.id)
+  if (detail.explore) verifyExplorationNodes(run, log)
   assert.ok(log.some(e => e.kind === 'activity.dependencies'))
   assert.ok(log.some(e => e.kind === 'report.created'))
   if (detail.delegation && run.kind === 'initial') {
@@ -155,11 +162,15 @@ async function verifyGate(api, path, observed = requests) {
     assert.ok(log.some(e => e.role === 'generator' && e.kind === 'progress'))
     assert.ok(log.some(e => e.role === 'gate' && e.kind === 'activity.waiting'))
   }
+  await verifyFrame(api, detail.id, log)
+  return detail
+}
+
+async function verifyFrame(api, cycleId, log) {
   const frame = log.findLast(e => e.kind === 'browser.frame' && JSON.parse(e.detail).has_image)
   assert.ok(frame, 'No browser screenshot was recorded')
-  const image = await api('cycles/' + detail.id + '/browser/' + frame.activity_id + '/frames/' + JSON.parse(frame.detail).index)
+  const image = await api('cycles/' + cycleId + '/browser/' + frame.activity_id + '/frames/' + JSON.parse(frame.detail).index)
   assert.ok(image.length > 128 && image[0] === 0xff && image[1] === 0xd8)
-  return detail
 }
 
 async function delegate(api, targetUrl) {
@@ -182,7 +193,7 @@ async function delegate(api, targetUrl) {
   return { path, detail }
 }
 
-async function sign(api, path, detail) {
+async function sign(api, path, detail, phase = 'P5') {
   const run = detail.runs.at(-1)
   await api(path + '/actions', { revision: detail.revision, action: 'sign', name: '测试签署人',
     note: '验收脚本模拟人工确认', report_id: run.report.id })
@@ -190,7 +201,7 @@ async function sign(api, path, detail) {
   assert.equal(signed.status, 'released')
   assert.equal(signed.signature.report_id, run.report.id)
   assert.match(await api(path + '/report?run_id=' + run.id), /测试签署人/)
-  console.log('Passed', process.platform, mode, 'P5 explicit signoff and signed report export')
+  console.log('Passed', process.platform, mode, phase, 'explicit signoff and signed report export')
 }
 
 async function verifyHandoff(api, { path, detail }) {
@@ -239,7 +250,7 @@ async function launch(home, fixture, verify) {
     assert.ok(existsSync(marker), 'Timed out starting nasus')
     const port = readFileSync(marker, 'ascii').trim()
     assert.match(port, /^\d+$/)
-    return await verify(await connect('http://127.0.0.1:' + port))
+    return await verify(await connect('http://127.0.0.1:' + port), port)
   } finally {
     if (app.exitCode === null) app.kill(win ? 'SIGTERM' : 'SIGINT')
     await exit
@@ -252,7 +263,14 @@ try {
   target.listen(0, '127.0.0.1')
   await once(target, 'listening')
   const url = 'http://127.0.0.1:' + target.address().port + '/delivery'
-  await launch(home, false, api => verifyOriginal(api, url))
+  await launch(home, false, async (api, port) => {
+    await verifyOriginal(api, url)
+    if (withExplore) {
+      const check = spawn(python, ['-m', 'scripts.verify_personal_portal', port], { stdio: 'inherit', windowsHide: true })
+      assert.equal((await once(check, 'exit'))[0], 0, 'Browser failed to load the personal portal')
+      console.log('Passed', process.platform, mode, 'P6 personal UI startup and browser exploration controls')
+    }
+  })
   if (!packaged || handoff) {
     const record = await launch(isolated, true, async api => {
       const result = await delegate(api, url)
@@ -261,7 +279,8 @@ try {
     })
     if (handoff) await launch(isolated, false, api => verifyHandoff(api, record))
   }
-  if (withLogin) await verifyLogin({ launch, handoff, page, importRequirement, verifyGate, sign })
+  if (withLogin) await verifyLogin({ launch, handoff, page, importRequirement, verifyGate, sign, explore: withExplore })
+  if (withExplore) await verifyExplore({ launch, handoff, importRequirement, verifyFrame, sign })
 } finally {
   target.close()
   target.closeAllConnections()

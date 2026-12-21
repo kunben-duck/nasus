@@ -110,7 +110,7 @@ async function forget(api, base, fixture, login_id) {
   assert.equal((await api(base + '/login', { action: 'status', url })).state, 'none')
 }
 
-async function initial(api, fixture, importRequirement, verifyGate) {
+async function initial(api, fixture, importRequirement, verifyGate, explore) {
   const project = '离线统一认证验收'
   const { id } = await api('projects', { name: project })
   const base = 'projects/' + id + '/cycles'
@@ -120,6 +120,7 @@ async function initial(api, fixture, importRequirement, verifyGate) {
   const login_id = await authorize(api, base, fixture)
   const other = await api('projects', { name: '独立项目' })
   assert.equal((await api('projects/' + other.id + '/cycles/login', { action: 'status', url })).state, 'none')
+  if (explore) command.explore = true
   const cycle = await api(base + '/delegate', { ...command, login_id, auto_regress: true, build_path: '/version' })
   const path = base + '/' + cycle.id
   const defaults = await api(base + '/delegate-defaults')
@@ -128,6 +129,8 @@ async function initial(api, fixture, importRequirement, verifyGate) {
     'Automatic regression did not complete')
   assert.equal(detail.status, 'awaiting_signoff', JSON.stringify([detail.status, detail.login_message, detail.runs.at(-1).error]))
   assert.equal(detail.login_required, true)
+  if (explore) assert.ok(detail.explore && detail.runs.every(run => run.results.some(r =>
+    r.exploration?.some(entry => entry.phase === 'match'))), 'No authenticated browser exploration')
   assert.deepEqual(detail.runs.map(r => [r.kind, r.build, r.report.failed]), [['initial', 'v1', 1], ['regression', 'v2', 0]])
   assert.deepEqual(detail.issues.map(issue => issue.state), ['closed'])
   assert.deepEqual(fixture.builds.slice(0, 2), ['v1', 'v1'])
@@ -140,7 +143,8 @@ async function initial(api, fixture, importRequirement, verifyGate) {
   for (const privateValue of [fixture.provider, 'nasus-delivery-fixture', login_id]) {
     assert.ok(!stored.includes(privateValue), 'Private login data appeared in the test record')
   }
-  console.log('Passed', process.platform, 'P5 offline cross-origin login, project isolation, protected UI/API, build watch and automatic regression with one login')
+  console.log('Passed', process.platform, explore ? 'P6' : 'P5',
+    'offline cross-origin login, project isolation, protected UI/API, build watch and automatic regression with one login')
   return { base, path }
 }
 
@@ -171,20 +175,20 @@ async function supplement(api, fixture, { base, path }, handoff, verifyGate, sig
   assert.equal(fresh.runs.length, 3)
   assert.deepEqual(fresh.issues, detail.issues)
   assert.equal(fixture.count, 2)
-  await sign(api, path, fresh)
+  await sign(api, path, fresh, fresh.explore ? 'P6' : 'P5')
   await forget(api, base, fixture, login_id)
   console.log('Passed', process.platform, handoff ? 'executable restart' : 'expired browser login',
-    'P5 waiting for login, explicit reauthorization, same-run retest, release and cleanup')
+    fresh.explore ? 'P6' : 'P5', 'waiting for login, explicit reauthorization, same-run retest, release and cleanup')
 }
 
-export async function verifyLogin({ launch, handoff, page, importRequirement, verifyGate, sign }) {
+export async function verifyLogin({ launch, handoff, page, importRequirement, verifyGate, sign, explore }) {
   const fixture = site(page)
   const home = mkdtempSync(join(tmpdir(), 'nasus UI 验收-'))
   try {
     fixture.origin = await serve(fixture.app)
     fixture.provider = await serve(fixture.identity)
     const task = await launch(home, true, async api => {
-      const record = await initial(api, fixture, importRequirement, verifyGate)
+      const record = await initial(api, fixture, importRequirement, verifyGate, explore)
       if (!handoff) await supplement(api, fixture, record, false, verifyGate, sign)
       return record
     })

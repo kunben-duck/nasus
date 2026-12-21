@@ -51,6 +51,7 @@ class _Traffic:
         self.stopping = stopping
         self.problem = ""
         self.closing = False
+        self.explore = self.finding_route = False
 
     async def start(self, stack):
         secure = self.url.scheme == "https"
@@ -76,6 +77,11 @@ class _Traffic:
 
     async def check_page(self, page):
         """Dedicated login windows additionally validate the current page."""
+        if self.explore and page.url != "about:blank":
+            from . import cycle_login_ui
+            if await cycle_login_ui.is_login(page, str(self.url).rstrip("/")):
+                self.problem = "当前页面可能需要认证。请使用统一认证登录并确认业务入口。"
+                self.check()
 
     async def deny_socket(self, route):
         self.problem = "浏览器用例不支持 WebSocket，已阻止连接。"
@@ -111,6 +117,8 @@ class _Traffic:
     def validate(self, req, url):
         if not self.permitted(url):
             raise _Unavailable("页面请求超出授权的测试环境，已阻止访问。")
+        if self.finding_route and req.method not in _READ:
+            raise _Unavailable("探索入口时页面尝试写入，已阻止请求并停止选路。")
         if req.method not in self.methods:
             raise _Unavailable("页面尝试发送未授权的请求，已阻止写入。")
         cycle_runner.validate_path(url.raw_path.decode("ascii"))
@@ -330,7 +338,7 @@ async def _discover(page, step, scope, snapshot):
         await asyncio.gather(task, return_exceptions=True)
 
 
-async def _run(origin, steps, allow_writes, progress, frame, stopping):
+async def _run(origin, steps, allow_writes, progress, frame, stopping, explorer=None):
     from playwright.async_api import async_playwright, Error
     scope = _Traffic(origin, allow_writes, stopping)
     async with AsyncExitStack() as stack:
@@ -349,12 +357,15 @@ async def _run(origin, steps, allow_writes, progress, frame, stopping):
             context.on("page", scope.popup)
         except (Error, OSError, cycle_runner._Unverified) as exc:
             raise _Unavailable("浏览器或测试环境不可用，请检查本机安装和网络。") from exc
-        return await _run_steps(page, scope, origin, steps, progress, frame)
+        return await _run_steps(page, scope, origin, steps, progress, frame, explorer)
 
 
-async def _run_steps(page, scope, origin, steps, progress, frame):
+async def _run_steps(page, scope, origin, steps, progress, frame, explorer=None):
     """One plan, one set of evidence rules for both browser modes."""
     evidence = []
+    if explorer:
+        scope.explore = scope.finding_route = True
+        scope.observe_reads = frozenset({"document", "xhr", "fetch"})
     for index, step in enumerate(steps, 1):
         begin = monotonic()
         if scope.stopping():
@@ -366,12 +377,19 @@ async def _run_steps(page, scope, origin, steps, progress, frame):
 
         try:
             await scope.check_page(page)
-            if isinstance(step, cycle_ui.Intent):
+            if explorer:
+                target = await explorer.locate(page, scope, origin, step, index, frame, snapshot)
+            elif isinstance(step, cycle_ui.Intent):
                 target = await _discover(page, step, scope, snapshot)
             elif step.selector:
                 target = page.locator("css=" + step.selector)
             await snapshot("before")
-            status, actual = await _drive(page, origin, step, target, scope, lambda: snapshot("live"))
+            if explorer:
+                target = await explorer.bind(page, scope, origin, step, target)
+            operation = step.model_copy(update={"action": "select"}) if explorer and explorer.adjusted else step
+            status, actual = await _drive(page, origin, operation, target, scope, lambda: snapshot("live"))
+            if explorer and explorer.adjusted:
+                actual = "按业务条件选择下拉项。" + actual
             image = await _capture(page, target, scope)
             if scope.pending:
                 await scope.settle(snapshot)
@@ -380,8 +398,12 @@ async def _run_steps(page, scope, origin, steps, progress, frame):
         except _Unavailable as exc:
             status, actual = "unverified", str(exc)
             image = None if scope.problem else await _capture(page, target, scope)
+        if explorer:
+            status, actual = explorer.outcome(step, status, actual)
         frame(_meta(step, index, "after", status, actual), image)
         evidence.append(_evidence(step, index, status, actual, begin))
+        if explorer and explorer.adjusted:
+            evidence[-1]["actual_action"] = "select"
         progress(evidence[-1].copy())
         if status != "passed":
             break
@@ -417,7 +439,7 @@ def execute(origin: str, case: dict, progress: Callable[[dict], None], *, allow_
     if stopping():
         raise InterruptedError("cycle stopped")
     try:
-        evidence = asyncio.run(_run(origin, steps, allow_writes, progress, frame, stopping))
+        evidence = asyncio.run(_run(origin, steps, allow_writes, progress, frame, stopping, case.get("_explorer")))
     except (ImportError, _Unavailable) as error:
         message = str(error) if isinstance(error, _Unavailable) else "请在个人版环境中安装 Playwright 浏览器依赖。"
         evidence = [_evidence(steps[0], 1, "unverified", message, start)]

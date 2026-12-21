@@ -14,16 +14,18 @@ export type Delegation = {
 
 export type ProjectDefaults = Partial<Pick<Target, 'environment' | 'build_path' | 'build_field'
   | 'auto_regress' | 'auto_bug' | 'parallel_review'> & {
-    url: string; include_code: boolean; model_planning: boolean; login_required: boolean
+    url: string; include_code: boolean; model_planning: boolean; login_required: boolean; explore: boolean
   }>
 
-export type Settings = {
+export type ExplorationOptions = { explore: boolean; visual_assist: boolean }
+
+export type Settings = ExplorationOptions & {
   target: Target; url: string; allow_writes: boolean
   login: LoginChoice
   include_code: boolean; model_planning: boolean; remember: boolean
 }
 
-// Project defaults never carry permission to mutate data or the identity of a past build.
+// Project defaults never carry write or layout-sharing permission, or a past build.
 export function fromDefaults(defaults: ProjectDefaults): Settings {
   const target = {
     ...blankTarget, environment: defaults.environment ?? '', build_path: defaults.build_path ?? '',
@@ -32,6 +34,7 @@ export function fromDefaults(defaults: ProjectDefaults): Settings {
   }
   return {
     target, url: defaults.url ?? '', allow_writes: false, remember: true,
+    explore: defaults.explore ?? true, visual_assist: false,
     login: defaults.login_required ? 'required' : 'off',
     include_code: !!defaults.include_code, model_planning: !!defaults.model_planning,
   }
@@ -39,7 +42,7 @@ export function fromDefaults(defaults: ProjectDefaults): Settings {
 
 export function changeAddress(data: Settings, url: string): Settings {
   return {
-    ...data, url, allow_writes: false,
+    ...data, url, allow_writes: false, visual_assist: false,
     login: data.login === 'off' ? 'off' : 'required',
     target: { ...data.target, build: '', environment: '', build_path: '', build_field: 'build', auto_regress: false },
   }
@@ -54,6 +57,7 @@ export function requestFor(projectId: string, design: Summary, settings: Setting
     design_id: design.id, design_revision: design.revision, url: startAddress(url),
     ...loginBinding(settings.login, projectId, url),
     authorized: true, browser_authorized: true, allow_writes, include_code, remember, model_planning,
+    explore: settings.explore, visual_assist: settings.explore && settings.visual_assist,
     auto_bug: target.auto_bug, auto_regress: target.auto_regress, parallel_review: target.parallel_review,
     ...(target.environment.trim() && { environment: target.environment.trim() }),
     ...(target.title.trim() && { title: target.title.trim() }),

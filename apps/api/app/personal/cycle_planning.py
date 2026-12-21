@@ -51,6 +51,18 @@ def prepare(ws, cycle, case, notify):
         cycle_intent.ensure_safe(content)
     except ValueError:
         return [], "unresolved", "用例含不支持的前置条件、敏感操作或缺少操作与预期，未打开页面。"
+    if cycle.get("explore") and not cycle.get("delegation") and len(content["steps"]) == 1:
+        # Re-running a confirmed business case directly from the case library
+        # uses the user's approved revision. Delegation has its own source check.
+        from . import cycle_goal
+        row = content["steps"][0]
+        source = row["action"].strip().rstrip("。.") + "，" + row["expected"].strip()
+        try:
+            steps = cycle_goal.plan(content, source, source, entry)
+        except ValueError as exc:
+            return [], "unresolved", str(exc)[:180]
+        if steps:
+            return steps, "goal", ""
     try:
         steps = cycle_intent.plan(content, entry)
         cycle_ui.check_coverage(steps, content, entry)

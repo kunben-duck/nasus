@@ -25,7 +25,7 @@
 }
 .cbInline select { width:100%; max-width:100% }
 .cbViewer button { color:var(--blue); font-size:13px }
-.cbToolbar button[aria-pressed=true],.cbSteps button[aria-pressed=true] { background:var(--selected) }
+.cbViewer button[aria-pressed=true] { background:var(--selected) }
 .cbHistory,.cbFocus {
   background:var(--raised); border:1px solid var(--line); border-radius:14px;
   display:flex; flex-direction:column; min-width:0; min-height:0; overflow:hidden;
@@ -53,6 +53,16 @@
 :is(.cbInline,.cbViewer) [data-result=failed] { color:var(--warn) }
 :is(.cbInline,.cbViewer) [data-result=unverified] { color:var(--cbWait) }
 .cbHead { flex:none; padding:8px 12px; justify-content:space-between; border-bottom:1px solid var(--line) }
+.cbHead:has([aria-pressed]) { padding:6px; gap:3px }
+.cbHead button[aria-pressed] { flex:1; padding:6px 2px; color:var(--muted) }
+.cbHead button[aria-pressed=true] { font-weight:600; color:var(--blue) }
+.cbHead button:has(i) { padding:5px }
+.cbProgress { font-size:13px; padding:4px 6px; line-height:1.5; max-height:78px; overflow:auto }
+.cbProgress strong { background:var(--selected); color:var(--blue); border-radius:5px; padding:2px 6px; margin-right:8px }
+.cbProgress small { display:block; font-size:13px; margin-top:3px }
+.cbPath button { border-left:3px solid var(--line) }
+.cbPath button[aria-pressed=true] { border-left-color:var(--blue) }
+.cbPath button[data-phase=recover],.cbPath button[data-phase=stop] { border-left-color:var(--cbWait) }
 .cbSteps { position:relative; min-height:0; overflow:auto; padding:8px; scrollbar-width:thin; overscroll-behavior:contain }
 .cbSteps button {
   display:block; width:100%; padding:10px; margin-bottom:3px; white-space:normal;
@@ -78,6 +88,7 @@
   .cbCaption { max-height:84px }
   .cbHead { padding:3px 10px }
   .cbHead button,.cbToolbar button { padding:4px 8px }
+  .cbProgress { max-height:54px }
   .cbSteps { padding:4px }
   .cbSteps button { padding:6px 10px; font-size:13px }
 }
