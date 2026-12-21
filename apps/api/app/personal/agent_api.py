@@ -1,14 +1,52 @@
 """Personal task endpoints share the launcher session and origin checks."""
+import asyncio
+from time import monotonic
 from typing import Annotated
 
-from fastapi import APIRouter, Header, Query
+from fastapi import APIRouter, Header, Query, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import StreamingResponse
 
-from . import agent_store as store, case_search, project_library
+from . import agent_store as store, case_search, node_store, project_library
 from .agent_service import AgentService
 from .agent_artifacts import Decision
-from .storage import one
+from .storage import Conflict, encode, one
 
 Key = Annotated[str, Header(alias="Idempotency-Key", min_length=8, max_length=100)]
+Cursor = Annotated[int, Query(ge=0, le=2**63 - 1)]
+_HEARTBEAT_SECONDS = 10
+
+
+def _output_page(ws, identifier, after, limit=200):
+    # Read status and events in one snapshot so a concurrent completion cannot
+    # end the stream before its final events have been delivered.
+    with ws.transaction() as db:
+        status = one(db, "SELECT status FROM agent_tasks WHERE id=?", identifier)["status"]
+        rows = node_store.events(db, identifier, after, limit)
+    return rows, status not in ("queued", "running") and len(rows) < limit
+
+
+async def _stream_output(ws, request, identifier, after, page):
+    heartbeat = monotonic() + _HEARTBEAT_SECONDS
+    while not await request.is_disconnected():
+        rows, done = page
+        for row in rows:
+            after = row["seq"]
+            yield f"id: {after}\ndata: {encode(row)}\n\n"
+        if done:
+            yield "event: end\ndata: {}\n\n"
+            return
+        if rows:
+            heartbeat = monotonic() + _HEARTBEAT_SECONDS
+        else:
+            if monotonic() >= heartbeat:
+                yield ": heartbeat\n\n"
+                heartbeat = monotonic() + _HEARTBEAT_SECONDS
+            await asyncio.sleep(0.2)
+        try:
+            page = await run_in_threadpool(_output_page, ws, identifier, after)
+        except Conflict:  # Task deleted after the stream was opened.
+            page = [], True
 
 
 def router(service: AgentService):
@@ -68,6 +106,17 @@ def router(service: AgentService):
         with ws.transaction() as db:
             one(db, "SELECT id FROM agent_tasks WHERE id=?", identifier)
             return store.events(db, identifier, after)
+
+    @api.get("/tasks/{identifier}/output")
+    def output(identifier: str, after: Cursor = 0, limit: Annotated[int, Query(ge=1, le=500)] = 200):
+        return _output_page(ws, identifier, after, limit)[0]
+
+    @api.get("/tasks/{identifier}/output/stream")
+    def stream(identifier: str, request: Request, after: Cursor = 0):
+        # Resolve missing tasks before sending SSE response headers.
+        page = _output_page(ws, identifier, after)
+        return StreamingResponse(_stream_output(ws, request, identifier, after, page),
+                                 media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
 
     @api.post("/tasks/{identifier}/messages", status_code=202)
     def message(identifier: str, command: store.Message, key: Key):

@@ -6,19 +6,28 @@ import secrets
 from contextlib import nullcontext
 from typing import Callable
 
+import httpx
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, convert_to_openai_messages
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from pydantic import PrivateAttr
 
-from .provider import ModelConfig, ModelError, post_chat
+from . import node_output, provider
+from .provider import ModelConfig, ModelError
 
 _PROBE_MAX_TOKENS = 1024
 
 
 class _InvalidResponse(ModelError):
     pass
+
+
+def post_chat(url: httpx.URL, key: str, body: dict):
+    """The HTTP adapter streams text while the graph receives one validated message."""
+    if body["stream"]:
+        return provider.post_chat(url, key, body, on_delta=node_output.delta)
+    return provider.post_chat(url, key, body)
 
 
 def _complete(config: ModelConfig, key: str, body: dict, role: str | None = None,
@@ -32,7 +41,15 @@ def _complete(config: ModelConfig, key: str, body: dict, role: str | None = None
         if settle is not None and isinstance(getattr(settle, "replay", None), dict):
             data = settle.replay
         else:
-            data = post_chat(url, key, body)
+            # Keep transport options out of the ledger fingerprint. A settled
+            # non-streamed response can also satisfy this call after a restart.
+            if role == "generator":
+                # A generation node may stream counters, never its raw JSON.
+                live = node_output.wants_stream(structured=True)
+            else:
+                live = (role in ("controller", "analyst") and "response_format" not in body
+                        and node_output.wants_stream())
+            data = post_chat(url, key, body | {"stream": True} if live else body)
             if not isinstance(data, dict):
                 raise ModelError("模型返回格式无效，结果未知，可能已计费。", unknown=True)
             usage = data.get("usage")

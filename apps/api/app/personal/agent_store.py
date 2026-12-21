@@ -9,7 +9,7 @@ from pydantic import Field
 
 from .design import Contract, Requirement
 from . import agent_artifacts as artifacts
-from . import project_context
+from . import node_store, project_context
 from .storage import Conflict, encode, new_id, one, project_id
 
 SCHEMA = """
@@ -73,6 +73,8 @@ class Settings(Contract):
 
 class Inputs(Contract):
     message: Requirement
+    # Keep default command payloads compatible with pre-upgrade receipts.
+    parallel_review: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
     intent: Literal["auto", "design", "analyze", "supplement"] = "auto"
     comparison: artifacts.Comparison | None = None
     design_id: str | None = None
@@ -170,7 +172,7 @@ def events(db, task_id, after=0):
 
 
 def detail(db, task_id):
-    result = dict(one(db, f"SELECT {SUMMARY},error,controller,analyst,generator FROM agent_tasks WHERE id=?", task_id))
+    result = dict(one(db, f"SELECT {SUMMARY},turn_id,error,controller,analyst,generator FROM agent_tasks WHERE id=?", task_id))
     result["models"] = {role: result.pop(role) for role in ROLES}
     result["budget"] = budget(db, task_id)
     result["usage"] = [dict(r) for r in db.execute("""SELECT turn_id,role,state,tokens,served_model,created_at
@@ -262,6 +264,7 @@ def apply_action(db, task, command):
     if task["status"] not in allowed[action]:
         raise Conflict("当前状态不能执行该操作，请刷新。")
     if action == "stop":
+        node_store.finish_open(db, identifier, task["attempt"], "activity.stopped", "任务已停止")
         state(db, identifier, "stopped")
         event(db, identifier, "stopped", "任务已停止，已发出的请求仍会计入用量。")
         return

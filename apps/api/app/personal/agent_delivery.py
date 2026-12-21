@@ -8,7 +8,7 @@ from threading import Lock
 from langchain_core.tools import tool
 
 from . import agent_artifacts as items, agent_cases, agent_generation, agent_regression, provider
-from . import case_quality, code_git, code_index, code_tree, impact, project_context
+from . import case_quality, code_git, code_index, code_tree, impact, node_output, project_context
 from .design import Case
 from .agent_budget import check_current
 from .planning import BATCH_SIZE
@@ -17,6 +17,12 @@ from .storage import Conflict, encode, new_id, one
 _TOOLS = {"design": "design_tests", "analyze": "analyze_changes", "supplement": "supplement_tests"}
 _STAGED = re.compile(r"(?:先|只).{0,8}(?:测试点|测试范围)|确认.{0,4}(?:再|后).{0,5}(?:生成|写)|分阶段")
 _ONLY = re.compile(r"只(?:看变更|分析|推荐|评估|需要分析)|(?:不|别|无需|不要|不用|先不)(?:再)?(?:生成|补齐|设计|创建|写|新增)")
+
+
+def _preview(records):
+    """Show a few validated titles only, never raw model JSON, sources or test data."""
+    # Omit long titles rather than splitting a credential before output redaction.
+    return "\n".join("· " + " ".join(row["title"].split()) for row in records[:6] if len(row["title"]) <= 80)
 
 
 def _open_questions(db, tid):
@@ -135,6 +141,8 @@ class Delivery:
         # Only an explicit artifact decision fixes the next tool. Legacy client intent is a hint.
         decision = any(self.inputs.get(k) for k in ("scope_id", "acknowledged", "answer"))
         self.force = _TOOLS.get(intent) if decision else None
+        # Decisions reuse the original inputs, but must not trigger another paid review.
+        self.parallel_review = bool(self.inputs.get("parallel_review") and self.inputs["origin_turn"] == self.turn)
 
     def user_prompt(self):
         if self.inputs.get("source_id") and not (self.inputs.get("attached_document")
@@ -212,7 +220,11 @@ class Delivery:
             if "receipt" in self.progress:
                 return self.progress["receipt"]
             try:
-                return self._execute(intent, number, reference, rule)
+                receipt = self._execute(intent, number, reference, rule)
+                if intent == "requirement":
+                    node_output.publish("artifact.updated", "已将需求草稿保存到需求库，等待核对。",
+                                        detail=f"正文共 {len(rule.strip())} 个字符")
+                return receipt
             except Conflict as exc:
                 raise provider.ModelError(str(exc)) from None
 
@@ -288,17 +300,21 @@ class Delivery:
             _check_version(db, self.task, self.inputs)
         report = None
         if intent in ("analyze", "supplement"):
-            options = self._comparison_options()
-            try:
-                report = self._compare(options)
-            except agent_regression.ChangeConfirmation as exc:
-                with self.ws.transaction(write=True) as db:
-                    # The next turn contains the confirmation, not the original branch/commit names.
-                    self.inputs["comparison"] = options
-                    db.execute("UPDATE agent_work SET inputs=? WHERE task_id=? AND turn_id=?",
-                               (encode(self.inputs), self.tid, self.turn))
-                    items.put(db, self.task, "warning", text=str(exc), intent=intent)
-                    return self._finish(db, "比较依据变化，已暂停。请核对变化后点击确认。")
+            with node_output.activity("tool", "比较代码与分析回归范围") as activity:
+                options = self._comparison_options()
+                try:
+                    report = self._compare(options)
+                except agent_regression.ChangeConfirmation as exc:
+                    with self.ws.transaction(write=True) as db:
+                        # The next turn contains the confirmation, not the original branch/commit names.
+                        self.inputs["comparison"] = options
+                        db.execute("UPDATE agent_work SET inputs=? WHERE task_id=? AND turn_id=?",
+                                   (encode(self.inputs), self.tid, self.turn))
+                        items.put(db, self.task, "warning", text=str(exc), intent=intent)
+                        receipt = self._finish(db, "比较依据变化，已暂停。请核对变化后点击确认。")
+                    node_output.publish("artifact.updated", receipt)
+                    activity.waiting("等待确认比较依据")
+                    return receipt
         if intent != "analyze":
             self._design(report)
         with self.ws.transaction(write=True) as db:
@@ -372,6 +388,7 @@ class Delivery:
         previous = self.previous
         if agent_regression.current(self.ws, self.task, options, previous):
             self.on_root(previous["root_id"])
+            node_output.publish("artifact.updated", "已复用当前回归报告", detail=previous["summary"])
             return previous
         report = agent_regression.compare(self.ws, self.task, options, previous,
                                           acknowledged=self.inputs.get("acknowledged", False))
@@ -397,6 +414,9 @@ class Delivery:
             self.progress["report_id"] = report["report_id"]
             _save(db, self.task, self.progress)
         self.emit("compare", report["summary"])
+        recommendations = report["recommendations"]
+        node_output.publish("artifact.updated", f"已保存回归报告，含 {len(recommendations)} 条回归建议",
+                            detail=_preview(recommendations))
         self.previous = report
         return report
 
@@ -409,6 +429,7 @@ class Delivery:
         if inputs.get("clarifications"):
             requirement += "\n" + "\n".join(" / ".join(d.get("questions", [])) + "：" + d["answer"]
                 for d in inputs["clarifications"] if d.get("answer"))
+        revisions = []
         with self.ws.transaction(write=True) as db:
             check_current(db, self.task)
             if inputs.get("scope_id") and "points" not in progress:
@@ -422,43 +443,64 @@ class Delivery:
                         selected.append(point)
                     elif point["included"]:
                         items.put(db, self.task, "drafts", **{**proposal, "point": point["title"]})
+                        revisions.append(proposal["content"])
                 progress.update(scope_id=inputs["scope_id"], points=selected, staged=False)
                 _save(db, self.task, progress)
+        if revisions:
+            node_output.publish("artifact.updated", f"已保存 {len(revisions)} 条入选的修订草稿",
+                                detail=_preview(revisions))
         with self.ws.transaction() as db:
             history = agent_cases.history(db, self.task["project_id"], requirement + " " + inputs.get("answer", ""))
         history = project_context.prioritize_cases(inputs, history)
         if "points" not in progress:
-            if not report and not any(r["kind"] in ("code", "report") for r in inputs.get("resources", ())):
-                context["structure"] = _image_matches(self.ws, self.task["project_id"], requirement, self.on_root)
-            self.emit("plan", "按需求原文核对历史用例，整理测试点和待澄清项")
-            plan = agent_generation.plan(self.model, key, self.meter, requirement=requirement,
-                answer=inputs.get("answer", ""), question=inputs.get("question", ""), history=history, context=context)
-            self._save_plan(plan, history)
+            with node_output.activity("generator", "规划测试点") as activity:
+                if not report and not any(r["kind"] in ("code", "report") for r in inputs.get("resources", ())):
+                    context["structure"] = _image_matches(self.ws, self.task["project_id"], requirement, self.on_root)
+                reference = f"已选取 {len(history)} 条历史用例作为参考" if history else "本轮未选取历史用例"
+                self.emit("plan", f"{reference}，正在按需求原文整理测试点和待澄清项")
+                plan = agent_generation.plan(self.model, key, self.meter, requirement=requirement,
+                    answer=inputs.get("answer", ""), question=inputs.get("question", ""), history=history, context=context)
+                self._save_plan(plan, history)
+                summary = (f"新增测试点 {len(plan['points'])} 个，建议复用 {len(plan['reuse'])} 条、"
+                           f"修订 {len(plan['revisions'])} 条，识别待澄清项 {len(plan['questions'])} 个")
+                node_output.publish("artifact.updated", summary, detail=_preview(progress["points"]))
+                if progress["staged"] and progress["points"]:
+                    activity.waiting("等待确认范围")
+                elif not progress["points"] and plan["questions"]:
+                    activity.waiting("等待补充澄清项")
         if progress["staged"]:
             return
         points = [p for p in progress["points"] if p["included"]]
+        total_batches = (len(points) + BATCH_SIZE - 1) // BATCH_SIZE
         while (start := progress.get("through", 0)) < len(points):
             batch = points[start:start + BATCH_SIZE]
             with self.ws.transaction() as db:
                 previous = [Case.model_validate_json(r[0]) for r in db.execute(
                     """SELECT json_extract(body,'$.content') FROM agent_items
                        WHERE task_id=? AND turn_id=? AND kind='drafts' ORDER BY rowid""", (self.tid, self.turn))]
-            self.emit("generate", f"生成测试点 {start + 1} 至 {start + len(batch)}，共 {len(points)} 个")
-            results = agent_generation.generate(self.model, key, self.meter, points=batch,
-                context={**context, "history": history, "previous": [c.title for c in previous],
-                         "requirement": requirement, "answer": inputs.get("answer", "")})
-            try:
-                case_quality.check_batch((Case.model_validate(c) for group in results for c in group), previous)
-            except ValueError as exc:
-                raise provider.ModelError(str(exc) + "，已保留此前的批次。") from None
-            with self.ws.transaction(write=True) as db:
-                _check_version(db, self.task, inputs)
-                for point, cases in zip(batch, results, strict=True):
-                    for case in cases:
-                        items.put(db, self.task, "drafts", point=point["title"], source=point["source"],
-                                  content=case, status="draft")
-                progress["through"] = start + len(batch)
-                _save(db, self.task, progress)
+            with node_output.activity("generator", f"生成用例 · 第 {start // BATCH_SIZE + 1}/{total_batches} 批"):
+                span = str(start + 1) if len(batch) == 1 else f"{start + 1} 至 {start + len(batch)}"
+                self.emit("generate", f"正在为第 {span} 个测试点生成用例，共 {len(points)} 个测试点")
+                results = agent_generation.generate(self.model, key, self.meter, points=batch,
+                    context={**context, "history": history, "previous": [c.title for c in previous],
+                             "requirement": requirement, "answer": inputs.get("answer", "")})
+                drafts = [case for group in results for case in group]
+                node_output.publish("progress", "已核对预期结果的需求依据，正在核对重复标题和操作场景")
+                try:
+                    case_quality.check_batch((Case.model_validate(c) for c in drafts), previous)
+                except ValueError as exc:
+                    raise provider.ModelError(str(exc) + "，已保留此前的批次。") from None
+                with self.ws.transaction(write=True) as db:
+                    _check_version(db, self.task, inputs)
+                    for point, cases in zip(batch, results, strict=True):
+                        for case in cases:
+                            items.put(db, self.task, "drafts", point=point["title"], source=point["source"],
+                                      content=case, status="draft")
+                    progress["through"] = start + len(batch)
+                    _save(db, self.task, progress)
+                node_output.publish("artifact.updated",
+                                    f"本批已保存 {len(drafts)} 条用例草稿，累计完成 {progress['through']}/{len(points)} 个测试点",
+                                    detail=_preview(drafts))
 
     def _save_plan(self, plan, history):
         request = self.prompt if self.inputs.get("resources") else self.inputs["requirement"]

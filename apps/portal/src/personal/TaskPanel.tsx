@@ -4,6 +4,7 @@ import type { Summary } from './api'
 import type { DocumentSource } from './FileImport'
 import { modes as comparisonModes } from './code'
 import { TaskDelivery } from './TaskDelivery'
+import { TaskOutput } from './TaskOutput'
 import { CaseSearch, Coverage } from './TaskEvidence'
 import { ResourceChips, ResourcePicker } from './ResourcePicker'
 import { MAX_RESOURCES, resourceKey, type Resource } from './resources'
@@ -158,6 +159,7 @@ export function TaskPanel({ task, project, projectId, models, config, roleError,
     e.preventDefault()
     if (!canSend) return
     const message = {
+      parallel_review: options.parallel_review || undefined,
       message: prompt.trim(), source_id: source?.id,
       design_id: source ? undefined : design_id ?? single,
       comparison, document_text: source?.text,
@@ -172,6 +174,10 @@ export function TaskPanel({ task, project, projectId, models, config, roleError,
       <button type="button" onClick={importFile} disabled={!project.trim()}><i aria-hidden="true">attach_file</i>附加需求文档</button>
       <button type="button" onClick={() => setComparing(true)} disabled={!project.trim()}>
         <i aria-hidden="true">account_tree</i>比较范围</button>
+      <button type="button" aria-pressed={!!options.parallel_review}
+        title="本轮同时核查需求质量和用例覆盖，会增加模型调用"
+        onClick={() => setOptions({ ...options, parallel_review: !options.parallel_review })}>
+        <i aria-hidden="true">{options.parallel_review ? 'check_box' : 'check_box_outline_blank'}</i>并行评审</button>
       {source && <button type="button" className="fileChip" onClick={removeSource} title="移除需求附件">
         <i aria-hidden="true">description</i>{source.name}<i aria-hidden="true">close</i></button>}
       {comparison && <button type="button" className="fileChip" title={'移除比较范围 · ' + comparison.root_id}
@@ -181,6 +187,7 @@ export function TaskPanel({ task, project, projectId, models, config, roleError,
         引用的需求已失效，点击移除<i aria-hidden="true">close</i></button>}
       <ResourceChips items={resources} remove={item => updateResources(resources.filter(r => resourceKey(r) !== resourceKey(item)))} />
     </fieldset>
+    {options.parallel_review && <small className="resourceNotice">仅本轮开启。两名分析员会分别核查需求质量和用例覆盖，将增加模型调用和费用。</small>}
     {invalid && <p className="error" role="alert">请移除无效或多余的引用，最多可选 {MAX_RESOURCES} 份本项目资料。</p>}
     {!!resources.length && <small className="resourceNotice">发送时将向外部模型提供所选 {resources.length} 份资料的相关内容。</small>}
     {!comparison && resources.filter(r => r.kind === 'code' || r.kind === 'report').length > 1 &&
@@ -231,6 +238,7 @@ export function TaskPanel({ task, project, projectId, models, config, roleError,
       <Usage title="已结算调用" used={budget.used_calls} reserved={budget.reserved_calls} />
       <Usage title="已记录 Token" used={budget.used_tokens} reserved={budget.reserved_tokens} />
     </div>
+    <TaskOutput key={task.id} task={task} />
     <details className="taskEvents">
       <summary>执行步骤 · {task.events.length} 条 · {task.events.at(-1)?.text || '尚无记录'}</summary>
       <p>{assignments.map(({ role, name, id }) => <span key={role} title={id}>{roleLabels[role]}：{name}</span>)}</p>

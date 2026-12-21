@@ -5,7 +5,7 @@ import json
 
 from pydantic import ConfigDict, Field, ValidationError
 
-from . import agent_model, planning
+from . import agent_model, node_output, planning
 from .case_quality import checks, group_readback, normalized as _normalized, quoted as _quoted, scenario as _scenario
 from .case_quality import joint_outcome_missing, outcome_hint
 from .design import SYSTEM, Case, Contract, Text
@@ -104,7 +104,8 @@ def _request(config, key, meter, instruction, inputs, schema):
         "response_format": {"type": "json_object"},
     }
     # The ledger must see the actual response, even when its JSON fails validation.
-    reply = agent_model._complete(config, key, body, role="generator", meter=meter)
+    with node_output.structured():
+        reply = agent_model._complete(config, key, body, role="generator", meter=meter)
     if reply.tool_calls:
         raise ModelError("生成模型应只返回 JSON 对象，不能调用工具。")
     try:

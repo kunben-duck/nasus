@@ -5,6 +5,7 @@ import ipaddress
 import json
 import socket
 import ssl
+from collections.abc import Callable
 from concurrent.futures import Future
 from contextlib import closing
 from dataclasses import dataclass
@@ -184,8 +185,9 @@ def _prepare(url: httpx.URL, key: str, body: dict) -> httpx.Request:
         if any(_unusable_address(ipaddress.ip_address(a[4][0])) for a in addresses):
             raise ModelError("模型域名解析到了本机回环、链路本地或特殊用途地址，请检查 DNS。")
         # Pin this connection to a validated address without changing Host or TLS identity.
+        accept = "text/event-stream, application/json" if body.get("stream") else "application/json"
         request = httpx.Request(
-            "POST", url, json=body, headers={"Authorization": "Bearer " + key, "Accept": "application/json"},
+            "POST", url, json=body, headers={"Authorization": "Bearer " + key, "Accept": accept},
             extensions={"timeout": httpx.Timeout(READ_TIMEOUT_SECONDS, connect=12).as_dict()},
         )
         if url.scheme == "https":
@@ -202,7 +204,7 @@ def _unknown(reason: str) -> ModelError:
     return ModelError(f"{reason}结果未知，可能已计费。不会自动重发。", unknown=True)
 
 
-def _read_completion(response: httpx.Response):
+def _read_completion(response: httpx.Response, *, on_delta: Callable[[str], None] | None = None):
     # Sniff the wire format. Gateways can return SSE even with stream=false and
     # application/json, or label a normal JSON response as text/event-stream.
     media = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
@@ -217,7 +219,9 @@ def _read_completion(response: httpx.Response):
             continue
         if prefix.startswith(SSE_FIELDS):
             try:
-                return chat_stream.collect(chain((bytes(raw),), chunks))
+                return chat_stream.collect(chain((bytes(raw),), chunks), on_delta=on_delta)
+            except chat_stream.OutputError:
+                raise _unknown("记录模型实时输出时中断。") from None
             except chat_stream.GatewayError:
                 raise _unknown("网关在 HTTP 200 的 SSE 事件流中返回了错误。") from None
             except chat_stream.IncompleteStream:
@@ -243,20 +247,49 @@ def _read_completion(response: httpx.Response):
         raise _unknown(reason) from None
 
 
-def post_chat(url: httpx.URL, key: str, body: dict):
+def _stream_fallback(response: httpx.Response, body: dict) -> dict | None:
+    """Allow a single fallback on an explicit pre-execution parameter rejection."""
+    if body.get("stream") is not True or response.status_code not in (400, 422):
+        return None
+    raw = bytearray()
+    try:
+        for chunk in response.iter_bytes():
+            if len(raw) + len(chunk) > 8192:
+                return None
+            raw.extend(chunk)
+        data = json.loads(raw)
+    except (httpx.HTTPError, OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict) or "usage" in data or "choices" in data:
+        return None
+    error = data.get("error")
+    if not isinstance(error, dict) or error.get("param") != "stream":
+        return None
+    if error.get("code") == "unsupported_parameter":
+        return {k: v for k, v in body.items() if k != "stream"}
+    if error.get("code") == "unsupported_value":
+        return body | {"stream": False}
+    return None
+
+
+def post_chat(url: httpx.URL, key: str, body: dict, *,
+              on_delta: Callable[[str], None] | None = None):
     # Use the system trust store so desktop-managed enterprise CAs work too.
     import truststore
     request = _prepare(url, key, body)
     context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     stage = "等待模型响应头"
     try:
-        # One exchange only. Do not redirect, retry or log the URL.
+        # Never retry an ambiguous request, even if no text has arrived.
         with (httpx.HTTPTransport(verify=context, trust_env=False, retries=0) as transport,
               closing(transport.handle_request(request)) as response):
-            if response.status_code != 200:
+            if response.status_code == 200:
+                stage = "读取 HTTP 200 响应正文"
+                return _read_completion(response, on_delta=on_delta)
+            fallback = _stream_fallback(response, body)
+            if fallback is None:
                 raise ModelError(f"模型请求失败（HTTP {response.status_code}），请检查地址、模型名、密钥和余额。")
-            stage = "读取 HTTP 200 响应正文"
-            return _read_completion(response)
+        return post_chat(url, key, fallback, on_delta=on_delta)
     except (httpx.ConnectError, httpx.ConnectTimeout):
         if url.scheme == "http":
             raise ModelError("无法连接 HTTP 模型，请检查网络、网关地址和端口。") from None

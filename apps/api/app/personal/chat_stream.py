@@ -4,7 +4,11 @@ from __future__ import annotations
 import codecs
 import io
 import json
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
+
+
+class OutputError(Exception):
+    """Local streaming stopped while the HTTP request was still in flight."""
 
 
 class GatewayError(ValueError):
@@ -58,7 +62,7 @@ def _tool_delta(calls: dict, part: dict) -> None:
             call["function"][key] += function[key]
 
 
-def collect(chunks: Iterable[bytes]) -> dict:
+def collect(chunks: Iterable[bytes], *, on_delta: Callable[[str], None] | None = None) -> dict:
     """Consume choice zero only. Never pass a partial tool call to the agent."""
     result = {}
     content = []
@@ -98,7 +102,14 @@ def collect(chunks: Iterable[bytes]) -> dict:
             if delta.get("content") is not None:
                 if not isinstance(delta["content"], str):
                     raise ValueError
-                content.append(delta["content"])
+                text = delta["content"]
+                content.append(text)
+                # Reasoning fields and partial tool calls never enter the text channel.
+                if on_delta is not None and text:
+                    try:
+                        on_delta(text)
+                    except Exception:
+                        raise OutputError from None
             for part in delta.get("tool_calls") or []:
                 _tool_delta(calls, part)
     else:

@@ -163,12 +163,12 @@ class Workspace:
         db = self.connect()
         try:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in range(7):
+            if version not in range(8):
                 raise RuntimeError("数据版本较新，请使用匹配的个人版打开。")
             db.execute("PRAGMA journal_mode=WAL")
             if version == 0:
                 db.executescript(SCHEMA)
-            if 0 < version < 6:
+            if 0 < version < 7:
                 backup = home / f"before-v{version + 1}-{new_id()}.sqlite3"
                 with closing(sqlite3.connect(backup)) as copy:
                     db.backup(copy)
@@ -187,6 +187,9 @@ class Workspace:
                 db.executescript(artifact_schema)
             if version < 6:
                 case_search.upgrade(db)
+            if version < 7:
+                from .node_store import SCHEMA as output_schema
+                db.executescript(output_schema)
             db.execute("""CREATE INDEX IF NOT EXISTS cases_by_number ON cases(
                        lower(coalesce(nullif(number,''),'TC-'||substr(id,1,12))))""")
         finally:

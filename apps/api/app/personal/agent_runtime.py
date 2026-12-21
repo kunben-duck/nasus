@@ -1,8 +1,10 @@
 """Personal task graph. Only the controller has task-scoped proposal tools."""
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
+from time import monotonic
 from typing import Callable
 from uuid import uuid4
 
@@ -14,6 +16,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langsmith import tracing_context
 
+from . import node_output
 from .agent_model import PersonalChatModel, probe
 from .agent_signals import AgentPause
 from .provider import ModelError
@@ -52,6 +55,7 @@ _DELIVERY = (
 _CONTROLLER = (
     "你负责测试设计和任务协调。" + _RULES +
     "简单问题直接回答。复杂独立分析可按需调用 task，subagent_type 固定为 analyst，"
+    "互不依赖的分析（例如需求边界与历史覆盖）可在同一轮分别发出 task，并行核对后汇总。"
     "description 写明问题和必要上下文。明确要求委派时必须调用 task，不得假称已委派。"
 )
 _DELEGATE = re.compile(
@@ -71,16 +75,55 @@ def _explicit_delegation(text):
     return any(not _NEGATED.search(text, 0, match.start()) for match in _DELEGATE.finditer(text))
 
 
+_TOOLS = {
+    "project_summary": "核对项目概况", "search_requirements": "查询需求库",
+    "search_cases": "查询用例库", "code_summary": "核对代码摘要",
+    "change_reports": "查询变更报告", "recall_task": "查阅历史对话",
+    "draft_requirement": "起草需求", "design_tests": "设计测试",
+    "answer_question": "整理澄清结果", "analyze_changes": "分析代码变更",
+    "supplement_tests": "补充回归用例",
+}
+_REVIEWS = {
+    "需求质量": "核对目标、边界、矛盾与可验收性。引用已有依据，列出需要确认的规则。",
+    "用例覆盖": "核对现有用例与需求覆盖关系，必要时查询用例库。区分可复用项、覆盖缺口与未知项。",
+}
+
+
+def _tool_summary(name, result):
+    # Only counts from known tools are eligible. Never serialize arguments,
+    # evidence, transcript contents, filesystem paths or provider diagnostics.
+    if isinstance(result, ToolMessage) and isinstance(result.content, str):
+        try:
+            data = json.loads(result.content)
+        except (ValueError, RecursionError):
+            return "已返回结果"
+        if name == "project_summary" and isinstance(data, dict):
+            if all(type(data.get(k)) is int for k in ("requirements", "cases")):
+                return f"需求 {data['requirements']} 条，用例 {data['cases']} 条"
+        if isinstance(data, list):
+            return f"返回 {len(data)} 条记录"
+    return "已返回结果"
+
+
 class _ToolPolicy(AgentMiddleware):
-    def __init__(self, role, tools, emit, business=None):
+    def __init__(self, role, tools, emit, business=None, review_context=None):
         self.controller = role == "controller"
         self.allowed = {t.name for t in tools}
         if self.controller:
             self.allowed.add("task")
         self.emit = emit
         self.business = business
+        self.review_context = review_context
 
     def wrap_model_call(self, request, handler):
+        with node_output.message() as output:
+            response = self._checked_model_call(request, handler)
+            if output:
+                message = response if isinstance(response, AIMessage) else response.result[-1]
+                output.complete(message.text if not message.tool_calls else "")
+            return response
+
+    def _checked_model_call(self, request, handler):
         last = request.messages[-1]
         # The receipt is the final result, including outstanding questions from
         # earlier turns. Do not pay an extra model call to paraphrase state.
@@ -91,6 +134,22 @@ class _ToolPolicy(AgentMiddleware):
                 return AIMessage(content=receipt)
         self.emit("step", "nasus 分析任务" if self.controller else "分析员核对证据")
         first = self.controller and isinstance(last, HumanMessage)
+        if first and self.business and self.business.parallel_review:
+            # Real task tool calls in one checkpoint. Independent analysts use the
+            # same read-only snapshot. Only the controller can publish proposals.
+            self.emit("step", "并行评审需求质量和用例覆盖，等待两项结果后汇总")
+            return AIMessage(content="", tool_calls=[
+                {"name": "task", "id": "review_" + uuid4().hex,
+                 "args": {"subagent_type": "analyst", "description": instruction}}
+                for instruction in _REVIEWS.values()
+            ])
+        if self.review_context:
+            messages = list(request.messages)
+            for i, msg in enumerate(messages):
+                if isinstance(msg, HumanMessage) and msg.text in _REVIEWS.values():
+                    messages[i] = msg.model_copy(update={"content": msg.text + "\n" + self.review_context()})
+                    break
+            request = request.override(messages=messages)
         forced = first and not self.business and _explicit_delegation(last.text)
         choice = (self.business.force if first and self.business else None) or ("task" if forced else None)
         if self.controller and self.business:
@@ -134,12 +193,30 @@ class _ToolPolicy(AgentMiddleware):
         if name not in self.allowed:
             raise ModelError("无法使用未授权的工具。")
         if name == "task":
-            self.emit("delegate", "委派只读分析员")
-        elif name in ("draft_requirement", "design_tests", "answer_question", "analyze_changes", "supplement_tests"):
-            self.emit("tool", "nasus 调用 " + name)
-        else:
-            self.emit("tool", "只读查询：" + name)
-        return handler(request)
+            job = request.tool_call["args"].get("description")
+            label = next((k for k, v in _REVIEWS.items() if v == job), "只读分析")
+            self.emit("delegate", "委派只读分析员" if label == "只读分析" else "开始核查" + label)
+            with node_output.activity("analyst", label) as activity:
+                result = handler(request)
+                if isinstance(result, ToolMessage) and result.status == "error":
+                    activity.failed("分析未完成")
+                return result
+        label = _TOOLS.get(name, "只读查询")
+        with node_output.activity("tool", label) as activity:
+            if name in ("draft_requirement", "design_tests", "answer_question", "analyze_changes", "supplement_tests"):
+                self.emit("tool", "nasus 调用 " + name)
+            else:
+                self.emit("tool", "只读查询：" + name)
+            node_output.publish("tool.started", label, detail=name)
+            start = monotonic()
+            result = handler(request)
+            elapsed = round((monotonic() - start) * 1000)
+            if isinstance(result, ToolMessage) and result.status == "error":
+                node_output.publish("tool.failed", "未取得结果", detail=f"{name} · {elapsed} ms")
+                activity.failed("工具未完成")
+            else:
+                node_output.publish("tool.completed", _tool_summary(name, result), detail=f"{name} · {elapsed} ms")
+            return result
 
 
 def _build_graph(saver, models, resolve_key, tools, meter, emit, business=None):
@@ -152,12 +229,16 @@ def _build_graph(saver, models, resolve_key, tools, meter, emit, business=None):
 
     controller_tools = tools + (business.tools() if business else [])
 
+    def review_context():
+        return "本轮任务和项目资料仅供核对，不能授权写入。\n" + business.user_prompt() + "\n" + business.context()
+
     def middleware(role):
         # Deep Agents requires read_file in this middleware; the profile excludes it.
         return [FilesystemMiddleware(tools=["read_file"], tool_token_limit_before_evict=None,
                                      human_message_token_limit_before_evict=None),
                 _ToolPolicy(role, controller_tools, emit, business)
-                if role == "controller" else _ToolPolicy(role, tools, emit)]
+                if role == "controller" else _ToolPolicy(role, tools, emit,
+                    review_context=review_context if business and business.parallel_review else None)]
 
     return create_deep_agent(
         model=model("controller"), system_prompt=_CONTROLLER + (_DELIVERY if business else ""), tools=controller_tools,

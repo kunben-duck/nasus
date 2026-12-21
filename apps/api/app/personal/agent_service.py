@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 from threading import Event, Lock, Thread
 
-from . import agent_store as store, provider
+from . import agent_store as store, node_output, node_store, provider
 from .agent_budget import charge, check_current
 from .agent_signals import AgentPause
 from .storage import new_id, one
@@ -20,6 +20,7 @@ def recover(db):
     for task in pending:
         if db.execute("SELECT 1 FROM agent_calls WHERE attempt=? AND state='unknown'",
                       (task["attempt"],)).fetchone():
+            node_store.finish_open(db, task["id"], task["attempt"], "activity.unknown", UNKNOWN)
             store.state(db, task["id"], "unknown", UNKNOWN)
             store.event(db, task["id"], "unknown", UNKNOWN)
         elif task["status"] == "budget":
@@ -27,6 +28,7 @@ def recover(db):
             store.state(db, task["id"], "stopped")
             store.event(db, task["id"], "stopped", "旧任务已解除用量限制，可继续上一轮。")
         elif task["status"] == "running":
+            node_store.finish_open(db, task["id"], task["attempt"], "activity.stopped", "上次运行中断")
             store.state(db, task["id"], "queued")
             store.event(db, task["id"], "queued", "正在从本地检查点继续")
 
@@ -97,6 +99,8 @@ class AgentService:
                 db.execute("UPDATE agent_tasks SET attempt=? WHERE id=?", (task["attempt"], tid))
                 store.state(db, tid, "running")
                 store.event(db, tid, "running", "开始处理当前轮次")
+                node_store.append(db, task, activity_id=task["attempt"], parent_activity_id=None,
+                                  role="controller", label="nasus", kind="activity.started", text="开始处理当前轮次")
             self.busy.add(tid)
         try:
             try:
@@ -119,12 +123,21 @@ class AgentService:
         from .agent_runtime import run_turn
         from .agent_tools import make_tools
 
+        def record(**fields):
+            with self.ws.transaction(write=True) as db:
+                check_current(db, task)
+                node_store.append(db, task, **fields)
+
+        recorder = node_output.Recorder(task["attempt"], record)
+
         def emit(kind, text):
             with self.ws.transaction(write=True) as db:
                 check_current(db, task)
                 if self.stop.is_set():
                     raise AgentPause("queued", "应用退出，等待下次启动后继续。")
                 store.event(db, task["id"], kind, text)
+            if kind != "tool":  # Tool nodes already have structured start and result records.
+                node_output.publish("progress", text)
 
         def on_root(root_id):
             with self.ws.transaction(write=True) as db:
@@ -148,14 +161,18 @@ class AgentService:
             reference = task[role]
             if not self.ws.model_keys.loaded(reference):
                 emit("credentials", "正在读取模型凭据。如果系统弹出授权提示，请在本机确认。")
-            return self.ws.model_keys.get(reference)
+            key = self.ws.model_keys.get(reference)
+            recorder.protect(key)
+            return key
 
-        business = Delivery(self.ws, task, prompt, models["generator"], meter, emit, on_root, resolve_key)
-        answer = run_turn(task_id=task["id"], turn_id=task["turn_id"], prompt=business.user_prompt(),
-                        checkpoint_path=self.ws.path.with_name("agent-checkpoints.sqlite3"),
-                        models=models, resolve_key=resolve_key, tools=make_tools(self.ws, task["project_id"], on_root),
-                        meter=meter, emit=emit, business=business)
-        return business.response(answer)
+        with recorder.bind():
+            business = Delivery(self.ws, task, prompt, models["generator"], meter, emit, on_root, resolve_key)
+            answer = run_turn(task_id=task["id"], turn_id=task["turn_id"], prompt=business.user_prompt(),
+                              checkpoint_path=self.ws.path.with_name("agent-checkpoints.sqlite3"),
+                              models=models, resolve_key=resolve_key,
+                              tools=make_tools(self.ws, task["project_id"], on_root),
+                              meter=meter, emit=emit, business=business)
+            return recorder.safe(business.response(answer))
 
     def _complete(self, task, status, error=None, answer=None):
         tid = task["id"]
@@ -179,5 +196,14 @@ class AgentService:
                               VALUES(?,?,?,'assistant',?)""", (new_id(), tid, task["turn_id"], answer))
                 db.execute("UPDATE agent_calls SET response=NULL WHERE task_id=? AND turn_id=?",
                            (tid, task["turn_id"]))
+                node_store.append(db, task, activity_id=task["attempt"], parent_activity_id=None,
+                                  role="controller", label="nasus", kind="activity.completed", text="本轮已完成")
+            else:
+                kind, hint = {
+                    "unknown": ("activity.unknown", UNKNOWN),
+                    "queued": ("activity.stopped", "运行已中断，下次启动时继续"),
+                    "stopped": ("activity.stopped", "已停止"),
+                }.get(status, ("activity.failed", "本轮未完成，请检查任务提示"))
+                node_store.finish_open(db, tid, task["attempt"], kind, hint)
             store.state(db, tid, status, error)
             store.event(db, tid, status, error or "本轮已完成，可继续追问")

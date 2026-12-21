@@ -66,6 +66,16 @@ async function request(path: string, body?: unknown, key?: string, method: 'POST
   return result
 }
 
+// EventSource cannot include the launcher's session header. Both the stream
+// and its read-only catch-up endpoint use authenticated, abortable GETs.
+export async function readOutput(path: string, signal: AbortSignal) {
+  const response = await fetch('/local/v1/' + path, {
+    headers: { 'X-Personal-Session': session }, signal, cache: 'no-store',
+  })
+  if (!response.ok) throw new Error('读取节点记录失败')
+  return response
+}
+
 export async function api<T>(path: string, body?: unknown, key?: string, method?: 'POST' | 'PUT'): Promise<T> {
   return (await request(path, body, key, method)).json()
 }

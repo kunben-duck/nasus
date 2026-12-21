@@ -1,0 +1,138 @@
+export type OutputEvent = {
+  seq: number
+  task_id: string
+  turn_id: string
+  run_id: string
+  activity_id: string
+  parent_activity_id: string | null
+  role: string
+  label: string
+  kind: string
+  text: string
+  created_at: string
+  item_id: string
+  detail: string
+}
+
+type Subscription = {
+  id: string; active: boolean; after: number; signal: AbortSignal
+  read: (path: string, signal: AbortSignal) => Promise<Response>
+  receive: (rows: OutputEvent[]) => void
+  status: (message: string) => void
+}
+
+// A network chunk can end inside a UTF-8 character, CRLF pair, or event.
+// A clean finish requires the server's end event, never a bare EOF.
+async function stream(response: Response, accept: (rows: OutputEvent[]) => void, heartbeat: () => void) {
+  if (!response.body || !response.headers.get('Content-Type')?.includes('text/event-stream')) {
+    await response.body?.cancel()
+    throw new Error('当前连接不支持实时输出')
+  }
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder('utf-8', { fatal: true })
+  let buffer = ''
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) throw new Error('连接中断')
+      heartbeat()
+      buffer += decoder.decode(value, { stream: true })
+      const blocks = buffer.split(/\r?\n\r?\n/)
+      buffer = blocks.pop()!
+      const rows: OutputEvent[] = []
+      for (const block of blocks) {
+        const lines = block.split(/\r?\n/)
+        if (lines.some(line => /^event:\s*end\s*$/.test(line))) {
+          accept(rows)
+          return
+        }
+        const data = lines.filter(line => line.startsWith('data:')).map(line => line.slice(5)).join('\n')
+        if (data) rows.push(JSON.parse(data))
+      }
+      accept(rows)
+    }
+  } finally {
+    await reader.cancel().catch(() => {})
+  }
+}
+
+function delay(ms: number, signal: AbortSignal) {
+  return new Promise<void>(resolve => {
+    function finish() {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', finish)
+      resolve()
+    }
+    const timer = setTimeout(finish, ms)
+    signal.addEventListener('abort', finish, { once: true })
+  })
+}
+
+// A single reader owns the cursor. Gaps are normal because seq is shared
+// across tasks. Reconnects and pagination never issue a task command.
+export async function followOutput({ id, active, after, signal, read, receive, status }: Subscription) {
+  const path = 'tasks/' + encodeURIComponent(id) + '/output'
+  let polling = !active
+  let retry = 500
+  function accept(rows: OutputEvent[]) {
+    if (!Array.isArray(rows)) throw new Error('无法读取节点记录')
+    if (signal.aborted || !rows.length) return
+    const fresh: OutputEvent[] = []
+    for (const row of rows) {
+      if (row.task_id !== id || !Number.isSafeInteger(row.seq)) throw new Error('节点记录不匹配')
+      if (row.seq > (fresh.at(-1)?.seq ?? after)) fresh.push(row)
+    }
+    if (fresh.length) {
+      receive(fresh)
+      after = fresh.at(-1)!.seq
+      retry = 500
+    }
+  }
+
+  while (!signal.aborted) {
+    const timeout = new AbortController()
+    const request = AbortSignal.any([signal, timeout.signal])
+    let timer: ReturnType<typeof setTimeout> | undefined
+    function heartbeat() {
+      clearTimeout(timer)
+      timer = setTimeout(() => timeout.abort(), 25000)
+    }
+    heartbeat()
+    try {
+      if (!polling) {
+        const response = await read(path + '/stream?after=' + after, request)
+        if (signal.aborted) return
+        status('实时连接')
+        await stream(response, accept, heartbeat)
+        if (!signal.aborted) status('本轮已结束')
+        return
+      }
+      const response = await read(path + '?limit=200&after=' + after, request)
+      const rows: OutputEvent[] = await response.json()
+      if (signal.aborted) return
+      const before = after
+      accept(rows)
+      if (rows.length === 200) {
+        if (before === after) throw new Error('分页游标未更新')
+        continue
+      }
+      if (!active) {
+        status('已同步')
+        return
+      }
+      status('已补齐记录，正在恢复实时连接')
+      polling = false
+    } catch {
+      if (signal.aborted) return
+      status('连接中断，正在重连')
+      if (!polling) {
+        polling = true
+        continue
+      }
+    } finally {
+      clearTimeout(timer)
+    }
+    await delay(retry, signal)
+    retry = Math.min(retry * 2, 5000)
+  }
+}

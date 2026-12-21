@@ -66,6 +66,8 @@ def record_input(db, tid, turn, command):
     inputs = command.model_dump(exclude_none=True, include={"intent", "source_id", "design_id", "comparison"})
     inputs["requirement"] = command.message
     inputs["origin_turn"] = turn
+    if command.parallel_review:
+        inputs["parallel_review"] = True
     if command.document_text is not None:
         if not command.source_id:
             raise Conflict("文档正文缺少来源。")

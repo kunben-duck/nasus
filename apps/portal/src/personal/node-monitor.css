@@ -1,0 +1,149 @@
+/* Use the native top layer so neither the transcript nor a sticky toolbar clips the panes. */
+body:has(dialog.nodeMonitor[open]) { overflow:hidden }
+dialog.nodeMonitor {
+  --nmGreen:light-dark(#05755b,#79dabe);
+  --nmTint:light-dark(#e8f6f0,#183731);
+  --nmWarnBg:light-dark(#fff1ec,#48271e);
+  width:min(1480px,97vw); height:min(1100px,96dvh); max-width:100vw; max-height:100dvh;
+  padding:0; overflow:hidden; background:var(--panel); font-size:14px;
+}
+.nodeMonitor[open] { display:grid; grid-template-rows:auto minmax(0,1fr) auto }
+.nodeMonitor button { padding:7px 12px; border-radius:9px; white-space:nowrap }
+.nodeMonitor button:focus-visible { outline-offset:-2px }
+.nmHeading,.nmControls,.nmControls > div,.nmTail,.nmPlayback,.nmTimeline,.nmRailTitle,.nmPaneTitle,.nmListLabel,.nmCaption {
+  display:flex; align-items:center; gap:10px; min-width:0;
+}
+.nmHeading { gap:14px; background:var(--raised); border-bottom:1px solid var(--line); padding:14px 20px }
+.nmHeading h2 { font-size:19px; letter-spacing:-.02em }
+.nmHeading small { overflow-wrap:anywhere; margin-right:auto }
+.nmHeading select { border:1px solid var(--line); background:var(--raised); border-radius:9px; padding:7px 10px;
+  cursor:pointer; max-width:47%; text-overflow:ellipsis }
+.nmHeading button { gap:5px }
+.nmLayout { display:grid; grid-template-columns:clamp(220px,21vw,302px) minmax(0,1fr); min-height:0; min-width:0 }
+.nmRail { display:flex; flex-direction:column; background:var(--raised); min-height:0; min-width:0; border-right:1px solid var(--line) }
+.nmRailTitle { padding:20px 18px 12px; justify-content:space-between; font-size:15px }
+.nmNav,.nmLog,.nmFilters { overflow:auto; scrollbar-width:thin; overscroll-behavior:contain }
+.nmNav { flex:1; padding:0 10px 12px }
+.nodeMonitor .nmNav button { width:100%; display:block; text-align:left; padding:11px 10px;
+  margin-bottom:5px; border:1px solid transparent; white-space:normal }
+.nmPane,.nmNav button { --accent:var(--blue); --tint:var(--selected) }
+.nmPane[data-side="1"],.nmNav button[data-side="1"] { --accent:var(--nmGreen); --tint:var(--nmTint) }
+.nodeMonitor .nmNav button[aria-pressed=true] { background:var(--tint);
+  border-color:color-mix(in srgb,var(--accent) 27%,transparent) }
+.nmNav button[aria-pressed=true] .nmNumber { color:var(--accent) }
+.nmNumber { color:var(--muted); font-size:13px; font-weight:600; font-variant-numeric:tabular-nums; flex-shrink:0 }
+.nmListLabel { gap:7px }
+.nmListLabel strong,.nmSample,.nmPaneTitle h3,.nmPaneTitle small {
+  display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+}
+.nmSample,.nmHint { color:var(--muted); font-size:13px }
+.nmSample { margin-top:7px; line-height:1.6 }
+.nmHint { padding:12px 18px; border-top:1px solid var(--line) }
+.nmBadge { flex-shrink:0; margin-left:auto; padding:1px 7px; font-size:12px; border-radius:6px;
+  background:var(--fill); color:var(--muted) }
+.nmBadge[data-state="进行中"] { color:var(--blue); background:var(--selected) }
+.nmBadge[data-state="已完成"] { color:var(--nmGreen); background:var(--nmTint) }
+.nmBadge:is([data-state="失败"],[data-state="结果未知"]) { color:var(--warn); background:var(--nmWarnBg) }
+.nmWorkspace { display:flex; flex-direction:column; min-width:0; min-height:0; gap:16px; padding:18px }
+.nmControls { flex-wrap:wrap; gap:6px }
+.nmControls > div { border:1px solid var(--line); padding:3px; background:var(--fill); border-radius:11px; gap:2px }
+.nmControls > div button { padding:5px 13px; color:var(--muted) }
+.nmControls > div button[aria-pressed=true] { background:var(--raised); color:var(--blue); font-weight:550;
+  box-shadow:0 1px 4px #16284115 }
+.nmControls small { margin-left:auto }
+.nmPanes { flex:1; display:grid; min-height:0; grid-template-rows:minmax(0,1fr); grid-template-columns:minmax(0,1fr); gap:14px }
+.nmPanes[data-split=true] { grid-template-columns:repeat(2,minmax(0,1fr)) }
+.nmPane { display:flex; flex-direction:column; min-width:0; min-height:0; overflow:hidden; border-radius:14px;
+  background:var(--raised); border:1px solid var(--line); box-shadow:0 1px 3px #20395908 }
+.nmPaneTitle { padding:16px 18px 10px; gap:10px }
+.nmPaneTitle .nmNumber { color:var(--accent); background:var(--tint); padding:7px; min-width:36px;
+  border-radius:10px; font-size:15px; text-align:center }
+.nmPaneTitle > div { min-width:0 }
+.nmPaneTitle h3 { font-size:16px }
+.nmFilters { display:flex; gap:18px; padding:0 18px; border-bottom:1px solid var(--line); flex:none }
+.nodeMonitor .nmFilters button { padding:8px 1px; color:var(--muted); border-bottom:2px solid transparent;
+  border-radius:0; background:none }
+.nodeMonitor .nmFilters button:hover,.nodeMonitor .nmFilters button[aria-pressed=true] { color:var(--accent) }
+.nodeMonitor .nmFilters button[aria-pressed=true] { border-color:var(--accent); font-weight:600 }
+.nmLog { flex:1; padding:6px 18px 16px; scrollbar-gutter:stable; overflow-anchor:none; overflow-wrap:anywhere }
+.nmLog:focus-visible { outline:2px solid var(--accent); outline-offset:-2px }
+.nmEntry { position:relative; border-left:1px solid var(--line); padding:16px 0 2px 17px; margin-left:5px }
+.nmEntry:last-child { border-color:transparent }
+.nmEntry::before { content:''; position:absolute; left:-4px; top:22px; width:6px; height:6px;
+  border:1px solid var(--muted); border-radius:50%; background:var(--raised); box-shadow:0 0 0 3px var(--raised) }
+.nmCaption { color:var(--muted); font-size:13px; margin-bottom:5px }
+.nmCaption time { font:13px ui-monospace,monospace }
+.nmBody { line-height:1.75; white-space:pre-wrap; font-size:15px }
+.nmEntry[data-type="正文"] .nmCaption strong { color:var(--accent) }
+.nmEntry[data-type="正文"]::before { background:var(--accent); border-color:var(--accent) }
+.nmBody[data-writing=true]::after { content:''; display:inline-block; height:1em; width:2px;
+  background:var(--accent); vertical-align:-2px; margin-left:2px }
+.nmEntry:is([data-type="工具"],[data-type="异常"],[data-type="产物"]) .nmBody {
+  background:var(--panel); padding:9px 12px; border-radius:9px; font-size:14px;
+}
+.nmEntry[data-type="异常"] .nmBody { background:var(--nmWarnBg); color:var(--warn) }
+.nmEntry[data-type="异常"]::before { background:var(--warn); border-color:var(--warn) }
+.nmEntry[data-type="产物"] .nmBody { background:var(--nmTint); color:var(--nmGreen) }
+.nmEntry[data-type="产物"]::before { background:var(--nmGreen); border-color:var(--nmGreen) }
+.nmEntry details { border:0; padding:3px 0 0 }
+.nmEntry summary { color:var(--accent); cursor:pointer }
+.nmEntry pre { font:13px/1.7 ui-monospace,monospace; white-space:pre-wrap; margin:6px 0; overflow-wrap:anywhere;
+  padding:10px 12px; border-radius:8px; background:var(--fill) }
+.nmEmpty { text-align:center; color:var(--muted); padding:36px 12px }
+.nmTail { padding:9px 15px; border-top:1px solid var(--line); justify-content:space-between; flex-wrap:wrap; gap:5px }
+.nodeMonitor .nmTail button { color:var(--accent); background:var(--tint); font-size:13px; padding:5px 9px }
+.nmPlayback { background:var(--raised); border-top:1px solid var(--line); padding:12px 20px }
+.nmPlayback button { color:var(--blue) }
+.nmPlayback button.nmPlay { padding:7px 16px; background:var(--selected) }
+.nmTimeline { flex:1; color:var(--muted); white-space:nowrap; font-variant-numeric:tabular-nums }
+.nmTimeline input { margin:0; flex:1; cursor:pointer; accent-color:var(--blue) }
+
+@media(max-width:1100px) {
+  .nmWorkspace { padding:12px; gap:12px }
+  .nmPanes { gap:10px }
+  .nmLog { padding:4px 12px 12px }
+  .nmPaneTitle { padding:12px }
+  .nmFilters { padding:0 12px; gap:13px }
+}
+@media(max-width:940px) {
+  dialog.nodeMonitor { border-radius:0; height:100dvh; width:100vw; border:0 }
+  .nmHeading { padding:9px 12px; gap:9px }
+  .nmLayout { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr) }
+  .nmRail { border-right:0; border-bottom:1px solid var(--line) }
+  .nmRailTitle,.nmHint,.nmSample { display:none }
+  .nmNav { display:flex; padding:8px 12px; gap:8px }
+  .nodeMonitor .nmNav button { flex:none; width:auto; max-width:86%; border-color:var(--line); padding:7px 9px; margin:0 }
+  .nmPlayback { padding:10px 13px; gap:6px }
+}
+@media(max-width:700px) {
+  .nmHeading { flex-wrap:wrap; gap:5px }
+  .nmHeading h2 { font-size:16px }
+  .nmHeading select { order:3; max-width:100%; width:100%; padding:5px 8px; font-size:13px }
+  .nmControls > div button,.nodeMonitor .nmHeading button,.nmPlayback button { padding:4px 8px }
+  .nmControls small { display:none }
+  .nmWorkspace { padding:7px; gap:7px }
+  .nmPanes[data-split=true] { grid-template-columns:minmax(0,1fr); grid-template-rows:repeat(2,minmax(0,1fr)); gap:7px }
+  .nmPaneTitle { padding:7px 11px }
+  .nmPaneTitle h3 { font-size:14px }
+  .nmPanes[data-split=true] .nmPaneTitle small { display:none }
+  .nmPaneTitle .nmNumber { font-size:13px; padding:3px; min-width:26px; border-radius:6px }
+  .nodeMonitor .nmFilters button { padding:2px 0 5px; font-size:13px }
+  .nmTail { padding:4px 10px }
+  .nodeMonitor .nmTail button { padding:2px 6px }
+  .nmBody { font-size:14px }
+  .nmEntry { padding:9px 0 0 13px }
+  .nmEntry::before { top:16px }
+  .nmCaption { margin-bottom:2px }
+  .nmPlayback { flex-wrap:wrap; padding:7px 12px; gap:4px }
+  .nmTimeline { flex-basis:100%; order:-1; font-size:13px }
+  .nmPlayback button.nmPlay { padding:4px 10px }
+  .nmPlayback button:last-child { margin-left:auto }
+}
+@media(max-height:590px) {
+  .nmHeading { flex-wrap:nowrap; padding:4px 10px }
+  .nmHeading select { width:auto; min-width:0; max-width:43%; order:initial }
+  .nmHeading small { display:none }
+  .nmWorkspace { overflow-y:auto }
+  .nmPanes { min-height:230px }
+  .nmPanes[data-split=true] { min-height:450px }
+}

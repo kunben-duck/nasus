@@ -9,6 +9,7 @@ export type Comparison = {
   root_id?: string; report_id?: string; kind?: Mode; base?: string; target?: string; direct?: boolean
 }
 export type TaskOptions = {
+  parallel_review?: boolean
   mode: TaskMode; design_id?: string; comparison?: Comparison
   resources?: Resource[]
 }
@@ -74,6 +75,7 @@ export function deliveriesByTurn(delivery?: Delivery) {
 }
 
 export type TaskDetail = TaskSummary & {
+  turn_id: string
   messages: {
     id: string; turn_id: string; role: 'user' | 'assistant'; content: string; created_at: string
     resources?: Resource[]; requirement_id?: string
@@ -92,6 +94,7 @@ export type TaskDecision =
   | { action: 'select'; target: string; selected: string[] }
   | { action: 'accept_change'; target: 'change' }
 type Message = {
+  parallel_review?: boolean
   message: string; document_text?: string; source_id?: string; design_id?: string; intent?: Intent; comparison?: Comparison
   resources?: Pick<Resource, 'kind' | 'id' | 'revision'>[]
 }
