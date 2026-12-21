@@ -78,7 +78,7 @@ class CycleStoreTests(unittest.TestCase):
                                 PRAGMA user_version=8;""")
         for _ in range(2):
             with Workspace(self.home).transaction() as db:
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 9)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 10)
                 self.assertEqual(len(list(store.candidates(db, self.project))), 2)
                 self.assertEqual(store.summaries(db, self.project), [])
                 self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())

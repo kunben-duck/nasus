@@ -192,7 +192,7 @@ class BrowserTests(unittest.TestCase):
                                 DROP TABLE browser_sessions;
                                 PRAGMA user_version=7;""")
         with Workspace(self.home).transaction() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 9)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 10)
             self.assertEqual(len(node_store.events(db, "a")), 1)
         backup = next(self.home.glob("before-v8-*.sqlite3"))
         db = sqlite3.connect(backup)

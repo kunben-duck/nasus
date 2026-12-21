@@ -3,18 +3,22 @@ import { createPortal } from 'react-dom'
 import { cycleRoles, type OutputEvent } from './nodeOutput'
 import { resultLabels, runLabels, type Run as CycleRun } from './cycles'
 import { BrowserPreview } from './BrowserPreview'
+import { CycleBrowser } from './CycleBrowser'
+import type { BrowserFocus, BrowserTarget } from './browserTracks'
 import { CaseArtifacts } from './CaseArtifacts'
 import { DependencyGraph } from './DependencyGraph'
 import './node-monitor.css'
 
 const views = { output: '节点输出', graph: '依赖图', cases: '用例表', scripts: '脚本差异', browser: '浏览器' } as const
 type View = keyof typeof views
+type Show = (view: View, frameSeq?: number) => void
 const artifacts: Record<string, View> = {
   'case.updated': 'cases', 'script.updated': 'scripts', 'browser.frame': 'browser', 'activity.dependencies': 'graph',
 }
 
 type Props = {
   events: OutputEvent[]; canStart: boolean; connection: string; currentTurn: string; onClose: () => void
+  cycleBrowser?: { initial: boolean; target?: BrowserTarget }
   cycleRuns?: Pick<CycleRun, 'id' | 'kind' | 'build'>[]
 }
 type Run = { key: string; turn: number; attempt: number; events: OutputEvent[] }
@@ -141,7 +145,7 @@ function activitiesAt(events: OutputEvent[], count: number) {
 }
 
 function OutputLog({ node, filter, history, memory, replay, show }: {
-  show: (view: View) => void
+  show: Show
   node: Activity; filter: string; history: Map<string, Reading>; memory: string; replay: boolean
 }) {
   const box = useRef<HTMLDivElement>(null)
@@ -192,9 +196,10 @@ function OutputLog({ node, filter, history, memory, replay, show }: {
         </div>
         {!!row.text && <div className="nmBody" data-writing={!replay && row.kind === 'output.delta'
           && node.status === '进行中'}>{row.text}</div>}
-        {artifacts[row.kind] && <button className="nmJump" type="button" onClick={() => show(artifacts[row.kind])}>
+        {artifacts[row.kind] && <button className="nmJump" type="button" onClick={() =>
+          show(artifacts[row.kind], row.kind === 'browser.frame' ? row.seq : undefined)}>
           查看{views[artifacts[row.kind]]}</button>}
-        {!!row.detail && !artifacts[row.kind] && node.first.role !== 'browser' && <details onToggle={event => {
+        {!!row.detail && !artifacts[row.kind] && (node.first.role !== 'browser' || row.kind === 'execution.step') && <details onToggle={event => {
           if (event.currentTarget.open && box.current) pause(box.current.scrollTop)
         }}>
           <summary>查看详情</summary>
@@ -216,7 +221,7 @@ function NodeBadge({ node }: { node: Activity }) {
 }
 
 function NodeView({ events, count, replay, selected, show }: {
-  events: OutputEvent[]; count: number; replay: boolean; selected?: string; show: (view: View) => void
+  events: OutputEvent[]; count: number; replay: boolean; selected?: string; show: Show
 }) {
   const nodes = useMemo(() => activitiesAt(events, count), [events, count])
   const list = [...nodes.values()]
@@ -273,7 +278,8 @@ function NodeView({ events, count, replay, selected, show }: {
       </div>
       <div className="nmPanes" data-split={panes.length === 2}>
         {panes.map((node, index) => {
-          const tabs = node.first.role === 'executor' ? executionCategories : categories
+          const tabs = node.first.role === 'executor' || node.entries.some(e => e.kind === 'execution.step')
+            ? executionCategories : categories
           const filter = filters.get(node.id) ?? '全部'
           const parent = nodes.get(node.first.parent_activity_id ?? '')
           const memory = JSON.stringify([node.id, filter, replay])
@@ -301,14 +307,19 @@ function NodeView({ events, count, replay, selected, show }: {
 }
 
 function RunView({ run, latest, followLatest, freeze, canStart, cycle }: {
-  canStart: boolean; cycle?: { view: View; show: (view: View) => void }
+  canStart: boolean; cycle?: { view: View; show: (view: View) => void; browser: boolean; target?: BrowserTarget }
   run: Run; latest: boolean; followLatest: () => void; freeze: () => void
 }) {
   const [position, setPosition] = useState<number>()
   const [playing, setPlaying] = useState(false)
   const [speed, setSpeed] = useState(1)
   const [localView, setLocalView] = useState<View>('output')
-  const { view, show } = cycle ?? { view: localView, show: setLocalView }
+  const { view, show: switchView } = cycle ?? { view: localView, show: setLocalView }
+  const [focus, focusOn] = useState<BrowserFocus | undefined>(cycle?.target)
+  function show(next: View, frameSeq?: number) {
+    if (next === 'browser') focusOn(frameSeq ? { seq: frameSeq } : undefined)
+    switchView(next)
+  }
   const [selected, select] = useState<string>()
   const events = run.events
   const total = events.length
@@ -347,7 +358,7 @@ function RunView({ run, latest, followLatest, freeze, canStart, cycle }: {
   }, [cursor, distance, hasNext, nextIsLast, playing, speed])
   return <>
     <div className="nmViews" role="group" aria-label="运行视图">
-      {(Object.keys(views) as View[]).filter(key => !cycle || key !== 'browser').map(key => <button type="button" key={key}
+      {(Object.keys(views) as View[]).filter(key => !cycle || cycle.browser || key !== 'browser').map(key => <button type="button" key={key}
         aria-pressed={view === key} onClick={() => show(key)}>
         {views[key]}{counts[key] > 0 && <span>{counts[key]}</span>}
       </button>)}
@@ -357,11 +368,14 @@ function RunView({ run, latest, followLatest, freeze, canStart, cycle }: {
     {view === 'graph' && <DependencyGraph events={visible} replay={playback} onSelect={openNode} />}
     {(view === 'cases' || view === 'scripts') && <CaseArtifacts events={visible} mode={view}
       onMode={show} replay={playback} onSelect={openNode} />}
+    {cycle?.browser && view === 'browser' && <CycleBrowser key={playback ? 'replay' : 'live'}
+      events={visible} runId={current.run_id} replay={playback} focus={focus} onSelect={openNode} />}
     {!cycle && view === 'browser' && <BrowserPreview events={visible} replay={playback}
       canStart={canStart && latest && !playback} onSelect={openNode} />}
     <div className="nmPlayback">
       <button type="button" className="nmPlay" disabled={total < 2} onClick={() => {
         freeze()
+        focusOn(undefined)
         if (cursor === total) setPosition(1)
         setPlaying(!playing)
       }}>{playing ? '暂停回放' : cursor < total ? '继续回放' : '从头回放'}</button>
@@ -372,6 +386,7 @@ function RunView({ run, latest, followLatest, freeze, canStart, cycle }: {
         <input type="range" min={1} max={total} value={cursor} aria-label="按事件回看本次运行"
           disabled={total < 2} onChange={event => {
             freeze()
+            focusOn(undefined)
             setPosition(Number(event.target.value))
             setPlaying(false)
           }} />
@@ -379,6 +394,7 @@ function RunView({ run, latest, followLatest, freeze, canStart, cycle }: {
       </div>
       <button type="button" disabled={!playback && latest} onClick={() => {
         setPosition(undefined)
+        focusOn(undefined)
         setPlaying(false)
         followLatest()
       }}>返回实时</button>
@@ -386,15 +402,19 @@ function RunView({ run, latest, followLatest, freeze, canStart, cycle }: {
   </>
 }
 
-export function NodeMonitor({ events, currentTurn, connection, onClose, canStart, cycleRuns }: Props) {
+export function NodeMonitor({ events, currentTurn, connection, onClose, canStart, cycleRuns, cycleBrowser }: Props) {
   const dialog = useRef<HTMLDialogElement>(null)
   const runs = useMemo(() => runsOf(events), [events])
-  const [picked, pick] = useState('')
+  const [selection, pick] = useState<string>()
+  // Evidence may be in a later page of the event stream. Never substitute an
+  // earlier build's image while the explicitly requested run is still loading.
+  const target = selection === undefined ? cycleBrowser?.target : undefined
+  const picked = selection ?? (target ? runs.find(r => r.events[0].run_id === target.runId)?.key : '')
   // A new build resets playback but keeps the operator's graph or artifact tab.
-  const [cycleView, setCycleView] = useState<View>('output')
+  const [cycleView, setCycleView] = useState<View>(cycleBrowser?.initial ? 'browser' : 'output')
   // The first events of an automatic regression can arrive before the cycle summary refresh.
   const latest = cycleRuns ? runs.at(-1) : runs.findLast(r => r.events[0].turn_id === currentTurn)
-  const selected = runs.find(r => r.key === picked) ?? latest
+  const selected = picked === '' ? latest : runs.find(r => r.key === picked)
   function label(run: Run) {
     const info = cycleRuns?.find(item => item.id === run.events[0].run_id)
     if (info) return '第 ' + run.turn + ' 次 · ' + runLabels[info.kind] + ' · ' + info.build
@@ -412,7 +432,7 @@ export function NodeMonitor({ events, currentTurn, connection, onClose, canStart
       <h2>节点实时输出</h2>
       <small role="status">{connection}</small>
       <select aria-label={cycleRuns ? '选择构建和运行记录' : '选择对话轮次和运行记录'}
-        value={picked} onChange={e => pick(e.target.value)}>
+        value={picked ?? ''} onChange={e => pick(e.target.value)}>
         <option value="">{cycleRuns ? '跟随最新' + (latest ? ' · ' + label(latest) : '') : '当前轮 · 跟随最新运行'}</option>
         {[...runs].reverse().map(r => <option value={r.key} key={r.key}>
           {label(r)} · {clock(r.events[0].created_at)}
@@ -421,7 +441,7 @@ export function NodeMonitor({ events, currentTurn, connection, onClose, canStart
       <button type="button" onClick={onClose} aria-label="关闭节点实时输出"><i aria-hidden="true">close</i>关闭</button>
     </div>
     {selected ? <RunView key={selected.key} run={selected} canStart={canStart}
-      cycle={cycleRuns && { view: cycleView, show: setCycleView }}
+      cycle={cycleRuns && { view: cycleView, show: setCycleView, browser: !!cycleBrowser, target }}
       latest={selected === latest && !picked}
       freeze={() => pick(selected.key)} followLatest={() => pick('')} />
       : cycleRuns ? <div className="nmEmpty">等待本周期的运行记录</div>

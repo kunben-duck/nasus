@@ -29,6 +29,9 @@ a = Analysis(
     binaries=collect_dynamic_libs("sqlite_vec"),
     hiddenimports=[
         *agent_modules, "tiktoken_ext.openai_public",
+        # Playwright's PyInstaller hook includes the driver. The desktop
+        # launcher chooses an installed Chromium engine at runtime.
+        "playwright.async_api",
         "pystray._darwin" if mac else "pystray._win32",
         "keyring.backends.macOS" if mac else "keyring.backends.Windows",
         "uvicorn.logging", "uvicorn.loops.auto", "uvicorn.loops.asyncio",

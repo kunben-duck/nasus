@@ -99,6 +99,111 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(detail["status"], expected, detail["runs"][-1]["error"])
         return detail
 
+    def ui_binding(self, name="feature"):
+        return self.binding(name, "/") | {"steps": [
+            dict(method="UI", action="open", path="/page?sample=demo"),
+            dict(method="UI", action="fill", selector="#title", value="private-test-input"),
+            dict(method="UI", action="click", selector="#save"),
+            dict(method="UI", action="expect_text", selector="#result", value="已保存"),
+        ]}
+
+    def test_browser_plan_requires_consent_and_validates_whole_scope_before_queueing(self):
+        plan = self.ui_binding()
+        body = dict(title="浏览器", environment="本机", build="b1", auto_bug=True, auto_regress=False,
+                    origin=f"http://127.0.0.1:{self.qa.server_port}", parallel_review=False,
+                    authorized=True, allow_writes=False, cases=[plan])
+        self.assertIn("浏览器", self.post(self.path, body, 409)["message"])
+        first, fill, click, assertion = plan["steps"]
+        invalid = [
+            [first, click], [click, assertion], [first, dict(action="click", method="GET"), assertion],
+            [first, dict(method="GET", path="/page", status=200), assertion],
+            [first, click | {"selector": ""}, assertion],
+            [first, fill | {"selector": "#password"}, assertion],
+            [first, fill | {"value": "password=private-test-input"}, assertion],
+            [first | {"path": "//other.invalid/form"}, assertion],
+            [first, assertion | {"action": "evaluate"}],
+            [first, assertion | {"selector": "css=body >> #title"}],
+            [first, *([click] * 23), assertion],
+            [dict(method="GET", path="/page", status=200)] * 13,
+        ]
+        for steps in invalid:
+            bad = body | {"browser_authorized": True, "cases": [plan | {"steps": steps}]}
+            self.assertNotIn("private-test-input", self.post(self.path, bad, 422)["message"])
+        self.assertEqual(self.client.get(self.path).json(), [])
+        self.assertEqual(self.qa.calls, [])
+
+    def test_returned_http_cycle_needs_consent_before_browser_supplement(self):
+        self.start(self.binding("ordinary", "/ordinary"))
+        run = self.run_once("awaiting_signoff")["runs"][0]
+        self.act("return", note="增加页面结果检查", report_id=run["report"]["id"])
+        self.act("supplement", 409, note="补充浏览器", cases=[self.ui_binding()])
+        self.assertEqual(len(self.detail()["cases"]), 1)
+        self.act("supplement", note="补充浏览器", cases=[self.ui_binding()], browser_authorized=True)
+        with patch.dict("sys.modules", {"playwright.async_api": None}):
+            detail = self.run_once("blocked")
+        self.assertTrue(detail["browser_authorized"])
+        self.assertFalse(detail["allow_writes"])
+        self.assertEqual(detail["issues"], [])
+        self.assertEqual(detail["runs"][0]["report"], run["report"])
+        report = detail["runs"][-1]["report"]
+        self.assertEqual((report["total"], report["passed"], report["unverified"]), (2, 1, 1))
+        self.assertFalse(report["eligible"])
+        self.assertIn("浏览器", report["markdown"])
+        self.assertNotIn("private-test-input", report["markdown"])
+
+    def test_ui_and_http_share_a_gate_but_browser_evidence_stays_in_its_own_run(self):
+        self.start(self.ui_binding(), self.binding("ordinary", "/ordinary"), browser_authorized=True)
+        from apps.api.app.personal import cycle_quality, cycle_reviews, cycle_ui
+        from copy import deepcopy
+
+        def browser(origin, case, progress, *, allow_writes, frame, stopping):
+            self.assertFalse(allow_writes)
+            self.assertFalse(stopping())
+            evidence = []
+            for i, step in enumerate(case["steps"], 1):
+                outcome = "failed" if (i == 4 and not self.qa.fixed) else "passed"
+                item = dict(index=i, status=outcome, method="UI", path=cycle_ui.logical_path(step),
+                            expected="检查", actual="页面结论", action=step["action"], duration_ms=10)
+                evidence.append(item)
+                frame(dict(step=i, result=outcome, action=step["action"], phase="after", assertion="检查完成"), None)
+                progress(item)
+            return dict(case_id=case["case_id"], status=outcome, summary="检查完成", steps=evidence, duration_ms=40)
+
+        with patch("apps.api.app.personal.cycle_ui_runner.execute", side_effect=browser) as execute:
+            first = self.run_once("waiting_fix")
+            issue, = first["issues"]
+            self.assertEqual((issue["step"], issue["state"]), (4, "open"))
+            self.act("fixed", issue_id=issue["id"])
+            self.qa.fixed, self.qa.build = True, "b2"
+            self.assertTrue(self.worker.poll_next())
+            final = self.run_once("awaiting_signoff")
+            self.assertEqual(execute.call_count, 2)
+        self.assertEqual(final["issues"][0]["state"], "closed")
+        report = final["runs"][-1]["report"]
+        self.assertTrue(report["eligible"])
+        self.assertEqual(report["passed"], 2)
+        rows = self.client.get(self.events).json()
+        frames = [row for row in rows if row["kind"] == "browser.frame"]
+        self.assertEqual(len(frames), 8)
+        self.assertEqual(len({r["activity_id"] for r in frames}), 2)
+        self.assertEqual(len({r["run_id"] for r in frames}), 2)
+        self.assertNotIn("private-test-input", json.dumps([rows, report]))
+        summary = cycle_reviews._summary(final, final["runs"][-1])
+        self.assertEqual([r["mode"] for r in json.loads(summary)["cases"]], ["browser", "http"])
+        self.assertNotIn("#result", summary)
+        self.assertNotIn("private-test-input", summary)
+        for change in ({"action": "click"}, {"path": "#other"}):
+            invalid = deepcopy(final)
+            invalid["runs"][-1]["results"][0]["steps"][-1].update(change)
+            self.assertFalse(cycle_quality.make_report(invalid, invalid["runs"][-1])["eligible"])
+
+    def test_browser_write_permission_requires_an_exclusive_batch(self):
+        from apps.api.app.personal.cycle_execution import _batches
+        cases = [self.binding("ordinary", "/ordinary"), self.ui_binding()]
+        self.assertEqual(list(_batches(cases, [], False)), [cases])
+        self.assertEqual(list(_batches(cases, [], True)), [[cases[0]], [cases[1]]])
+        self.assertEqual(list(_batches(cases, [cases[1]["case_id"]], False)), [[cases[1]], [cases[0]]])
+
     def test_autonomous_regression_reuses_bug_and_signs_only_the_latest_verified_report(self):
         self.start(self.binding("ordinary", "/ordinary"), self.binding("feature", "/feature"))
         first = self.run_once("waiting_fix")

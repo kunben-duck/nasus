@@ -25,7 +25,7 @@ from .workflow import Action, Start, Workflow
 from .code_api import router as code_router
 from .code_service import CodeService
 from .agent_api import router as agent_router
-from . import cycle_api, cycle_events
+from . import cycle_api, cycle_events, cycle_frames
 from .cycle_service import CycleService
 from .agent_service import AgentService
 
@@ -94,6 +94,7 @@ def create_app(workspace: Workspace, web: Path, origin: str):
     app.include_router(agent_router(agents))
     app.include_router(cycle_api.router(cycles))
     app.include_router(cycle_events.router(workspace))
+    app.include_router(cycle_frames.router(workspace))
     app.include_router(browser_preview.router(workspace))
 
     @app.middleware("http")

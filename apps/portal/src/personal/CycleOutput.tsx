@@ -1,13 +1,18 @@
 import { lazy, Suspense, useEffect, useState } from 'react'
 import { readOutput } from './api'
-import { runLabels, type Cycle } from './cycles'
+import { runLabels, supportsBrowser, type Cycle } from './cycles'
+import { CycleBrowser } from './CycleBrowser'
+import type { BrowserTarget } from './browserTracks'
 import { followOutput, type OutputEvent } from './nodeOutput'
 
 const NodeMonitor = lazy(() => import('./NodeMonitor').then(module => ({ default: module.NodeMonitor })))
 
-// Keep the reader mounted across status changes, operator actions and builds.
-// Closing the monitor cancels only this read. No cycle command is sent.
-function CycleWatch({ cycle, onClose }: { cycle: Cycle; onClose: () => void }) {
+type Props = { cycle: Cycle; target?: BrowserTarget }
+type Mode = 'browser' | 'output'
+
+// One read-only subscription shared by the inline view and the full monitor.
+// Neither closing a view nor replaying a run can issue execution commands.
+function CycleWatch({ cycle, mode, target, onClose }: Props & { mode?: Mode; onClose: () => void }) {
   const [events, setEvents] = useState<OutputEvent[]>([])
   const [connection, setConnection] = useState('正在同步')
   const id = cycle.id
@@ -36,22 +41,33 @@ function CycleWatch({ cycle, onClose }: { cycle: Cycle; onClose: () => void }) {
     }
   }, [id])
 
+  const latest = cycle.runs.at(-1)?.id ?? ''
+  if (!mode) return <CycleBrowser key={latest} compact events={events} runId={latest} connection={connection} />
   return <Suspense fallback={<small>正在打开周期节点记录…</small>}>
-    <NodeMonitor events={events} currentTurn={cycle.runs.at(-1)?.id ?? ''} cycleRuns={cycle.runs}
+    <NodeMonitor events={events} currentTurn={latest} cycleRuns={cycle.runs}
+      cycleBrowser={supportsBrowser(cycle.cases) ? { initial: mode === 'browser', target } : undefined}
       connection={connection} canStart={false} onClose={onClose} />
   </Suspense>
 }
 
-export function CycleOutput({ cycle }: { cycle: Cycle }) {
-  const [opened, setOpened] = useState<string>()
+export function CycleOutput({ cycle, target }: Props) {
+  const [opened, open] = useState<Mode>()
+  const [dismissed, dismiss] = useState<BrowserTarget>()
   const latest = cycle.runs.at(-1)
   const active = cycle.status === 'queued' || cycle.status === 'running'
-  return <div className="taskAction">
-    <span>{latest ? runLabels[latest.kind] + ' · ' + latest.build + ' · 共 ' + cycle.runs.length + ' 次运行'
-      : '等待首个运行节点'}</span>
-    <button type="button" aria-haspopup="dialog" onClick={() => setOpened(cycle.id)}>
-      {active ? '查看实时输出' : '查看节点回放'}
-    </button>
-    {opened === cycle.id && <CycleWatch key={cycle.id} cycle={cycle} onClose={() => setOpened(undefined)} />}
-  </div>
+  const browser = supportsBrowser(cycle.cases)
+  const focus = target !== dismissed ? target : undefined
+  const mode = focus ? 'browser' : opened
+  return <>
+    <div className="taskAction">
+      <span>{latest ? runLabels[latest.kind] + ' · ' + latest.build + ' · 共 ' + cycle.runs.length + ' 次运行'
+        : '等待首个运行节点'}</span>
+      {browser && <button type="button" aria-haspopup="dialog" onClick={() => open('browser')}>查看浏览器</button>}
+      <button type="button" aria-haspopup="dialog" onClick={() => open('output')}>
+        {active ? '查看实时输出' : '查看节点回放'}
+      </button>
+    </div>
+    {(mode || (active && browser)) && <CycleWatch key={cycle.id} cycle={cycle} mode={mode} target={focus}
+      onClose={() => { dismiss(target); open(undefined) }} />}
+  </>
 }

@@ -71,7 +71,7 @@ class CycleReviewTests(unittest.TestCase):
             self.assertNotIn("private", str(body))
             self.assertNotIn("文章修改", str(body))
             self.assertEqual(json.loads(body["messages"][1]["content"])["cases"], [
-                dict(index=1, priority=True, planned=2, status="passed", assertions=["passed", "passed"])])
+                dict(index=1, mode="http", priority=True, planned=2, status="passed", assertions=["passed", "passed"])])
         self.assertIn("归因分析[已隐藏]完成", notes[0])
         self.assertIn("覆盖分析[已隐藏]完成", notes[1])
         for private in ("hidden-thought", "hidden-text", "private-credential"):

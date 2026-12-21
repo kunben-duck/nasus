@@ -2,8 +2,10 @@ import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { api, errorText, readOutput } from './api'
 import { CycleSetup, SupplementSetup } from './CycleSetup'
 import { CycleOutput } from './CycleOutput'
+import type { BrowserTarget } from './browserTracks'
 import {
-  cycleLabels, cyclePath, issueLabels, resultLabels, runLabels, type Action, type Cycle,
+  cycleLabels, cyclePath, issueLabels, resultLabels, runLabels, supportsBrowser, uiLabels, uiStepText,
+  type Action, type Cycle,
   type CycleStatus, type CycleSummary, type Issue, type Report, type Run,
 } from './cycles'
 import './cycles.css'
@@ -164,8 +166,8 @@ function CyclePage({ id, projectId, onAsk, back, start }: {
     {!cycle && !error && <p role="status" className="cyEmpty">正在读取周期详情…</p>}
     {cycle && (supplement && cycle.status === 'returned'
       ? <div className="cySetup"><SupplementSetup projectId={projectId} cycle={cycle} onCancel={() => edit(false)}
-          onSubmit={async (note, cases) => {
-            if (await send({ action: 'supplement', note, cases })) edit(false)
+          onSubmit={async (note, cases, browser_authorized) => {
+            if (await send({ action: 'supplement', note, cases, ...(browser_authorized && { browser_authorized }) })) edit(false)
             else throw new Error('补测未确认，请核对周期提示和最新状态。')
           }} /></div>
       : <CycleDetails cycle={cycle} path={path} send={send} disabled={disabled} onAsk={onAsk}
@@ -193,6 +195,7 @@ function CycleDetails({ cycle, path, onAsk, start, supplement, ...controls }: Co
   const [tab, change] = useState<Tab>('results')
   const [selected, select] = useState('')
   const [focus, highlight] = useState('')
+  const [target, setTarget] = useState<BrowserTarget>()
   const latest = cycle.runs.at(-1)
   const run = cycle.runs.find(r => r.id === selected) ?? latest
   const outstanding = cycle.issues.filter(issue => issue.state !== 'closed').length
@@ -214,6 +217,7 @@ function CycleDetails({ cycle, path, onAsk, start, supplement, ...controls }: Co
         <small>{cycle.runs.length} 次运行 · {outstanding} 项未关闭</small>
         <small className="cyPush">{cycle.auto_bug ? '自动创建本地缺陷' : '人工确认提单'} · {cycle.auto_regress ? '自动感知构建' : '手动回归'}</small>
       </div>
+      {status === 'paused' && <p className="cyHint">已暂停调度。已经启动的用例会继续执行至结束。</p>}
       {cycle.stale_reason && <p className="cyWarn">{cycle.stale_reason}</p>}
       {cycle.watch_message && <p className="cyHint">{cycle.watch_message}</p>}
       <div className="cyLine cyActions">
@@ -225,7 +229,7 @@ function CycleDetails({ cycle, path, onAsk, start, supplement, ...controls }: Co
         <RunControls key={status + cycle.build} cycle={cycle} {...controls} />
       </div>
     </div>
-    <CycleOutput cycle={cycle} />
+    <CycleOutput cycle={cycle} target={target} />
     <div className="cyTabs" role="group" aria-label="周期详情">
       {(Object.keys(tabs) as Tab[]).map(t =>
         <button key={t} aria-pressed={tab === t} onClick={() => show(t, t === 'report' || t === 'results' ? selected : '')}>
@@ -244,11 +248,11 @@ function CycleDetails({ cycle, path, onAsk, start, supplement, ...controls }: Co
       </div>
       {!run && <p className="cyEmpty">已保存测试范围，等待执行器开始。</p>}
       {run && <RunSummary run={run} total={run.case_ids?.length ?? (run === latest ? cycle.cases.length : run.results.length)} />}
-      {run && tab === 'results' && <Results key={run.id + focus} cycle={cycle} run={run} focus={focus} />}
+      {run && tab === 'results' && <Results key={run.id + focus} cycle={cycle} run={run} focus={focus} inspect={setTarget} />}
       {run && tab === 'report' && <ReportView key={run.id + (run.report?.id ?? '')} path={path}
         cycle={cycle} run={run} latest={run === latest} {...controls} />}
     </>}
-    {tab === 'issues' && <Issues cycle={cycle} {...controls}
+    {tab === 'issues' && <Issues cycle={cycle} inspect={setTarget} {...controls}
       evidence={(runId, caseId) => show('results', runId, caseId)} />}
     {tab === 'plan' && <Plan cycle={cycle} />}
     {tab === 'history' && <ul className="cyTimeline">
@@ -263,7 +267,8 @@ function RunControls({ cycle, send, disabled }: Controls & { cycle: Cycle }) {
   const [agreed, consent] = useState(false)
   const { status } = cycle
   const validBuild = action === 'retry' || (!!build.trim() && !cycle.runs.some(r => r.build === build.trim()))
-  const writes = cycle.cases.some(c => c.steps.some(s => s.method !== 'GET'))
+  const browser = supportsBrowser(cycle.cases)
+  const writes = cycle.allow_writes && (browser || cycle.cases.some(c => c.steps.some(s => s.method !== 'GET')))
   function choose(next?: typeof action) {
     setAction(next)
     consent(false)
@@ -285,10 +290,11 @@ function RunControls({ cycle, send, disabled }: Controls & { cycle: Cycle }) {
       </label>}
       {action === 'regress' && !!build.trim() && !validBuild && <p className="cyWarn">该构建已有运行记录，请使用新构建。</p>}
       <p>目标 {cycle.environment} · {cycle.origin} · {cycle.cases.length} 条用例。请先核对测试范围。</p>
-      {writes && <p className="cyWarn">本次将再次提交写入请求。请先检查上次的执行结果和测试数据。</p>}
+      {browser && <p>本次将重新启动隔离浏览器，并在本机保存新的操作画面。</p>}
+      {writes && <p className="cyWarn">本次可能再次提交写入请求。请先检查上次的执行结果和测试数据。</p>}
       {cycle.parallel_review && <p>已启用并行评审，外部模型调用可能计费。</p>}
       <label className="cyCheck"><input type="checkbox" checked={agreed} disabled={!validBuild}
-        onChange={e => consent(e.target.checked)} />我确认在该环境重新执行已授权的接口步骤</label>
+        onChange={e => consent(e.target.checked)} />我确认在该环境重新执行已授权的{browser ? '测试步骤' : '接口步骤'}</label>
       <div className="cyLine">
         <button className="primary" disabled={!agreed || !validBuild} onClick={async () => {
           if (await send(action === 'retry' ? { action } : { action, build: build.trim() })) choose()
@@ -313,7 +319,9 @@ function RunSummary({ run, total }: { run: Run; total: number }) {
   </>
 }
 
-function Results({ cycle, run, focus }: { cycle: Cycle; run: Run; focus: string }) {
+function Results({ cycle, run, focus, inspect }: {
+  cycle: Cycle; run: Run; focus: string; inspect: (target: BrowserTarget) => void
+}) {
   const rows = focus ? run.results.slice().sort((a, b) => Number(b.case_id === focus) - Number(a.case_id === focus)) : run.results
   return <>
     {!rows.length && <p className="cyEmpty">{run.finished_at ? '本轮未取得用例执行证据。' : '正在等待执行器返回首条用例的证据。'}</p>}
@@ -328,7 +336,10 @@ function Results({ cycle, run, focus }: { cycle: Cycle; run: Run; focus: string 
         {row.status === 'unverified' && <p className="cyHint">证据不足，请核对环境和构建后再验证。</p>}
         {row.steps.map(step => <div key={step.index} className="cyEvidence">
           <div className="cyLine">
-            <strong>步骤 {step.index}</strong><code>{step.method} {step.path}</code>
+            <strong>步骤 {step.index}</strong>
+            <code>{step.action ? uiLabels[step.action] : step.method} {step.path}</code>
+            {step.method === 'UI' && <button className="cyLink" type="button"
+              onClick={() => inspect({ runId: run.id, caseId: row.case_id, step: step.index })}>查看画面</button>}
             <small className="cyPush">{step.duration_ms} ms</small>
             <span className="cyBadge" data-state={step.status}>{resultLabels[step.status]}</span>
           </div>
@@ -347,16 +358,19 @@ function Plan({ cycle }: { cycle: Cycle }) {
     <div className="cyOverview">
       <strong>{cycle.environment} · {cycle.origin}</strong>
       <p>{cycle.build_path ? '构建检查 ' + cycle.build_path + ' · ' + cycle.build_field : '构建标识由人工指定'}</p>
-      <p>{cycle.allow_writes ? '已授权计划中的写入步骤' : '只允许 GET 请求'} · {cycle.parallel_review ? '已授权并行评审' : '未启用并行评审'}</p>
+      {supportsBrowser(cycle.cases) && <p>本机隔离浏览器 · 已授权操作与画面记录</p>}
+      <p>{cycle.allow_writes ? '已授权计划中的写入步骤' : '仅允许只读请求'} · {cycle.parallel_review ? '已授权并行评审' : '未启用并行评审'}</p>
     </div>
     {cycle.cases.map(item => <details className="cyFold" key={item.case_id}>
-      <summary>{item.number} {item.content.title} <small>需求 v{item.design_revision} · 用例 v{item.revision} · {item.steps.length} 个接口步骤</small></summary>
+      <summary>{item.number} {item.content.title} <small>需求 v{item.design_revision} · 用例 v{item.revision} · {item.steps.length} 个{item.steps[0]?.method === 'UI' ? '浏览器' : '接口'}步骤</small></summary>
       <h3>需求与测试点</h3>
       <p>{item.requirement}</p><p>{item.point}</p>
       {item.content.precondition && <p>前置条件 · {item.content.precondition}</p>}
       <ol>{item.content.steps.map((step, i) => <li key={i}>{step.action} → {step.expected}</li>)}</ol>
       <h3>已授权的执行步骤</h3>
-      {item.steps.map((step, i) => <div className="cyEvidence" key={i}>
+      {item.steps.map((step, i) => step.method === 'UI'
+        ? <div className="cyEvidence" key={i}><code>{i + 1}. {uiStepText(step)}</code></div>
+        : <div className="cyEvidence" key={i}>
         <code>{i + 1}. {step.method} {step.path}</code>
         {step.body && <pre>{JSON.stringify(step.body, null, 2)}</pre>}
         <p>期望 HTTP {step.status} {step.field && ' · ' + step.field + ' = ' + textOf(step.expected)}</p>
@@ -365,7 +379,17 @@ function Plan({ cycle }: { cycle: Cycle }) {
   </>
 }
 
-function Issues({ cycle, evidence, ...controls }: Controls & {
+function FailureFrame({ issue, inspect }: { issue: Issue; inspect: (target: BrowserTarget) => void }) {
+  const last = issue.history.findLast(h => h.kind === 'failure')
+  if (!last) return null
+  return <button className="cyLink" type="button"
+    onClick={() => inspect({ runId: last.run_id, caseId: issue.case_id, step: issue.step })}>
+    查看失败画面 · {last.build}
+  </button>
+}
+
+function Issues({ cycle, evidence, inspect, ...controls }: Controls & {
+  inspect: (target: BrowserTarget) => void
   cycle: Cycle; evidence: (runId: string, caseId: string) => void
 }) {
   if (!cycle.issues.length) return <p className="cyEmpty">本周期尚无缺陷。未验证的用例需补充证据。</p>
@@ -375,6 +399,8 @@ function Issues({ cycle, evidence, ...controls }: Controls & {
       <div className="cyLine">
         <strong>{issue.id} · {issue.title}</strong>
         <span className="cyBadge" data-state={issue.state}>{issueLabels[issue.state]}</span>
+        {cycle.cases.find(c => c.case_id === issue.case_id)?.steps[0]?.method === 'UI' &&
+          <FailureFrame issue={issue} inspect={inspect} />}
       </div>
       <small>{cycle.cases.find(c => c.case_id === issue.case_id)?.number || issue.case_id} · 步骤 {issue.step} · {issue.owner || '未分配'}</small>
       {['awaiting_issue', 'waiting_fix', 'blocked'].includes(cycle.status) && !['fixed', 'closed'].includes(issue.state)

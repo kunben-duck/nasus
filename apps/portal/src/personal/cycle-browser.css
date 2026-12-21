@@ -1,0 +1,86 @@
+.cbInline,.cbViewer {
+  --cbOk:light-dark(#05755b,#79dabe);
+  --cbWait:light-dark(#915708,#f5c780);
+  display:grid; min-height:0; min-width:0; gap:14px; overflow-wrap:anywhere;
+}
+.cbInline {
+  grid-template-columns:minmax(0,1.15fr) minmax(0,1fr); margin:0 0 18px; padding:12px;
+  background:var(--panel); border:1px solid var(--line); border-radius:14px;
+}
+.cbInline .cbStage { width:100%; aspect-ratio:16/9; max-height:280px }
+.cbSummary { display:flex; flex-direction:column; gap:7px; min-width:0; padding:5px }
+.cbViewer {
+  grid-template-columns:minmax(0,1fr) clamp(250px,24vw,340px); grid-template-rows:auto minmax(0,1fr);
+  padding:12px 18px 16px; overflow:auto;
+}
+.cbToolbar,.cbPick,.cbSeek,.cbHead,.cbCaption > div {
+  display:flex; gap:8px; min-width:0; align-items:center;
+}
+.cbToolbar { grid-column:1/-1; flex-wrap:wrap }
+.cbPick { margin-right:auto; flex-wrap:wrap; flex:1 1 280px }
+.cbSummary .cbPick { flex:0 1 auto; width:100% }
+.cbPick select {
+  border:1px solid var(--line); padding:7px 10px; border-radius:9px; max-width:min(32vw,450px);
+  cursor:pointer; text-overflow:ellipsis; background:var(--raised); font-size:14px;
+}
+.cbInline select { width:100%; max-width:100% }
+.cbViewer button { color:var(--blue); font-size:13px }
+.cbToolbar button[aria-pressed=true],.cbSteps button[aria-pressed=true] { background:var(--selected) }
+.cbHistory,.cbFocus {
+  background:var(--raised); border:1px solid var(--line); border-radius:14px;
+  display:flex; flex-direction:column; min-width:0; min-height:0; overflow:hidden;
+}
+.cbFocus { padding:10px; gap:6px }
+.cbStage {
+  display:grid; position:relative; min-width:0; min-height:0; place-items:center;
+  background:var(--fill); overflow:hidden; border-radius:9px;
+}
+.cbFocus .cbStage { flex:1 }
+.cbStage img { position:absolute; inset:0; width:100%; height:100%; object-fit:contain }
+.cbLoading { justify-self:end; align-self:start; z-index:1; background:var(--panel); padding:3px 8px; font-size:12px }
+.cbNoImage { text-align:center; padding:8px 12px; max-width:420px; color:var(--muted) }
+.cbNoImage > * { display:block; margin:4px 0 }
+.cbNoImage i { font-size:27px }
+.cbSeek { flex:none; font-variant-numeric:tabular-nums }
+.cbSeek input { min-width:0; flex:1; margin:0; accent-color:var(--blue); cursor:pointer }
+.cbSeek button { padding:4px 6px }
+.cbCaption { max-height:132px; overflow:auto; padding:3px 5px; text-align:left }
+.cbCaption p { white-space:pre-wrap; font-size:13px; margin:3px 0 }
+.cbCaption small { display:block; margin-top:3px; font-variant-numeric:tabular-nums }
+.cbResult { border-radius:6px; background:var(--fill); padding:1px 7px; font-size:12px; flex:none }
+:is(.cbInline,.cbViewer) [data-result=info] { color:var(--blue) }
+:is(.cbInline,.cbViewer) [data-result=passed] { color:var(--cbOk) }
+:is(.cbInline,.cbViewer) [data-result=failed] { color:var(--warn) }
+:is(.cbInline,.cbViewer) [data-result=unverified] { color:var(--cbWait) }
+.cbHead { flex:none; padding:8px 12px; justify-content:space-between; border-bottom:1px solid var(--line) }
+.cbSteps { position:relative; min-height:0; overflow:auto; padding:8px; scrollbar-width:thin; overscroll-behavior:contain }
+.cbSteps button {
+  display:block; width:100%; padding:10px; margin-bottom:3px; white-space:normal;
+  text-align:left; color:var(--ink); font-size:14px;
+}
+.cbSteps small { display:block; margin-top:3px; font-variant-numeric:tabular-nums }
+.cbSteps button[aria-pressed=true] > span { color:var(--blue); font-weight:550 }
+@container (max-width:650px) {
+  .cbInline { grid-template-columns:minmax(0,1fr); gap:5px }
+  .cbSummary { gap:4px }
+  .cbInline .cbCaption { padding:0 }
+  .cbSummary > small { display:none }
+}
+@media(max-width:840px) {
+  .cbViewer {
+    grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(275px,1fr) minmax(140px,26%);
+    gap:7px; padding:7px 10px;
+  }
+  .cbPick { flex-basis:100%; gap:5px }
+  .cbViewer .cbPick select { flex:1; font-size:13px; padding:5px 7px; max-width:100% }
+  .cbToolbar,.cbHead,.cbSeek { gap:4px }
+  .cbFocus { padding:5px; gap:3px }
+  .cbCaption { max-height:84px }
+  .cbHead { padding:3px 10px }
+  .cbHead button,.cbToolbar button { padding:4px 8px }
+  .cbSteps { padding:4px }
+  .cbSteps button { padding:6px 10px; font-size:13px }
+}
+@media(min-width:841px) and (max-height:565px) {
+  .cbViewer { grid-template-rows:auto minmax(330px,1fr) }
+}

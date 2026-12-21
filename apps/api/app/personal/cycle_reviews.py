@@ -15,6 +15,7 @@ _ROLES = (
 _RULES = (
     "你是 nasus 的只读测试复核员。以下是本轮按授权顺序匿名编号的执行状态，步骤顺序从 1 开始。"
     "passed 表示通过，failed 表示断言不符，unverified 表示未验证。"
+    "browser 为浏览器操作与断言，http 为接口测试。分别核对两种执行方式的证据。"
     "只给出简短中文建议，不输出思考过程，不调用工具，不宣称已处理缺陷、执行操作或批准准出。"
 )
 
@@ -33,7 +34,8 @@ def _summary(cycle, run):
     records = []
     for i, case in enumerate(cycle["cases"], 1):
         current = results.get(case["case_id"], {})
-        records.append(dict(index=i, priority=case["case_id"] in run.get("priority", []),
+        mode = "browser" if case["steps"] and case["steps"][0].get("method") == "UI" else "http"
+        records.append(dict(index=i, mode=mode, priority=case["case_id"] in run.get("priority", []),
                             planned=len(case["steps"]), status=status(current),
                             assertions=[status(s) for s in current.get("steps", [])]))
     return encode(dict(total=len(records), counts=Counter(r["status"] for r in records), cases=records))

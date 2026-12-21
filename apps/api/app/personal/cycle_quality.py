@@ -5,6 +5,7 @@ import html
 import re
 from collections import Counter
 
+from . import cycle_ui
 from .storage import Conflict
 
 _STATES = {"pending": "待确认提单", "open": "待处理", "working": "处理中", "fixed": "待验证",
@@ -25,12 +26,19 @@ def _result(case, result):
     if not evidence or len(evidence) > len(steps) or status not in _STATUS:
         return "unverified", "缺少有效步骤证据"
     for i, (plan, actual) in enumerate(zip(steps, evidence), 1):
-        if (actual["index"] != i or plan["method"] != actual["method"]
-                or plan["path"].split("?", 1)[0] != actual["path"].split("?", 1)[0]
+        if plan["method"] == "UI":
+            # A click, timeout or navigation error alone never proves a product defect.
+            matches = (actual.get("action") == plan["action"] and actual["path"] == cycle_ui.logical_path(plan)
+                       and (actual["status"] != "failed" or plan["action"].startswith("expect_")))
+        else:
+            matches = plan["path"].split("?", 1)[0] == actual["path"].split("?", 1)[0]
+        if (actual["index"] != i or plan["method"] != actual["method"] or not matches
                 or actual["status"] != (status if i == len(evidence) else "passed")):
             return "unverified", "步骤证据与授权计划或结论不一致"
     if status == "passed" and len(steps) != len(evidence):
         return "unverified", "未执行全部授权步骤"
+    if status == "passed" and cycle_ui.browser_case(case) and not steps[-1]["action"].startswith("expect_"):
+        return "unverified", "浏览器操作缺少最终断言"
     return status, result["summary"]
 
 
@@ -43,6 +51,8 @@ def _evaluate(cycle, run):
     counts = Counter(scope)
     results = {}
     blockers = []
+    if any(c["steps"] and cycle_ui.browser_case(c) for c in cases.values()) and not cycle.get("browser_authorized"):
+        blockers.append("缺少浏览器操作授权")
     if counts != Counter(current):
         blockers.append("用例快照与本轮授权范围不一致")
     for row in run["results"]:
@@ -181,19 +191,25 @@ def _evidence(assessed, priority):
             title += "（优先回归）"
         lines.append(_row(title, f"v{case['revision']}", f"{case['design_id']} v{case['design_revision']}",
                           case["point"], _STATUS[status], summary))
-    lines.extend(["", "### 步骤明细", "", "| 用例 | 步骤 | 请求 | 预期 | 实际 | 状态 | 耗时（ms） |",
+    lines.extend(["", "### 步骤明细", "", "| 用例 | 步骤 | 操作或请求 | 预期 | 实际 | 状态 | 耗时（ms） |",
                   "| --- | --- | --- | --- | --- | --- | --- |"])
     for case, row, status, _ in assessed:
         ref = f"{case['number']} · {case['case_id']}"
         steps = row["steps"] if row else []
         for i, plan in enumerate(case["steps"], 1):
             step = steps[i - 1] if i <= len(steps) and steps[i - 1]["index"] == i else None
-            request = f"{plan['method']} {plan['path'].split('?', 1)[0]}"
+            if plan["method"] == "UI":
+                operation = cycle_ui.LABELS[plan["action"]]
+                request = f"浏览器 · {operation} {cycle_ui.logical_path(plan)}"
+                fallback = operation
+            else:
+                request = f"{plan['method']} {plan['path'].split('?', 1)[0]}"
+                fallback = f"HTTP {plan['status']}"
             if step and (status != "unverified" or row["status"] == "unverified"):
                 lines.append(_row(ref, i, request, step["expected"], step["actual"],
                                   _STATUS.get(step["status"], "未验证"), step["duration_ms"]))
             else:
-                lines.append(_row(ref, i, request, f"HTTP {plan['status']}", "无有效证据", "未验证", "—"))
+                lines.append(_row(ref, i, request, fallback, "无有效证据", "未验证", "—"))
     return lines
 
 

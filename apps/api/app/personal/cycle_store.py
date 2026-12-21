@@ -4,11 +4,11 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import Field, field_validator
 
-from . import cycle_events, cycle_quality, cycle_runner
+from . import cycle_events, cycle_quality, cycle_runner, cycle_ui
 from .agent_cases import EFFECTIVE_CASES
 from .design import Contract
 from .storage import Conflict, encode, new_id, one
@@ -31,11 +31,25 @@ COMMIT;
 """
 
 
+PlanStep = Annotated[cycle_runner.Step | cycle_ui.UiStep, Field(discriminator="method")]
+
+
 class Binding(Contract):
     case_id: str = Field(min_length=1, max_length=100)
     revision: int = Field(ge=1)
     design_revision: int = Field(ge=1)
-    steps: list[cycle_runner.Step] = Field(min_length=1, max_length=12)
+    steps: list[PlanStep] = Field(min_length=1, max_length=24)
+
+    @field_validator("steps")
+    @classmethod
+    def one_mode(cls, steps):
+        if any(step.method == "UI" for step in steps):
+            if any(step.method != "UI" for step in steps):
+                raise ValueError("不同类型的步骤需要放在不同用例中。")
+            cycle_ui.validate_plan([step.model_dump() for step in steps])
+        elif len(steps) > 12:
+            raise ValueError("接口用例最多 12 步。")
+        return steps
 
 
 class Start(Contract):
@@ -50,6 +64,7 @@ class Start(Contract):
     allow_writes: bool
     parallel_review: bool
     authorized: bool
+    browser_authorized: bool = False
     cases: list[Binding] = Field(min_length=1, max_length=50)
 
     @field_validator("title", "environment", "build")
@@ -70,6 +85,7 @@ class Action(Contract):
     note: str = Field(default="", max_length=1000)
     build: str = Field(default="", max_length=120)
     report_id: str = Field(default="", max_length=100)
+    browser_authorized: bool = False
     cases: list[Binding] = Field(default_factory=list, max_length=50)
 
 
@@ -78,7 +94,11 @@ def now():
 
 
 def fingerprint(project, identifier, command):
-    payload = json.dumps([project, identifier, command.model_dump()], sort_keys=True, allow_nan=False)
+    # Preserve receipts issued for HTTP-only commands before schema v10.
+    fields = command.model_dump()
+    if not fields["browser_authorized"]:
+        del fields["browser_authorized"]
+    payload = json.dumps([project, identifier, fields], sort_keys=True, allow_nan=False)
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
@@ -143,7 +163,7 @@ def detail(db, project, identifier):
     return {k: v for k, v in cycle.items() if not k.startswith("_")}
 
 
-def bind(db, cycle, items):
+def bind(db, cycle, items, *, browser_authorized=False):
     cases = cycle["cases"]
     ids = [item.case_id for item in items]
     if len(cases) + len(ids) > 50 or len(set(ids + [c["case_id"] for c in cases])) != len(cases) + len(ids):
@@ -155,7 +175,11 @@ def bind(db, cycle, items):
         c = available.get(item.case_id)
         if not c or (item.revision, item.design_revision) != (c["revision"], c["design_revision"]):
             raise Conflict("只能执行当前项目中已确认且版本匹配的用例，请刷新。")
-        if not cycle["allow_writes"] and any(step.method != "GET" for step in item.steps):
+        if item.steps[0].method == "UI":
+            if not browser_authorized:
+                raise Conflict("请先核对并授权浏览器操作和本机截图记录。")
+            cycle["browser_authorized"] = True
+        elif not cycle["allow_writes"] and any(step.method != "GET" for step in item.steps):
             raise Conflict("周期未授权写操作，仅允许 GET。")
         cases.append({**c, "steps": [step.model_dump() for step in item.steps]})
 
@@ -199,9 +223,12 @@ def new(db, project, command):
             raise Conflict("启用并行复核需要配置分析模型。也可以关闭复核，直接执行。")
     cycle = command.model_dump(exclude={"cases", "origin"})
     cycle.update(id=new_id(), project_id=project, revision=0, created_at=now(), origin=origin,
+                 browser_authorized=False,
                  issues=[], runs=[], cases=[], signature=None, history=[], stale_reason="", _model=model_id)
-    bind(db, cycle, command.cases)
+    bind(db, cycle, command.cases, browser_authorized=command.browser_authorized)
     queue(cycle, "initial", command.build, "已授权初测")
+    if cycle["browser_authorized"]:
+        record(cycle, "已授权独立浏览器操作与本机画面记录 · " + ("允许同源写入" if cycle["allow_writes"] else "只读请求"))
     return cycle
 
 
@@ -267,7 +294,7 @@ def act(db, cycle, command):
             cycle["status"] = "returned"
             record(cycle, "退回补测 · " + note, **refs)
     elif kind == "supplement" and state == "returned" and note:
-        bind(db, cycle, command.cases)
+        bind(db, cycle, command.cases, browser_authorized=command.browser_authorized)
         queue(cycle, "supplement", cycle["build"], "补测 · " + note)
     else:
         raise Conflict("当前周期状态不支持此操作，请刷新并核对操作说明。")

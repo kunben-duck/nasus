@@ -14,6 +14,10 @@ def validation_message(exc):
             subject = f"第 {loc[2] + 1} 条用例"
             if len(loc) > 4 and loc[3] == "steps" and isinstance(loc[4], int):
                 subject += f"第 {loc[4] + 1} 步"
+            if "UI" in loc:
+                return subject + "的浏览器操作无效。请检查页面路径、CSS 选择器及操作值，勿填写凭据。"
+            if loc[-1] == "steps" and error.get("type") == "value_error":
+                return subject + "须使用同一种执行方式。浏览器用例须先打开页面、最后执行断言，接口用例最多 12 步。"
             return subject + "的配置无效。请核对版本、请求路径、状态码和 JSON 断言，勿填写凭据。"
     return "请核对周期名称、环境、构建、授权和操作说明。"
 

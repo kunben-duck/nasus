@@ -382,5 +382,5 @@ class DeliveryTests(unittest.TestCase):
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 4)
             self.assertEqual(db.execute("SELECT content FROM agent_messages").fetchone()[0], RULE)
         with self.ws.transaction() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 9)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 10)
             self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())

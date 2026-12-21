@@ -4,7 +4,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 
-from . import case_output, cycle_events, cycle_quality, cycle_runner, cycle_store as store, node_output
+from . import case_output, cycle_events, cycle_frames, cycle_quality, cycle_runner, cycle_store as store, cycle_ui, node_output
 from .storage import Conflict, new_id
 
 
@@ -19,7 +19,8 @@ def event(db, cycle, node, role, label, kind, text="", payload=None):
 
 
 def _start(db, cycle, node, requires, text):
-    event(db, cycle, *node, "activity.started", text)
+    source = {"id": node[0], "source": "playwright"} if node[1] == "browser" else None
+    event(db, cycle, *node, "activity.started", text, source)
     if requires:
         event(db, cycle, *node, "activity.dependencies", f"关联 {len(requires)} 项前置活动",
               {"requires": requires})
@@ -46,7 +47,11 @@ def _case(service, cycle, case, requires):
     if service.stop.is_set():
         return None
     cid = case["case_id"]
-    node = (new_id(), "executor", "执行 · " + case["number"])
+    browser = cycle_ui.browser_case(case)
+    if browser and not cycle.get("browser_authorized"):
+        raise Conflict("缺少浏览器操作授权。")
+    node = ((new_id(), "browser", "浏览器 · " + case["number"]) if browser else
+            (new_id(), "executor", "执行 · " + case["number"]))
     with service.ws.transaction(write=True) as db:
         if db.execute("SELECT status FROM test_cycles WHERE id=?", (cycle["id"],)).fetchone()[0] != "running":
             return None
@@ -56,7 +61,12 @@ def _case(service, cycle, case, requires):
         event(db, cycle, *node, "case.updated", "按已确认版本执行", data)
         script = dict(id=cid, title=data["title"], language="gherkin", version=data["version"],
                       before="", after=case_output._feature(data))
-        event(db, cycle, *node, "script.updated", "场景说明 · 实际按已授权接口步骤执行", script)
+        description = "场景说明 · 按已授权浏览器步骤执行" if browser else "场景说明 · 实际按已授权接口步骤执行"
+        event(db, cycle, *node, "script.updated", description, script)
+
+    def frame(meta, jpeg):
+        with service.ws.transaction(write=True) as db:
+            cycle_frames.append(db, cycle["id"], cycle["runs"][-1]["id"], node[0], node[2], meta, jpeg)
 
     def progress(evidence):
         with service.ws.transaction(write=True) as db:
@@ -68,7 +78,12 @@ def _case(service, cycle, case, requires):
 
     if service.stop.is_set():
         raise InterruptedError("cycle stopped")
-    result = cycle_runner.execute(cycle["origin"], case, progress)
+    if browser:
+        from . import cycle_ui_runner
+        result = cycle_ui_runner.execute(cycle["origin"], case, progress, allow_writes=cycle["allow_writes"],
+                                         frame=frame, stopping=service.stop.is_set)
+    else:
+        result = cycle_runner.execute(cycle["origin"], case, progress)
     status = {"passed": "completed", "failed": "failed", "unverified": "unknown"}[result["status"]]
     with service.ws.transaction(write=True) as db:
         current = _current(db, cycle)
@@ -81,14 +96,15 @@ def _case(service, cycle, case, requires):
     return node[0]
 
 
-def _batches(cases, priority):
+def _batches(cases, priority, allow_writes=False):
     # Reproduce previous failures first. Never overlap a mutation with other cases.
     for first in (True, False):
         batch = []
         for case in cases:
             if (case["case_id"] in priority) != first:
                 continue
-            write = any(step["method"] != "GET" for step in case["steps"])
+            write = (allow_writes if cycle_ui.browser_case(case) else
+                     any(step["method"] != "GET" for step in case["steps"]))
             if batch and write:
                 yield batch
                 batch = []
@@ -142,7 +158,7 @@ def execute(service, cycle, check_build):
         completed = {r["case_id"] for r in run["results"]}
         remaining = [case for case in cycle["cases"] if case["case_id"] not in completed]
         with ThreadPoolExecutor(max_workers=3, thread_name_prefix="cycle-case") as pool:
-            for batch in _batches(remaining, run["priority"]):
+            for batch in _batches(remaining, run["priority"], cycle["allow_writes"]):
                 with service.ws.transaction(write=True) as db:
                     if not _checkpoint(db, cycle):
                         return

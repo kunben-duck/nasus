@@ -1,29 +1,37 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, errorText } from './api'
-import { cyclePath, type Binding, type Candidate, type Cycle, type Start, type Step } from './cycles'
+import {
+  cyclePath, uiLabels, uiStepText,
+  type Binding, type Candidate, type Cycle, type HttpStep, type Start, type UIStep,
+} from './cycles'
 import './cycle-setup.css'
 
-type Draft = { item: Candidate; steps: InputStep[] }
-type InputStep = { method: Step['method']; path: string; status: string; field: string; expected: string; body: string }
+type Draft = { item: Candidate; ui: boolean; steps: InputStep[]; browser: UIStep[] }
+type InputStep = { method: HttpStep['method']; path: string; status: string; field: string; expected: string; body: string }
 type Create = { projectId: string; onDone: (id: string) => void; onCancel: () => void }
 type Supplement = {
-  projectId: string; cycle: Cycle; onSubmit: (note: string, cases: Binding[]) => Promise<void>; onCancel: () => void
+  projectId: string; cycle: Cycle; onSubmit: (note: string, cases: Binding[], browser_authorized: boolean) => Promise<void>; onCancel: () => void
 }
-const methods: Step['method'][] = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']
+const methods: HttpStep['method'][] = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']
 const blank: InputStep = { method: 'GET', path: '', status: '200', field: '', expected: '', body: '' }
+function newDraft(item: Candidate): Draft {
+  return { item, ui: false, steps: [blank], browser: [
+    { method: 'UI', action: 'open' }, { method: 'UI', action: 'expect_visible' },
+  ] }
+}
 const nameOf = (item: Candidate) => item.number + ' · ' + item.content.title
 
 // The service validates requests too. Catch common credential mistakes before local export.
 function checkSecrets(value: string) {
   if (/bearer\s+|(?:sk-|ghp_|github_pat_)[\w-]{6,}|-----BEGIN .*PRIVATE KEY|(?:password|token|authorization|api[_ -]?key|secret|密码|密钥)["']?\s*[:=：]|https?:\/\/[^/\s]+@/i.test(value)) {
-    throw new Error('请移除请求中的凭据。')
+    throw new Error('请移除测试步骤中的凭据。')
   }
 }
 
 function checkPath(path: string) {
   if (!path.startsWith('/') || path.startsWith('//') || /[\s#\\]/.test(path) ||
     /\/\.{1,2}(?:\/|\?|$)/.test(path) || path.length > 2048) {
-    throw new Error('请填写以单个 / 开头的接口路径，不能包含域名、空白、片段或相对目录。')
+    throw new Error('请填写以单个 / 开头的路径，不能包含域名、空白、片段或相对目录。')
   }
   let decoded: string
   try { decoded = decodeURIComponent(path) }
@@ -42,7 +50,7 @@ function jsonValue(value: string, label: string) {
   }
 }
 
-function compile(row: InputStep, readonly: boolean): Step {
+function compile(row: InputStep, readonly: boolean): HttpStep {
   const path = row.path.trim(), field = row.field.trim()
   checkPath(path)
   if (!methods.includes(row.method) || (readonly && row.method !== 'GET')) throw new Error('当前周期未授权此请求方式。')
@@ -51,7 +59,7 @@ function compile(row: InputStep, readonly: boolean): Step {
   if (status >= 500 || (status >= 300 && status < 400) || [401, 403, 407, 408, 421, 425, 429].includes(status)) {
     throw new Error('重定向、鉴权、限流和服务不可用等响应记为未验证，不能作为本次预期状态码。')
   }
-  const step: Step = { method: row.method, path, status }
+  const step: HttpStep = { method: row.method, path, status }
   if (row.body.trim()) {
     checkSecrets(row.body)
     if (row.method === 'GET') throw new Error('GET 不能包含请求体。')
@@ -73,20 +81,92 @@ function compile(row: InputStep, readonly: boolean): Step {
   return step
 }
 
-function bindings(drafts: Draft[], readonly: boolean): Binding[] {
-  return drafts.map(({ item, steps }) => ({
-    case_id: item.case_id, revision: item.revision, design_revision: item.design_revision,
-    steps: steps.map((row, index) => {
-      try { return compile(row, readonly) }
-      catch (err) { throw new Error(item.number + ' 第 ' + (index + 1) + ' 步，' + errorText(err)) }
-    }),
-  }))
+const values = {
+  fill: '输入内容', select: '选项值', expect_text: '包含文本', expect_value: '预期值',
+}
+function acceptsValue(action: UIStep['action']): action is keyof typeof values {
+  return Object.hasOwn(values, action)
+}
+function usesPath(action: UIStep['action']) {
+  return action === 'open' || action === 'expect_url'
 }
 
-function toInput(step: Step): InputStep {
+function compileUI(row: UIStep): UIStep {
+  const { action, path = '', selector = '', value = '' } = row
+  if (!Object.hasOwn(uiLabels, action)) throw new Error('操作类型无效。')
+  const step: UIStep = { method: 'UI', action }
+  if (usesPath(action)) {
+    if (selector) throw new Error('页面路径步骤不能包含选择器。')
+    checkPath(path.trim())
+    if (action === 'expect_url' && path.includes('?')) throw new Error('预期路径仅核对路径部分，请移除查询参数。')
+    step.path = path.trim()
+  } else {
+    if (path) throw new Error('元素操作不能包含页面路径。')
+    if (!selector.trim() || selector.length > 300) throw new Error('请填写 300 个字符以内的 CSS 选择器。')
+    if (selector.includes('>>') || /^[\w-]+\s*=/.test(selector.trim()) || /\p{Cc}/u.test(selector)) {
+      throw new Error('请使用单一 CSS 选择器。')
+    }
+    checkSecrets(selector)
+    if (/password|passcode|one-time-code|密码|验证码/i.test(selector)) {
+      throw new Error('请勿操作密码、验证码等敏感字段。')
+    }
+    step.selector = selector.trim()
+  }
+  if (acceptsValue(action)) {
+    if (value.length > 500 || (!value.trim() && (action === 'select' || action === 'expect_text'))) {
+      throw new Error('请核对' + values[action] + '，最多 500 个字符。')
+    }
+    checkSecrets(value)
+    step.value = value
+  } else if (value) throw new Error('该操作不支持输入内容。')
+  return step
+}
+
+function bindings(drafts: Draft[], readonly: boolean): Binding[] {
+  return drafts.map(({ item, ui, steps, browser }) => {
+    if (ui && (browser.length < 2 || browser.length > 24 ||
+        browser[0].action !== 'open' || !browser.at(-1)?.action.startsWith('expect_'))) {
+      throw new Error(item.number + ' 需配置 2 至 24 步，以打开页面开始，以断言结束。')
+    }
+    return {
+      case_id: item.case_id, revision: item.revision, design_revision: item.design_revision,
+      steps: (ui ? browser : steps).map((row, index) => {
+        try { return row.method === 'UI' ? compileUI(row) : compile(row, readonly) }
+        catch (err) { throw new Error(item.number + ' 第 ' + (index + 1) + ' 步，' + errorText(err)) }
+      }),
+    }
+  })
+}
+
+function toInput(step: HttpStep): InputStep {
   return { method: step.method, path: step.path, status: String(step.status),
     body: step.body == null ? '' : JSON.stringify(step.body, null, 2), field: step.field ?? '',
     expected: !step.field && step.expected === null ? '' : JSON.stringify(step.expected) ?? '' }
+}
+
+function toDraft(item: Candidate, steps: Binding['steps']) {
+  const error = new Error(item.number + ' 的步骤格式无效。每条用例只能选择一种执行方式。')
+  if (!Array.isArray(steps) || !steps.length || !steps[0]) throw error
+  const draft = newDraft(item)
+  draft.ui = steps[0].method === 'UI'
+  if (draft.ui) {
+    if (steps.length > 24) throw error
+    draft.browser = steps.map(step => {
+      if (step?.method !== 'UI' || typeof step.action !== 'string' ||
+        (acceptsValue(step.action) && step.value === undefined) ||
+        Object.entries(step).some(([k, v]) =>
+          !['method', 'action', 'path', 'selector', 'value'].includes(k) || typeof v !== 'string')) throw error
+      return step
+    })
+  } else {
+    if (steps.length > 12) throw error
+    draft.steps = steps.map(step => {
+      if (!step || step.method === 'UI' || typeof step.path !== 'string' || typeof step.status !== 'number' ||
+        (step.field !== undefined && typeof step.field !== 'string')) throw error
+      return toInput(step)
+    })
+  }
+  return draft
 }
 
 // Import only bindings. Authorization, host and automation options never come from a pasted plan.
@@ -100,10 +180,7 @@ function parseBindings(raw: string, available: Candidate[], remaining: number, r
       throw new Error('导入内容含重复、版本已变化或不属于当前项目的用例。')
     }
     candidates.delete(item.case_id)
-    if (!Array.isArray(record.steps) || !record.steps.length || record.steps.length > 12 ||
-        record.steps.some(step => !step || typeof step.path !== 'string' || typeof step.status !== 'number' ||
-          (step.field !== undefined && typeof step.field !== 'string'))) throw new Error(item.number + ' 的步骤格式无效。')
-    return { item, steps: record.steps.map(toInput) }
+    return toDraft(item, record.steps)
   })
   bindings(drafts, readonly)
   return drafts
@@ -120,7 +197,7 @@ function StepEditor({ rows, change, readonly }: {
       return <fieldset className="csStep" key={i}>
         <legend>请求 {i + 1}</legend>
         <div className="csLine">
-          <label>方法<select value={row.method} onChange={e => update({ method: e.target.value as Step['method'],
+          <label>方法<select value={row.method} onChange={e => update({ method: e.target.value as HttpStep['method'],
             body: e.target.value === 'GET' ? '' : row.body })}>
             {methods.filter(m => !readonly || m === 'GET').map(m => <option key={m}>{m}</option>)}
           </select></label>
@@ -155,6 +232,76 @@ function StepEditor({ rows, change, readonly }: {
   </>
 }
 
+function BrowserEditor({ rows, change }: { rows: UIStep[]; change: (steps: UIStep[]) => void }) {
+  function move(i: number, offset: number) {
+    const next = rows.slice()
+    const [item] = next.splice(i, 1)
+    next.splice(i + offset, 0, item)
+    change(next)
+  }
+  function insert(i: number, step: UIStep) {
+    change([...rows.slice(0, i), step, ...rows.slice(i)])
+  }
+  const full = rows.length >= 24
+  const last = rows.at(-1)?.action.startsWith('expect_')
+  const actions = Object.keys(uiLabels) as UIStep['action'][]
+  return <div className="csBrowserEditor">
+    <p>每条用例使用独立的 Chromium 环境。先打开页面，再操作元素，最后用断言核对结果。</p>
+    <small>CSS 选择器请指向唯一元素，如 <code>#save</code> 或 <code>[data-test="result"]</code>。请使用隔离测试数据，不要输入凭据。</small>
+    {rows.map((row, i) => {
+      const { action } = row
+      const assertion = action.startsWith('expect_')
+      function update(fields: Partial<UIStep>) {
+        change(rows.map((r, index) => index === i ? { ...r, ...fields } : r))
+      }
+      return <fieldset className="csStep csBrowserStep" data-check={assertion} key={i}>
+        <legend>{i + 1} · {assertion ? '断言' : '操作'}</legend>
+        <div className="csLine">
+          <label>操作<select aria-label="操作" value={action} onChange={e => {
+            const next = e.target.value as UIStep['action']
+            update({ action: next, selector: usesPath(next) ? '' : row.selector,
+              path: usesPath(next) ? row.path : '', value: '' })
+          }}>
+            <optgroup label="页面操作">{actions.filter(a => !a.startsWith('expect_')).map(a =>
+              <option key={a} value={a}>{uiLabels[a]}</option>)}</optgroup>
+            <optgroup label="结果断言">{actions.filter(a => a.startsWith('expect_')).map(a =>
+              <option key={a} value={a}>{uiLabels[a]}</option>)}</optgroup>
+          </select></label>
+          {usesPath(action)
+            ? <label className="csGrow">{action === 'open' ? '页面路径' : '预期路径'}
+              <input maxLength={2048} value={row.path ?? ''} placeholder={action === 'open' ? '/articles' : '/articles/42'}
+                onChange={e => update({ path: e.target.value })} spellCheck={false} /></label>
+            : <label className="csGrow">CSS 选择器<input maxLength={300} value={row.selector ?? ''} placeholder="#title"
+              onChange={e => update({ selector: e.target.value })} spellCheck={false} /></label>}
+          {acceptsValue(action) && <label className="csGrow">{values[action]}
+            <input value={row.value ?? ''} maxLength={500} autoComplete="off"
+              placeholder={action === 'select' ? '选项的 value' : action === 'expect_text' ? '例如 已保存'
+                : action === 'fill' ? '留空将清除内容' : '留空检查空值'}
+              onChange={e => update({ value: e.target.value })} /></label>}
+        </div>
+        <div className="csTools">
+          {i > 0 && <button type="button" onClick={() => move(i, -1)}>上移</button>}
+          {i < rows.length - 1 && <button type="button" onClick={() => move(i, 1)}>下移</button>}
+          <button type="button" disabled={full} onClick={() => insert(i + 1, { ...row })}>复制此步</button>
+          {rows.length > 1 && <button type="button" onClick={() => change(rows.filter((_, j) => i !== j))}>删除此步</button>}
+        </div>
+      </fieldset>
+    })}
+    <div className="csBrowserAdd">
+      <button type="button" className="csAdd" disabled={full}
+        onClick={() => insert(last ? rows.length - 1 : rows.length, { method: 'UI', action: 'click' })}>
+        <i aria-hidden="true">add</i>添加操作</button>
+      <button type="button" className="csAdd" disabled={full}
+        onClick={() => insert(rows.length, { method: 'UI', action: 'expect_visible' })}>
+        <i aria-hidden="true">add</i>添加断言</button>
+      <small>{rows.length} / 24 步</small>
+    </div>
+    {rows[0].action !== 'open' || !last
+      ? <p className="csWarn">第一步需打开页面，最后一步需设置断言。</p>
+      : <small>新增操作会插在最后一条断言之前，可上下移动调整顺序。</small>}
+  </div>
+}
+
 function BindCases({ candidates, drafts, change, cycle }: {
   candidates: Candidate[]; drafts: Draft[]; change: (items: Draft[]) => void; cycle?: Cycle
 }) {
@@ -169,13 +316,23 @@ function BindCases({ candidates, drafts, change, cycle }: {
   const filtered = available.filter(item => !needle || [nameOf(item), item.point, item.requirement]
     .some(value => value.toLowerCase().includes(needle)))
   const readonly = cycle?.allow_writes === false
-  const sources = [...drafts, ...(cycle?.cases ?? []).map(item => ({ item, steps: item.steps.map(toInput) }))]
+  const sources = [...drafts, ...(cycle?.cases ?? []).map(item => toDraft(item, item.steps))]
     .filter(d => d !== current)
   function add(items: Draft[]) {
     change([...drafts, ...items])
     pick(items[0].item.case_id)
   }
-  function replace(steps: InputStep[]) { change(drafts.map(d => d === current ? { ...d, steps } : d)) }
+  function edit(fields: Partial<Omit<Draft, 'item'>>) {
+    change(drafts.map(d => d === current ? { ...d, ...fields } : d))
+  }
+  function copy(source: Draft) {
+    if (!current) return
+    const configured = source.ui ? current.browser.some(s => s.path || s.selector || s.value)
+      : current.steps.some(s => s.path || s.body || s.expected || s.field)
+    if (configured && !window.confirm('替换当前用例已有的' + (source.ui ? '浏览器步骤' : '请求配置') + '？')) return
+    if (source.ui) edit({ ui: true, browser: source.browser.map(row => ({ ...row })) })
+    else edit({ ui: false, steps: source.steps.map(row => ({ ...row })) })
+  }
   function transfer(importing: boolean) {
     warn('')
     try {
@@ -194,14 +351,14 @@ function BindCases({ candidates, drafts, change, cycle }: {
     } catch (err) { warn(errorText(err)) }
   }
   return <section className="csBlock">
-    <h3>{cycle ? '追加用例 · 可选' : '用例与接口步骤'} <small>已选 {used.size} / 50</small></h3>
+    <h3>{cycle ? '追加用例 · 可选' : '用例与执行步骤'} <small>已选 {used.size} / 50</small></h3>
     {!available.length ? <p className="muted">{used.size ? '本项目已确认的用例均已加入。' : '项目暂无已确认的用例，请先到用例库确认。'}</p>
       : used.size < 50 && <div className="csLine">
         <input type="search" aria-label="搜索可选用例" placeholder="搜索编号、标题或需求"
           value={query} onChange={e => search(e.target.value)} />
         <select className="csGrow" aria-label="添加已确认用例" value="" onChange={e => {
           const item = filtered.find(item => item.case_id === e.target.value)
-          if (item) add([{ item, steps: [blank] }])
+          if (item) add([newDraft(item)])
         }}>
           <option value="" disabled>{filtered.length ? '＋ 添加已确认用例（' + filtered.length + '）' : '未找到匹配用例'}</option>
           {filtered.map(item => <option key={item.case_id} value={item.case_id}>{nameOf(item)}</option>)}
@@ -210,7 +367,8 @@ function BindCases({ candidates, drafts, change, cycle }: {
     {!!current && <>
       <div className="csLine">
         <select className="csGrow" value={current.item.case_id} aria-label="切换已选用例" onChange={e => pick(e.target.value)}>
-          {drafts.map(d => <option key={d.item.case_id} value={d.item.case_id}>{nameOf(d.item)}</option>)}
+          {drafts.map(d => <option key={d.item.case_id} value={d.item.case_id}>
+            {d.ui ? '浏览器' : 'HTTP'} · {nameOf(d.item)}</option>)}
         </select>
         <button type="button" onClick={() => change(drafts.filter(d => d !== current))}>移出用例</button>
       </div>
@@ -221,22 +379,32 @@ function BindCases({ candidates, drafts, change, cycle }: {
         <p>{current.item.content.precondition || '无前置条件'}</p>
         <ol>{current.item.content.steps.map((step, i) => <li key={i}>{step.action} → {step.expected}</li>)}</ol>
       </details>
-      {!!sources.length && <select aria-label="从其他用例复制请求" value="" onChange={e => {
-        const source = sources.find(d => d.item.case_id === e.target.value)
-        if (source && (!current.steps.some(s => s.path || s.body || s.expected || s.field) ||
-          window.confirm('替换当前用例已有的请求配置？'))) replace(source.steps.map(row => ({ ...row })))
-      }}>
-        <option disabled value="">从其他用例复制请求…</option>
-        {sources.map(s => <option key={s.item.case_id} value={s.item.case_id}>{nameOf(s.item)}</option>)}
-      </select>}
-      <p className="muted">按顺序执行。可在写入后添加 GET 回读。留空 JSON 字段只核对状态码，数组可用 items.0.id。</p>
-      {current.steps.some(s => /^(?:3..|401|403|407|408|421|425|429|5..)$/.test(s.status)) &&
-        <p className="csWarn">重定向、鉴权受阻、限流或服务不可用等响应会记为未验证，即使状态码匹配。</p>}
-      <StepEditor rows={current.steps} change={replace} readonly={readonly} />
+      <div className="csMode">
+        <div role="group" aria-label="当前用例执行方式">
+          <button type="button" aria-pressed={!current.ui} onClick={() => edit({ ui: false })}>
+            <i aria-hidden="true">api</i>HTTP 接口</button>
+          <button type="button" aria-pressed={current.ui} onClick={() => edit({ ui: true })}>
+            <i aria-hidden="true">web</i>浏览器 UI</button>
+        </div>
+        {!!sources.length && <select aria-label="从其他用例复制请求或浏览器步骤" value="" onChange={e => {
+          const source = sources.find(d => d.item.case_id === e.target.value)
+          if (source) copy(source)
+        }}>
+          <option disabled value="">从其他用例复制步骤…</option>
+          {sources.map(s => <option key={s.item.case_id} value={s.item.case_id}>
+            {s.ui ? '浏览器' : 'HTTP'} · {nameOf(s.item)}</option>)}
+        </select>}
+      </div>
+      {current.ui
+        ? <BrowserEditor rows={current.browser} change={browser => edit({ browser })} />
+        : <>
+          <p className="muted">按顺序执行。可在写入后添加 GET 回读。留空 JSON 字段只核对状态码，数组可用 items.0.id。</p>
+          <StepEditor rows={current.steps} change={steps => edit({ steps })} readonly={readonly} />
+        </>}
     </>}
     <details>
       <summary>批量导入或导出绑定</summary>
-      <p>仅包含用例标识、版本及请求配置。请勿填写密钥，并妥善保管导出的测试数据。</p>
+      <p>每条用例仅导出当前选中的执行方式。包含用例标识、版本和步骤配置，浏览器输入内容也会保存。请勿填写密钥，并妥善保管测试数据。</p>
       <textarea rows={3} aria-label="粘贴绑定 JSON" value={raw} maxLength={2000000} spellCheck={false}
         placeholder="粘贴本项目导出的 nasus-bindings.json 数组" onChange={e => paste(e.target.value)} />
       <div className="csTools">
@@ -303,23 +471,30 @@ function Environment({ target, set }: { target: Target; set: (target: Target) =>
   </section>
 }
 
-function VerifyPlan({ target, plan, supplement, submit, edit, busy }: {
-  target: Target; plan: (Candidate & Binding)[]; supplement: boolean
-  submit: (writes: boolean) => void; edit: () => void; busy: boolean
+function VerifyPlan({ target, plan, cycle, submit, edit, busy }: {
+  target: Target; plan: (Candidate & Binding)[]; cycle?: Cycle
+  submit: (writes: boolean, browser: boolean) => void; edit: () => void; busy: boolean
 }) {
   const [authorized, authorize] = useState(false)
   const [allowWrite, allow] = useState(false)
   const steps = plan.flatMap(row => row.steps)
-  const writes = steps.filter(s => s.method !== 'GET').length
+  const [browserConsent, consent] = useState(false)
+  const ui = steps.filter(s => s.method === 'UI').length
+  const writes = steps.filter(s => s.method !== 'UI' && s.method !== 'GET').length
+  const requireWrites = writes > 0 || (!!ui && !!cycle?.allow_writes)
+  const permitWrites = requireWrites || (!!ui && !cycle)
+  const ready = authorized && (!ui || browserConsent) && (!requireWrites || allowWrite)
   return <section className="csBlock">
     <h3>核对执行计划 · {target.title}</h3>
     <strong>{target.environment} · {target.build} · {target.origin}</strong>
     {target.build_path && <p>构建检查 GET {target.build_path} · 字段 {target.build_field}</p>}
-    <p>{plan.length} 条用例，共 {steps.length} 个请求，其中 {writes} 个写入请求。</p>
+    <p>{plan.length} 条用例 · {steps.length - ui} 个接口请求（含 {writes} 个写入） · {ui} 个浏览器步骤</p>
     <div className="csPlan">
       {plan.map(item => <div key={item.case_id}>
         <strong>{nameOf(item)} · v{item.revision}</strong>
-        {item.steps.map((step, i) => <div key={i}>
+        {item.steps.map((step, i) => step.method === 'UI'
+          ? <div key={i}><code>{i + 1}. {uiStepText(step)}</code></div>
+          : <div key={i}>
           <code className={step.method === 'GET' ? '' : 'csWarn'}>{i + 1}. {step.method} {step.path}</code>
           <small> → HTTP {step.status}{step.field ? ' · ' + step.field + ' = ' + JSON.stringify(step.expected) : ' · 只核对状态码'}</small>
           {step.body && <pre>{JSON.stringify(step.body, null, 2)}</pre>}
@@ -328,15 +503,24 @@ function VerifyPlan({ target, plan, supplement, submit, edit, busy }: {
     </div>
     <p>{target.auto_bug ? '自动提本地缺陷单' : '人工确认提单'} · {target.auto_regress ? '新构建自动回归' : '手动启动回归'} · {target.parallel_review ? '并行模型复核，可能计费' : '未开启模型复核'}</p>
     {target.origin.toLowerCase().startsWith('http:') && <p className="csWarn">此目标使用明文 HTTP，测试数据可能被读取。</p>}
-    {supplement && <p>本次会按既有授权重新运行全部原用例和新增用例。</p>}
-    {!!writes && <label className="csCheck csWarn"><input type="checkbox" checked={allowWrite} onChange={e => allow(e.target.checked)} />
-      我允许在该测试环境写入或删除数据{target.auto_regress ? '，包括自动回归时再次写入' : ''}，并已核对测试数据范围。</label>}
+    {cycle && <p>本次会按既有授权重新运行全部原用例和新增用例。</p>}
+    {!!ui && <div className="csPrivacy">
+      <strong>浏览器操作与实时画面</strong>
+      <p>仅访问目标同源页面。画面会在本机保存以供回放，可能包含页面上的个人信息。请使用隔离的测试数据。</p>
+      <p>{cycle?.allow_writes || allowWrite
+        ? '允许浏览器向同源服务发送写入或删除请求。'
+        : '只允许同源 GET、HEAD 和 OPTIONS 请求。页面提交被拦截时，相关步骤会记为未验证。'}</p>
+      <label className="csCheck"><input type="checkbox" checked={browserConsent} onChange={e => consent(e.target.checked)} />
+        我允许 nasus 启动隔离浏览器执行以上操作，在本机保存步骤与截图。</label>
+    </div>}
+    {permitWrites && <label className="csCheck csWarn"><input type="checkbox" checked={allowWrite} onChange={e => allow(e.target.checked)} />
+      我允许在该测试环境写入或删除数据{!!ui && '，包括浏览器发送的同源写请求'}{target.auto_regress && '，包括自动回归时再次写入'}，并已核对测试数据范围。{!requireWrites && '（可选）'}</label>}
     <label className="csCheck"><input type="checkbox" checked={authorized} onChange={e => authorize(e.target.checked)} />
       我有权测试此目标，授权 nasus 按以上计划发送请求{target.auto_regress ? '、轮询构建并自动回归' : ''}。</label>
     <div className="csTools">
       <button type="button" onClick={edit}>返回修改</button>
-      <button className="primary" type="button" disabled={busy || !authorized || (!!writes && !allowWrite)} onClick={() => submit(!!writes && allowWrite)}>
-        {busy ? '正在提交…' : supplement ? '启动全量补测' : '启动测试周期'}</button>
+      <button className="primary" type="button" disabled={busy || !ready} onClick={() => submit(permitWrites && allowWrite, !!ui && browserConsent)}>
+        {busy ? '正在提交…' : cycle ? '启动全量补测' : '启动测试周期'}</button>
     </div>
   </section>
 }
@@ -376,14 +560,15 @@ function Setup(props: Create | Supplement) {
       review(cases)
     } catch (err) { warn(errorText(err)) }
   }
-  async function submit(allow_writes: boolean) {
+  async function submit(allow_writes: boolean, browser_authorized: boolean) {
     if (!plan || busy) return
     block(true)
     warn('')
     try {
-      if ('onSubmit' in props) await props.onSubmit(note.trim(), plan)
+      if ('onSubmit' in props) await props.onSubmit(note.trim(), plan, browser_authorized)
       else {
-        const body: Start = { ...target, cases: plan, allow_writes, authorized: true }
+        const body: Start = { ...target, cases: plan, allow_writes, authorized: true,
+          ...(browser_authorized && { browser_authorized }) }
         const input = JSON.stringify(body)
         if (command.current?.input !== input) command.current = { input, key: crypto.randomUUID() }
         const result = await api<{ id: string }>(base, body, command.current.key)
@@ -398,7 +583,7 @@ function Setup(props: Create | Supplement) {
       <h2 ref={top}>{cycle ? '补充测试' : '新建测试周期'}</h2>
       <button type="button" onClick={props.onCancel}>取消</button>
     </div>
-    {plan ? <VerifyPlan target={target} supplement={!!cycle}
+    {plan ? <VerifyPlan target={target} cycle={cycle}
       plan={[...(cycle?.cases ?? []), ...plan.map((item, i) => ({ ...drafts[i].item, ...item }))]}
       busy={busy} submit={submit} edit={() => { review(undefined); warn('') }} /> : <>
       {cycle ? <section className="csBlock">

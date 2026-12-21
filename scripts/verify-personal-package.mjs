@@ -22,6 +22,10 @@ for (const name of ['deepagents', 'langchain-openai', 'langgraph-checkpoint-sqli
 }
 assert.ok(existsSync(resolve(internal, 'sqlite_vec', mac ? 'vec0.dylib' : 'vec0.dll')), 'Missing sqlite-vec')
 
+const driver = resolve(internal, 'playwright', 'driver')
+assert.ok(existsSync(resolve(driver, mac ? 'node' : 'node.exe')), 'Missing Playwright driver')
+assert.ok(existsSync(resolve(driver, 'package', 'cli.js')), 'Missing Playwright CLI')
+
 const home = mkdtempSync(resolve('output/personal/offline-'))
 const portFile = resolve(home, 'running.port')
 const env = {

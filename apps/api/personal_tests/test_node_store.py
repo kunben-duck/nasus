@@ -50,7 +50,7 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
             db.execute("PRAGMA user_version=6")
         upgraded = Workspace(self.home)
         with upgraded.transaction(write=True) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 9)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 10)
             self.assertEqual(node_store.events(db, "a"), [])
             self.emit(db, "first")
         with Workspace(self.home).transaction() as db:
