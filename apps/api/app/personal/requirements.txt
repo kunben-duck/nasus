@@ -259,6 +259,7 @@ tiktoken==0.14.0
     # via langchain-openai
 truststore==0.10.5 ; sys_platform != 'emscripten'
     # via
+    #   -r apps/api/app/personal/requirements.in
     #   anthropic
     #   httpcore2
     #   httpx2

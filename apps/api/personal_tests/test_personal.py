@@ -1,5 +1,6 @@
 """Python 3.12 personal runtime regressions, independent of the team pytest environment."""
 import json
+import socket
 import sqlite3
 import tempfile
 import unittest
@@ -9,6 +10,7 @@ from pathlib import Path
 from threading import Event
 from unittest.mock import patch
 
+import httpx
 from fastapi.testclient import TestClient
 
 from apps.api.app.personal import provider
@@ -28,6 +30,50 @@ MODEL = "https://example.com/v1"
 
 def reply(body):
     return provider.Reply(json.dumps(body), {"total_tokens": 10}, "external")
+
+
+class ModelApiTests(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.workspace = Workspace(self.home)
+        origin = "http://127.0.0.1:17658"
+        app = create_app(self.workspace, Path("output/personal/portal"), origin)
+        self.client = self.enterContext(TestClient(app, base_url=origin))
+        token = self.client.get("/").text.split('name="personal-session" content="')[1].split('"')[0]
+        self.client.headers.update({"X-Personal-Session": token})
+        self.model = dict(name="内网模型", model="chat", url="https://gateway.invalid:8443/v1", api_key="test-secret")
+        self.dns = self.enterContext(patch.object(socket, "getaddrinfo", return_value=[
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.1.2.3", 8443))]))
+        self.send = self.enterContext(patch.object(httpx.HTTPTransport, "handle_request"))
+        self.save = self.enterContext(patch.object(provider, "save_key"))
+
+    def test_add_intranet_gateway_and_reopen(self):
+        self.send.return_value = httpx.Response(200, json={"choices": [{"message": {"content": '{"ok":true}'}}]})
+        result = self.client.post("/local/v1/models", json=self.model)
+        self.assertEqual(result.status_code, 201)
+        self.send.assert_called_once()
+        self.save.assert_called_once_with(result.json()["id"], "test-secret")
+        overview = Workspace(self.home).overview()
+        self.assertEqual(overview["models"][0]["url"], self.model["url"])
+        self.assertEqual(overview["models"][0]["active"], 1)
+        self.assertNotIn("test-secret", result.text + str(overview))
+
+    def test_invalid_fields_are_identified_without_reflecting_input(self):
+        for changes, expected in (
+            ({"name": " "}, "显示名称"), ({"model": "a" * 161}, "模型名称"),
+            ({"api_key": "test-secret" * 210}, "API Key"), ({"url": "https://example.com/" + "a" * 500}, "500"),
+            ({"url": "http://gateway.invalid/v1"}, "HTTPS"),
+            ({"url": "https://gateway.invalid/v1?key=test-secret"}, "查询参数"),
+            ({"url": "https://127.0.0.1/v1"}, "回环"), ({"test-secret": "x"}, "格式"),
+        ):
+            with self.subTest(field=expected):
+                response = self.client.post("/local/v1/models", json=self.model | changes)
+                self.assertEqual(response.status_code, 422)
+                self.assertIn(expected, response.json()["message"])
+                self.assertNotIn("test-secret", response.text)
+        self.dns.assert_not_called()
+        self.send.assert_not_called()
+        self.save.assert_not_called()
 
 
 class PersonalTests(unittest.TestCase):

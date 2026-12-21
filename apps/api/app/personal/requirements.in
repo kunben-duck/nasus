@@ -1,6 +1,7 @@
 fastapi==0.168.3
 uvicorn==0.58.0
 httpx==0.29.0
+truststore==0.10.5 ; sys_platform != 'emscripten'
 keyring==25.7.0
 pystray==0.19.5
 platformdirs==4.16.0

@@ -35,6 +35,23 @@ class SaveCase(Contract):
 CommandKey = Annotated[str, Header(alias="Idempotency-Key", min_length=8, max_length=100)]
 
 
+def _model_validation_message(exc: RequestValidationError) -> str:
+    # Never return submitted values, unknown field names or raw parser messages.
+    fields = {
+        "name": "显示名称不能为空，最多 100 个字符。",
+        "url": "模型地址不能为空，最多 500 个字符。",
+        "model": "模型名称不能为空，最多 160 个字符。",
+        "api_key": "API Key 不能为空，最多 2048 个字符。",
+    }
+    for error in exc.errors():
+        location = error.get("loc", ())
+        if len(location) == 2 and location[0] == "body" and location[1] in fields:
+            if location[1] == "url" and error["type"] == "model_url":
+                return error["msg"]  # Fixed messages defined by ModelConfig.
+            return fields[location[1]]
+    return "模型配置格式有误，请检查字段并重新提交。"
+
+
 def create_app(workspace: Workspace, web: Path, origin: str):
     flow = Workflow(workspace)
     code = CodeService(workspace)
@@ -85,7 +102,8 @@ def create_app(workspace: Workspace, web: Path, origin: str):
 
     @app.exception_handler(RequestValidationError)
     async def invalid(request, exc):
-        # In particular, do not echo the submitted API key in a 422 response.
+        if request.method == "POST" and request.url.path == "/local/v1/models":
+            return JSONResponse({"message": _model_validation_message(exc)}, 422)
         return JSONResponse({"message": "请检查必填项、内容长度和外部 HTTPS 模型地址。"}, 422)
 
     @app.exception_handler(Conflict)

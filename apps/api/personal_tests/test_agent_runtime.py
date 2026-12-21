@@ -192,10 +192,14 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual(history[i + 1]["tool_call_id"], tool_call["id"])
 
     def test_probe_requires_one_complete_native_round_trip(self):
+        self.dns.return_value = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.1.2.3", 443))]
         self.queue.extend([call("check_receipt"), lambda body: body["messages"][-1]["content"]])
         result = agent_runtime.probe(self.models["controller"], "test")
         self.assertTrue(result["tools"])
         self.assertEqual(len(self.sent), 2)
+        for request, _, _ in self.sent:
+            self.assertEqual(request.url.host, "10.1.2.3")
+            self.assertEqual(request.extensions["sni_hostname"], "model.invalid")
         self.assertEqual(names(self.sent[0][1]), {"check_receipt"})
         history = self.sent[1][1]["messages"]
         self.assertEqual([m["role"] for m in history], ["user", "assistant", "tool"])

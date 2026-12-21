@@ -1,63 +1,27 @@
 """Synchronous, metered Chat Completions for the personal agents."""
 from __future__ import annotations
 
-import ipaddress
 import json
 import secrets
-import socket
-from contextlib import closing, nullcontext
+from contextlib import nullcontext
 from typing import Callable
 
-import httpx
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, convert_to_openai_messages
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from pydantic import PrivateAttr
 
-from .provider import ModelConfig, ModelError
+from .provider import ModelConfig, ModelError, post_chat
 
 
 class _InvalidResponse(ModelError):
     pass
 
 
-def _prepare(url: httpx.URL, key: str, body: dict) -> httpx.Request:
-    try:
-        host = url.raw_host.decode("ascii")
-        addresses = socket.getaddrinfo(host, url.port or 443, type=socket.SOCK_STREAM)
-        if not addresses or any(not ipaddress.ip_address(a[4][0]).is_global for a in addresses):
-            raise ModelError("模型地址必须指向外部 HTTPS 服务。")
-        # Pin this connection to a validated address without changing Host or TLS identity.
-        request = httpx.Request(
-            "POST", url, json=body, headers={"Authorization": "Bearer " + key},
-            extensions={"timeout": httpx.Timeout(120, connect=12).as_dict(), "sni_hostname": host},
-        )
-        request.url = url.copy_with(host=addresses[0][4][0])
-        return request
-    except OSError:
-        raise ModelError("无法解析模型地址，请检查网络或 URL。") from None
-    except (ValueError, TypeError, httpx.InvalidURL):
-        raise ModelError("请检查模型地址、密钥和请求格式。") from None
-
-
-def _send(transport, request):
-    try:
-        with closing(transport.handle_request(request)) as response:
-            if response.status_code != 200:
-                raise ModelError(f"模型请求失败（HTTP {response.status_code}），请检查地址、模型名、密钥和余额。")
-            response.read()
-            return response.json()
-    except (httpx.ConnectError, httpx.ConnectTimeout):
-        raise ModelError("无法连接外部模型，请检查网络、URL 和证书。") from None
-    except (httpx.HTTPError, OSError, ValueError):
-        raise ModelError("未收到有效响应，结果未知，可能已计费。不会自动重发。", unknown=True) from None
-
-
 def _complete(config: ModelConfig, key: str, body: dict, role: str | None = None,
               meter: Callable | None = None) -> AIMessage:
-    base = ModelConfig.external_https(config.url)
-    url = httpx.URL(base if base.endswith("/chat/completions") else base + "/chat/completions")
+    url = config.chat_url()
     body["model"] = config.model
     if url.host == "api.deepseek.com":
         body["thinking"] = {"type": "disabled"}
@@ -65,10 +29,7 @@ def _complete(config: ModelConfig, key: str, body: dict, role: str | None = None
         if settle is not None and isinstance(getattr(settle, "replay", None), dict):
             data = settle.replay
         else:
-            request = _prepare(url, key, body)
-            # Single transport exchange: no redirect handling, SDK retries or URL access log.
-            with httpx.HTTPTransport(trust_env=False, retries=0) as transport:
-                data = _send(transport, request)
+            data = post_chat(url, key, body)
             if not isinstance(data, dict):
                 raise ModelError("模型返回格式无效，结果未知，可能已计费。", unknown=True)
             usage = data.get("usage")

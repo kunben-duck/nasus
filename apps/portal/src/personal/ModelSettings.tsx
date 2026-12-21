@@ -72,7 +72,7 @@ export function ModelSettings({ models, config, saved, roleError, reloadRoles, r
       <label>外部模型 URL<input name="url" type="url" placeholder="https://api.example.com/v1" required /></label>
       <label>模型名称<input name="model" required /></label>
       <label>API Key<input name="api_key" autoComplete="new-password" type="password" required /></label>
-      <p className="muted">支持 OpenAI 兼容的 HTTPS 接口。连接测试成功后，密钥存入系统凭据库。本次运行期间，同一模型无需重复授权。</p>
+      <p className="muted">支持公网和公司内网的 OpenAI 兼容 HTTPS 接口。可填基础地址或以 /chat/completions 结尾的完整地址。请将密钥单独填入 API Key。连接测试成功后，密钥存入系统凭据库。</p>
       <footer>
         <button type="button" disabled={busy} onClick={() => { setAdding(false); setError('') }}>返回</button>
         <button className="primary" disabled={busy}>{busy ? '正在测试…' : '测试并保存'}</button>

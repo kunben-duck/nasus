@@ -40,10 +40,9 @@ class DeliveryTests(unittest.TestCase):
         self.queue = []
         self.sent = []
         self.read_key = self.enterContext(patch.object(provider, "read_key", return_value="offline"))
-        self.enterContext(patch("apps.api.app.personal.agent_model._prepare", side_effect=lambda url, key, body: body))
-        self.enterContext(patch("apps.api.app.personal.agent_model._send", side_effect=self.serve))
+        self.enterContext(patch("apps.api.app.personal.agent_model.post_chat", side_effect=self.serve))
 
-    def serve(self, transport, body):
+    def serve(self, url, key, body):
         self.sent.append(body["model"])
         answer = self.queue.pop(0)
         if isinstance(answer, Exception):
