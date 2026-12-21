@@ -14,6 +14,8 @@ from pydantic import PrivateAttr
 
 from .provider import ModelConfig, ModelError, post_chat
 
+_PROBE_MAX_TOKENS = 1024
+
 
 class _InvalidResponse(ModelError):
     pass
@@ -47,6 +49,8 @@ def _complete(config: ModelConfig, key: str, body: dict, role: str | None = None
 def _parse_message(data: dict) -> AIMessage:
     try:
         choice = data["choices"][0]
+        if choice.get("finish_reason") == "length":
+            raise _InvalidResponse("模型输出被截断，请检查模型和网关的输出限制。")
         if choice.get("finish_reason") not in ("stop", "tool_calls", None):
             raise ValueError
         message = choice["message"]
@@ -75,32 +79,44 @@ def _parse_message(data: dict) -> AIMessage:
 
 def probe(config: ModelConfig, key: str) -> dict:
     """One native call/result exchange, without workspace tools or conversation state."""
-    unavailable = {"tools": False, "message": "模型未完成原生工具调用往返。"}
+    stage = "第一轮"
+
+    def unavailable(reason: str) -> dict:
+        return {"tools": False, "message": f"{stage}失败，{reason}"}
+
     function = {"name": "check_receipt", "description": "获取本次测试回执。",
                 "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}
     messages = [{"role": "user", "content": "调用 check_receipt 一次，然后只返回收到的回执原文。"}]
-    body = {"messages": messages, "max_tokens": 128,
-            "tools": [{"type": "function", "function": function}]}
     try:
-        first = _complete(config, key, body)
+        first = _complete(config, key, {
+            "messages": messages, "max_tokens": _PROBE_MAX_TOKENS,
+            "tools": [{"type": "function", "function": function}],
+        })
+        if not first.tool_calls:
+            return unavailable("未收到原生工具调用，请确认模型和网关支持 tool_calls。")
         if len(first.tool_calls) != 1:
-            return unavailable
+            return unavailable("模型请求了多个工具调用，应只调用一次 check_receipt。")
         call = first.tool_calls[0]
         if call["name"] != function["name"] or call["args"]:
-            return unavailable
+            return unavailable("工具名称或参数不符，应无参数调用 check_receipt。")
+
+        stage = "第二轮"
         receipt = secrets.token_hex(8)
-        messages.extend(convert_to_openai_messages([first]))
-        messages.append({"role": "tool", "tool_call_id": call["id"], "content": receipt})
-        last = _complete(config, key, body)
-        if last.tool_calls or last.content.strip() != receipt:
-            return unavailable
+        # Keep the call/result history without offering tools again.
+        history = [*messages, *convert_to_openai_messages([first]),
+                   {"role": "tool", "tool_call_id": call["id"], "content": receipt}]
+        last = _complete(config, key, {"messages": history, "max_tokens": _PROBE_MAX_TOKENS})
+        if last.tool_calls:
+            return unavailable("模型再次请求调用工具，应直接返回回执。")
+        if receipt not in last.content:
+            return unavailable("模型的最终回答未包含本次完整回执，请检查工具结果是否传递给模型。")
         return {"tools": True, "message": "原生工具调用往返验证通过。"}
-    except _InvalidResponse:
-        return unavailable
-    except ModelError:
-        raise
+    except _InvalidResponse as exc:
+        return unavailable(str(exc))
+    except ModelError as exc:
+        raise ModelError(f"工具调用测试{stage}失败，{exc}", unknown=exc.unknown) from None
     except Exception:
-        raise ModelError("无法验证模型的工具调用能力。") from None
+        raise ModelError(f"工具调用测试{stage}失败，无法验证模型的工具调用能力。") from None
 
 
 class PersonalChatModel(BaseChatModel):

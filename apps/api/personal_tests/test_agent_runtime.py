@@ -197,19 +197,95 @@ class RuntimeTests(unittest.TestCase):
         result = agent_runtime.probe(self.models["controller"], "test")
         self.assertTrue(result["tools"])
         self.assertEqual(len(self.sent), 2)
-        for request, _, _ in self.sent:
+        for request, body, _ in self.sent:
+            self.assertEqual(body["max_tokens"], 1024)
             self.assertEqual(request.url.host, "10.1.2.3")
             self.assertEqual(request.extensions["sni_hostname"], "model.invalid")
         self.assertEqual(names(self.sent[0][1]), {"check_receipt"})
+        self.assertNotIn("tools", self.sent[1][1])
+        self.assertNotIn("tool_choice", self.sent[1][1])
         history = self.sent[1][1]["messages"]
         self.assertEqual([m["role"] for m in history], ["user", "assistant", "tool"])
+        self.assertEqual(history[1]["tool_calls"][0]["function"]["name"], "check_receipt")
         self.assertEqual(history[-1]["tool_call_id"], "call-check_receipt")
         self.assertNotIn(history[-1]["content"], str(self.sent[0][1]))
         self.assertFalse(self.path.exists())
-        self.queue.extend(["pretend", call("check_receipt"), "pretend"])
-        for _ in range(2):
-            self.assertFalse(agent_runtime.probe(self.models["controller"], "test")["tools"])
-        self.assertEqual(len(self.sent), 5)
+
+    def test_probe_rejects_missing_duplicate_wrong_or_malformed_calls_before_round_two(self):
+        twice = call("check_receipt")
+        twice["tool_calls"].append({**twice["tool_calls"][0], "id": "another"})
+        malformed = call("check_receipt")
+        malformed["tool_calls"][0]["function"]["arguments"] = "private-args"
+        for first in ("private-text", twice, call("private-function"), call("check_receipt", extra=1), malformed):
+            with self.subTest(first=first):
+                self.sent.clear()
+                self.queue.append(first)
+                result = agent_runtime.probe(self.models["controller"], "test")
+                self.assertFalse(result["tools"])
+                self.assertIn("第一轮", result["message"])
+                self.assertNotIn("private-", result["message"])
+                self.assertEqual(len(self.sent), 1)
+
+    def test_probe_rejects_wrong_or_partial_receipt_and_further_calls(self):
+        def repeated(body):
+            return {**call("check_receipt"), "content": body["messages"][-1]["content"]}
+
+        for reply in ("private-wrong", lambda body: body["messages"][-1]["content"][:-1], repeated,
+                      {"role": "user", "content": "private-malformed"}):
+            with self.subTest(reply=reply):
+                self.sent.clear()
+                self.queue.extend([call("check_receipt"), reply])
+                result = agent_runtime.probe(self.models["controller"], "test")
+                self.assertFalse(result["tools"])
+                self.assertIn("第二轮", result["message"])
+                self.assertNotIn("private-", result["message"])
+                self.assertNotIn(self.sent[1][1]["messages"][-1]["content"], result["message"])
+                self.assertEqual(len(self.sent), 2)
+
+    def test_probe_accepts_formatted_receipt_split_across_sse_events(self):
+        def stream(deltas, reason):
+            frames = [{"choices": [{"delta": delta}]} for delta in deltas]
+            frames.append({"choices": [{"delta": {}, "finish_reason": reason}]})
+            text = "".join("data: " + json.dumps(frame) + "\n\n" for frame in frames)
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, text=text + "data: [DONE]\n\n")
+
+        receipt = "0123456789abcdef"
+        first = call("check_receipt")
+        first["tool_calls"][0]["index"] = 0
+        self.queue.extend([
+            stream([first], "tool_calls"),
+            stream([{"content": "回执为 **" + receipt[:8]}, {"content": receipt[8:] + "**。"}], "stop"),
+        ])
+        with patch.object(agent_model.secrets, "token_hex", return_value=receipt):
+            result = agent_runtime.probe(self.models["controller"], "test")
+        self.assertTrue(result["tools"])
+        self.assertNotIn(receipt, result["message"])
+        self.assertEqual(len(self.sent), 2)
+
+    def test_probe_reports_which_round_was_truncated(self):
+        for number, stage in enumerate(("第一轮", "第二轮"), start=1):
+            with self.subTest(stage=stage):
+                self.sent.clear()
+                if number == 2:
+                    self.queue.append(call("check_receipt"))
+                self.queue.append(httpx.Response(200, json={"choices": [{
+                    "message": {"role": "assistant", "content": "private-output"}, "finish_reason": "length",
+                }]}))
+                result = agent_runtime.probe(self.models["controller"], "test")
+                self.assertFalse(result["tools"])
+                self.assertIn(stage, result["message"])
+                self.assertIn("截断", result["message"])
+                self.assertNotIn("private-output", result["message"])
+                self.assertEqual(len(self.sent), number)
+
+    def test_probe_timeout_preserves_uncertainty_without_retrying_or_echoing_the_receipt(self):
+        self.queue.extend([call("check_receipt"), httpx.ReadTimeout("private-error")])
+        with self.assertRaisesRegex(provider.ModelError, "第二轮") as error:
+            agent_runtime.probe(self.models["controller"], "test")
+        self.assertTrue(error.exception.unknown)
+        self.assertEqual(len(self.sent), 2)
+        self.assertNotIn("private-error", str(error.exception))
+        self.assertNotIn(self.sent[1][1]["messages"][-1]["content"], str(error.exception))
 
     def test_saved_http_gateway_preserves_protocol_for_both_tool_calls(self):
         config = provider.ModelConfig(name="gateway", model="chat", url="http://gateway.invalid/v1")
