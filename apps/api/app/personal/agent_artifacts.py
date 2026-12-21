@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import Field
 
-from . import case_quality, project_context, requirement_coverage
+from . import case_output, case_quality, project_context, requirement_coverage
 from .design import Case, Contract, Requirement, Text
 from .storage import Conflict, encode, insert_case, new_id, one, transition
 
@@ -109,6 +109,8 @@ def put(db, task, kind, **body):
     identifier = new_id()
     db.execute("INSERT INTO agent_items VALUES(?,?,?,?,?)",
                (identifier, task["id"], task["turn_id"], kind, encode(body)))
+    if kind in ("drafts", "reuse"):
+        case_output.created(db, task, identifier, kind, body)
     return identifier
 
 
@@ -264,6 +266,7 @@ def decide(db, task, cmd, turn):
         else:
             item["status"] = "rejected"
         update(db, tid, cmd.target, item)
+        case_output.decided(db, tid, origin, cmd.target, item, action, LABELS[action])
         return
     if task["status"] not in ("ready", "stopped", "failed"):
         raise Conflict("请先处理上轮暂停原因。")

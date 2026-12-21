@@ -62,6 +62,17 @@ class NodeOutputTests(unittest.TestCase):
         self.assertEqual(result["status"], "ready", (result["error"], assignments))
         self.assertEqual(self.send.call_count, 3)
         self.assertEqual(len(set(assignments)), 2)
+        rows = self.rows()
+        join, = [e for e in rows if e["kind"] == "activity.dependencies" and e["role"] == "reviewer"]
+        branches = {e["activity_id"] for e in rows if e["role"] == "analyst"}
+        self.assertEqual(set(json.loads(join["detail"])["requires"]), branches)
+        self.assertEqual([e["kind"] for e in rows if e["role"] == "reviewer" and e["kind"].startswith("activity.")],
+                         ["activity.pending", "activity.dependencies", "activity.started", "activity.completed"])
+        completed = [e["seq"] for e in rows if e["kind"] == "activity.completed" and e["role"] == "analyst"]
+        self.assertLess(join["seq"], min(completed))
+        started = next(e["seq"] for e in rows if e["kind"] == "activity.started" and e["role"] == "reviewer")
+        self.assertGreater(started, max(completed))
+        self.assertNotIn("review_", str(rows))
         for brief in assignments:
             self.assertIn("80 字标题", brief)
             self.assertIn("project A", brief)

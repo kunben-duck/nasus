@@ -42,9 +42,9 @@ def finish_open(db, task_id, run_id, kind, text):
         FROM agent_output
         WHERE seq IN (
             SELECT max(seq) FROM agent_output
-            WHERE task_id=? AND run_id=? AND kind GLOB 'activity.*'
+            WHERE task_id=? AND run_id=? AND kind GLOB 'activity.*' AND kind!='activity.dependencies'
             GROUP BY activity_id
-        ) AND kind='activity.started'
+        ) AND kind IN ('activity.started','activity.pending')
         ORDER BY seq DESC""", (kind, text, task_id, run_id))
 
 

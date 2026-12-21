@@ -50,7 +50,7 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
             db.execute("PRAGMA user_version=6")
         upgraded = Workspace(self.home)
         with upgraded.transaction(write=True) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 7)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 8)
             self.assertEqual(node_store.events(db, "a"), [])
             self.emit(db, "first")
         with Workspace(self.home).transaction() as db:
@@ -86,6 +86,31 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(client.get(path, params={"after": cursor}).status_code, 422)
         for limit in (0, 501):
             self.assertEqual(client.get("/local/v1/tasks/a/output", params={"limit": limit}).status_code, 422)
+
+    def test_stop_closes_scheduled_join_and_active_dependencies(self):
+        with self.ws.transaction(write=True) as db:
+            self.emit(db, "first")
+            self.emit(db, "first", "activity.dependencies", detail='{"requires":["other"]}')
+            self.emit(db, "join", "activity.pending")
+            self.emit(db, "join", "activity.dependencies", detail='{"requires":["first"]}')
+            node_store.finish_open(db, "a", "run", "activity.stopped", "已停止")
+            self.assertEqual([r["activity_id"] for r in node_store.events(db, "a")
+                              if r["kind"] == "activity.stopped"], ["join", "first"])
+
+    async def test_open_monitor_follows_late_edits_after_completion_until_disconnect(self):
+        request = AsyncMock()
+        request.is_disconnected.return_value = False
+        with self.ws.transaction(write=True) as db:
+            self.emit(db, "node", "activity.completed")
+        page = agent_api._output_page(self.ws, "a", 0)
+        self.assertTrue(page[1])
+        stream = agent_api._stream_output(self.ws, request, "a", 0, page, watch=True)
+        self.assertIn("activity.completed", await anext(stream))
+        with self.ws.transaction(write=True) as db:
+            self.emit(db, "review", "case.updated", text="已编辑")
+        self.assertIn("case.updated", await anext(stream))
+        request.is_disconnected.return_value = True
+        self.assertIsNone(await anext(stream, None))
 
     def test_sse_drains_multiple_pages_and_resumes_by_global_cursor(self):
         client = self.client()

@@ -1,0 +1,74 @@
+.dgView {
+  --dgOwner: color-mix(in srgb, var(--muted) 80%, var(--line));
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.dgBar, .dgLegend, .dgMeta { display: flex; align-items: center; gap: 8px }
+.dgBar {
+  padding: 10px 20px;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  font-size: 13px;
+  color: var(--muted);
+  background: var(--raised);
+  border-bottom: 1px solid var(--line);
+}
+.dgBar strong { color: var(--ink); font-size: 14px }
+.dgLegend::before { content: ''; width: 24px; border-top: 2px dashed var(--dgOwner) }
+.dgExplicit::before { border-top: 2px solid var(--blue) }
+.dgHint { margin-right: auto }
+.nodeMonitor .dgBar button { color: var(--blue); background: var(--selected); font-size: 13px; padding: 4px 10px }
+.nodeMonitor .dgBar .dgIssue, .dgCard[data-state="已阻塞"] .nmBadge { color: var(--warn); background: var(--nmWarnBg) }
+.dgViewport {
+  flex: 1;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: radial-gradient(var(--line) 1px,transparent 1px) 0 0 / 18px 18px;
+  padding-bottom: 12px;
+  scrollbar-width: thin;
+}
+.dgViewport:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px }
+.dgCanvas { position: relative; margin-inline: auto }
+.dgCanvas > svg { position: absolute; inset: 0; pointer-events: none }
+.dgCanvas svg > path { fill: none; stroke-width: 1.7; transition: opacity .15s }
+.dgCanvas svg > path.origin { stroke: var(--dgOwner); stroke-dasharray: 5 5 }
+.dgCanvas svg > path.required { stroke: var(--blue) }
+.dgCanvas marker.origin { fill: var(--dgOwner) }
+.dgCanvas marker.required { fill: var(--blue) }
+.nodeMonitor .dgCard {
+  --edge: var(--line);
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: space-between;
+  gap: 1px;
+  text-align: left;
+  border: 1px solid var(--edge);
+  border-radius: 13px;
+  box-shadow: 0 3px 10px #16264309;
+  padding: 12px 15px;
+  background: var(--raised);
+}
+.dgCard[data-state="进行中"] { --edge: color-mix(in srgb,var(--blue) 70%,var(--line)) }
+.dgCard:is([data-state="失败"],[data-state="已阻塞"],[data-state="结果未知"]) {
+  --edge: color-mix(in srgb,var(--warn) 65%,var(--line));
+}
+.dgCard:is([data-state="失败"],[data-state="已阻塞"],[data-state="结果未知"]) .dgAction { color: var(--warn) }
+.nodeMonitor .dgCard:is(:hover,:focus-visible) {
+  border-color: var(--blue);
+  box-shadow: 0 0 0 3px var(--selected);
+  background: var(--raised);
+}
+.dgCard > strong, .dgAction, .dgRelation { overflow: hidden; text-overflow: ellipsis }
+.dgCard > strong { font-size: 15px }
+.dgAction { font-size: 13px; color: var(--muted) }
+.dgRelation { font-size: 12px; color: var(--blue) }
+.dgMeta { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums }
+.dgMeta i { margin-left: auto; color: var(--blue); font-size: 16px }
+@media(max-width: 770px) {
+  .dgBar { padding: 7px 10px; gap: 6px 12px }
+  .dgHint { display: none }
+}

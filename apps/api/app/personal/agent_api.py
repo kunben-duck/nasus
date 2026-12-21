@@ -26,14 +26,14 @@ def _output_page(ws, identifier, after, limit=200):
     return rows, status not in ("queued", "running") and len(rows) < limit
 
 
-async def _stream_output(ws, request, identifier, after, page):
+async def _stream_output(ws, request, identifier, after, page, watch=False):
     heartbeat = monotonic() + _HEARTBEAT_SECONDS
     while not await request.is_disconnected():
         rows, done = page
         for row in rows:
             after = row["seq"]
             yield f"id: {after}\ndata: {encode(row)}\n\n"
-        if done:
+        if done and not watch:
             yield "event: end\ndata: {}\n\n"
             return
         if rows:
@@ -46,7 +46,7 @@ async def _stream_output(ws, request, identifier, after, page):
         try:
             page = await run_in_threadpool(_output_page, ws, identifier, after)
         except Conflict:  # Task deleted after the stream was opened.
-            page = [], True
+            page, watch = ([], True), False
 
 
 def router(service: AgentService):
@@ -112,10 +112,12 @@ def router(service: AgentService):
         return _output_page(ws, identifier, after, limit)[0]
 
     @api.get("/tasks/{identifier}/output/stream")
-    def stream(identifier: str, request: Request, after: Cursor = 0):
+    def stream(identifier: str, request: Request, after: Cursor = 0, watch: bool = False):
         # Resolve missing tasks before sending SSE response headers.
         page = _output_page(ws, identifier, after)
-        return StreamingResponse(_stream_output(ws, request, identifier, after, page),
+        # A monitor can stay open after the model returns: a user may now
+        # collect browser evidence or edit a draft without another model call.
+        return StreamingResponse(_stream_output(ws, request, identifier, after, page, watch),
                                  media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
 
     @api.post("/tasks/{identifier}/messages", status_code=202)

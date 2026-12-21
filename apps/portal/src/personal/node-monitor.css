@@ -7,7 +7,7 @@ dialog.nodeMonitor {
   width:min(1480px,97vw); height:min(1100px,96dvh); max-width:100vw; max-height:100dvh;
   padding:0; overflow:hidden; background:var(--panel); font-size:14px;
 }
-.nodeMonitor[open] { display:grid; grid-template-rows:auto minmax(0,1fr) auto }
+.nodeMonitor[open] { display:grid; grid-template-rows:auto auto minmax(0,1fr) auto }
 .nodeMonitor button { padding:7px 12px; border-radius:9px; white-space:nowrap }
 .nodeMonitor button:focus-visible { outline-offset:-2px }
 .nmHeading,.nmControls,.nmControls > div,.nmTail,.nmPlayback,.nmTimeline,.nmRailTitle,.nmPaneTitle,.nmListLabel,.nmCaption {
@@ -146,4 +146,20 @@ dialog.nodeMonitor {
   .nmWorkspace { overflow-y:auto }
   .nmPanes { min-height:230px }
   .nmPanes[data-split=true] { min-height:450px }
+}
+
+.nodeMonitor > .nmEmpty { grid-row:2 / -1; align-self:center }
+.nmViews { display:flex; overflow-x:auto; min-width:0; align-items:center; gap:6px;
+  padding:0 17px; background:var(--raised); border-bottom:1px solid var(--line); scrollbar-width:thin }
+.nodeMonitor .nmViews button { border-radius:0; background:none; color:var(--muted); gap:6px;
+  padding:10px 13px; flex:none; border-bottom:2px solid transparent }
+.nodeMonitor .nmViews button[aria-pressed=true] { color:var(--blue); border-color:currentColor; font-weight:600 }
+.nodeMonitor .nmViews button span { background:var(--fill); padding:1px 6px; border-radius:8px;
+  font-size:12px; font-variant-numeric:tabular-nums }
+.nodeMonitor .nmViews button[aria-pressed=true] span { background:var(--selected) }
+.nodeMonitor .nmJump { background:none; color:var(--accent); font-size:13px; padding:5px 0 0 }
+@media(max-width:700px) {
+  .nmViews { gap:3px; padding:0 7px }
+  .nodeMonitor .nmViews button { font-size:13px; padding:7px 6px; gap:2px }
+  .nodeMonitor .nmViews button span { padding:0 3px; font-size:11px }
 }

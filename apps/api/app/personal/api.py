@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 from starlette.concurrency import run_in_threadpool
 
+from . import browser_preview
 from .design import Case, Contract
 from .documents import MAX_BYTES, preview
 from .exports import MIME, export
@@ -74,7 +75,8 @@ def create_app(workspace: Workspace, web: Path, origin: str):
         if agent_enabled:
             agents.start()
         try:
-            yield
+            async with browser_preview.lifecycle(workspace):
+                yield
         finally:
             if agent_enabled:
                 agents.close()
@@ -85,6 +87,7 @@ def create_app(workspace: Workspace, web: Path, origin: str):
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.include_router(code_router(code))
     app.include_router(agent_router(agents))
+    app.include_router(browser_preview.router(workspace))
 
     @app.middleware("http")
     async def guard(request: Request, call_next):
@@ -103,7 +106,8 @@ def create_app(workspace: Workspace, web: Path, origin: str):
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+            "default-src 'self'; img-src 'self' blob:; media-src 'self' blob:; "
+            "object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
         )
         return response
 

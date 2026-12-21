@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+from contextlib import nullcontext
 from pathlib import Path
 from time import monotonic
 from typing import Callable
@@ -89,6 +90,13 @@ _REVIEWS = {
 }
 
 
+def _assignment(call):
+    if call["name"] == "task":
+        job = call["args"].get("description")
+        return "analyst", next((k for k, v in _REVIEWS.items() if v == job), "只读分析")
+    return "tool", _TOOLS.get(call["name"], "只读查询")
+
+
 def _tool_summary(name, result):
     # Only counts from known tools are eligible. Never serialize arguments,
     # evidence, transcript contents, filesystem paths or provider diagnostics.
@@ -116,12 +124,26 @@ class _ToolPolicy(AgentMiddleware):
         self.review_context = review_context
 
     def wrap_model_call(self, request, handler):
-        with node_output.message() as output:
+        # Only the most recent batch of tool replies feeds this graph step.
+        # Resolve local identities from the invoking node, not order of completion.
+        replies = []
+        if self.controller:
+            for item in reversed(request.messages):
+                if not isinstance(item, ToolMessage):
+                    break
+                replies.append(item.tool_call_id)
+        requires = node_output.call_dependencies(replies)
+        join = (node_output.activity("reviewer", "汇总并行结果" if len(requires) > 1 else "核对工具结果",
+                                     requires=requires) if requires else nullcontext())
+        with join as merged, node_output.message() as output:
             response = self._checked_model_call(request, handler)
             if output:
                 message = response if isinstance(response, AIMessage) else response.result[-1]
                 output.complete(message.text if not message.tool_calls else "")
-            return response
+        if self.controller and output and message.tool_calls:
+            node_output.plan_calls([(call["id"], *_assignment(call)) for call in message.tool_calls],
+                                   merged.identifier if merged else None)
+        return response
 
     def _checked_model_call(self, request, handler):
         last = request.messages[-1]
@@ -192,17 +214,15 @@ class _ToolPolicy(AgentMiddleware):
         name = request.tool_call["name"]
         if name not in self.allowed:
             raise ModelError("无法使用未授权的工具。")
+        _, label = _assignment(request.tool_call)
         if name == "task":
-            job = request.tool_call["args"].get("description")
-            label = next((k for k, v in _REVIEWS.items() if v == job), "只读分析")
             self.emit("delegate", "委派只读分析员" if label == "只读分析" else "开始核查" + label)
-            with node_output.activity("analyst", label) as activity:
+            with node_output.activity("analyst", label, call_id=request.tool_call.get("id")) as activity:
                 result = handler(request)
                 if isinstance(result, ToolMessage) and result.status == "error":
                     activity.failed("分析未完成")
                 return result
-        label = _TOOLS.get(name, "只读查询")
-        with node_output.activity("tool", label) as activity:
+        with node_output.activity("tool", label, call_id=request.tool_call.get("id")) as activity:
             if name in ("draft_requirement", "design_tests", "answer_question", "analyze_changes", "supplement_tests"):
                 self.emit("tool", "nasus 调用 " + name)
             else:

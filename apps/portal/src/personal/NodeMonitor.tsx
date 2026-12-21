@@ -1,9 +1,18 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { OutputEvent } from './nodeOutput'
+import { BrowserPreview } from './BrowserPreview'
+import { CaseArtifacts } from './CaseArtifacts'
+import { DependencyGraph } from './DependencyGraph'
 import './node-monitor.css'
 
-type Props = { events: OutputEvent[]; connection: string; currentTurn: string; onClose: () => void }
+const views = { output: '节点输出', graph: '依赖图', cases: '用例表', scripts: '脚本差异', browser: '浏览器' } as const
+type View = keyof typeof views
+const artifacts: Record<string, View> = {
+  'case.updated': 'cases', 'script.updated': 'scripts', 'browser.frame': 'browser', 'activity.dependencies': 'graph',
+}
+
+type Props = { events: OutputEvent[]; canStart: boolean; connection: string; currentTurn: string; onClose: () => void }
 type Run = { key: string; turn: number; attempt: number; events: OutputEvent[] }
 type Entry = Pick<OutputEvent, 'seq' | 'created_at' | 'kind' | 'text' | 'detail'> & { updates: number }
 type Activity = { id: string; number: number; first: OutputEvent; entries: Entry[]; status: string }
@@ -11,16 +20,18 @@ type Reading = { top: number; seen: number }
 const categories = ['全部', '正文', '工具', '产物', '异常']
 const statuses: Record<string, string> = {
   'activity.completed': '已完成', 'activity.failed': '失败', 'activity.stopped': '已停止',
-  'activity.unknown': '结果未知', 'activity.waiting': '等待中', 'activity.started': '进行中',
+  'activity.unknown': '结果未知', 'activity.waiting': '等待中', 'activity.started': '进行中', 'activity.blocked': '已阻塞', 'activity.pending': '待开始',
 }
 const names: Record<string, string> = {
   'activity.started': '开始', 'activity.completed': '结束', 'activity.failed': '失败',
   'activity.stopped': '已停止', 'activity.unknown': '结果未知', 'activity.waiting': '等待中',
   'tool.started': '调用工具', 'tool.completed': '工具结果', 'tool.failed': '工具失败',
+  'activity.dependencies': '前置依赖', 'case.updated': '用例变更', 'script.updated': '候选脚本',
+  'browser.frame': '浏览器记录', 'activity.pending': '待开始', 'activity.blocked': '已阻塞',
   'artifact.updated': '产物更新', 'output.delta': '生成中', 'output.completed': '正文',
 }
 const roles: Record<string, string> = {
-  controller: '主控', analyst: '分析员', generator: '用例生成', tool: '工具', task: '任务',
+  script: '脚本开发', reviewer: '结果复核', browser: '浏览器', controller: '主控', analyst: '分析员', generator: '用例生成', tool: '工具', task: '任务',
 }
 const format = new Intl.DateTimeFormat('zh-CN', { hour12: false, timeStyle: 'medium' })
 function timestamp(raw: string) {
@@ -34,7 +45,7 @@ function category(kind: string) {
   if (kind.endsWith('.failed') || kind.endsWith('.unknown') || kind === 'error') return '异常'
   if (kind.startsWith('output.')) return '正文'
   if (kind.startsWith('tool.')) return '工具'
-  if (kind.startsWith('artifact.')) return '产物'
+  if (kind.startsWith('artifact.') || (artifacts[kind] && kind !== 'activity.dependencies')) return '产物'
   return '进度'
 }
 
@@ -98,7 +109,8 @@ function activitiesAt(events: OutputEvent[], count: number) {
   return nodes
 }
 
-function OutputLog({ node, filter, history, memory, replay }: {
+function OutputLog({ node, filter, history, memory, replay, show }: {
+  show: (view: View) => void
   node: Activity; filter: string; history: Map<string, Reading>; memory: string; replay: boolean
 }) {
   const box = useRef<HTMLDivElement>(null)
@@ -148,7 +160,9 @@ function OutputLog({ node, filter, history, memory, replay }: {
         </div>
         {!!row.text && <div className="nmBody" data-writing={!replay && row.kind === 'output.delta'
           && node.status === '进行中'}>{row.text}</div>}
-        {!!row.detail && <details onToggle={event => {
+        {artifacts[row.kind] && <button className="nmJump" type="button" onClick={() => show(artifacts[row.kind])}>
+          查看{views[artifacts[row.kind]]}</button>}
+        {!!row.detail && !artifacts[row.kind] && node.first.role !== 'browser' && <details onToggle={event => {
           if (event.currentTarget.open && box.current) pause(box.current.scrollTop)
         }}>
           <summary>查看详情</summary>
@@ -169,10 +183,12 @@ function NodeBadge({ node }: { node: Activity }) {
   return <span className="nmBadge" data-state={node.status}>{node.status}</span>
 }
 
-function NodeView({ events, count, replay }: { events: OutputEvent[]; count: number; replay: boolean }) {
+function NodeView({ events, count, replay, selected, show }: {
+  events: OutputEvent[]; count: number; replay: boolean; selected?: string; show: (view: View) => void
+}) {
   const nodes = useMemo(() => activitiesAt(events, count), [events, count])
   const list = [...nodes.values()]
-  const [left, pin] = useState(list[0]?.id)
+  const [left, pin] = useState(selected ?? list[0]?.id)
   const [right, compare] = useState<string>()
   const [split, setSplit] = useState(false)
   const [filters, setFilters] = useState(new Map<string, string>())
@@ -242,7 +258,7 @@ function NodeView({ events, count, replay }: { events: OutputEvent[]; count: num
               {categories.map(c => <button key={c} type="button" aria-pressed={filter === c}
                 onClick={() => setFilters(old => new Map(old).set(node.id, c))}>{c}</button>)}
             </div>
-            <OutputLog key={memory} memory={memory} history={history} node={node} filter={filter} replay={replay} />
+            <OutputLog show={show} key={memory} memory={memory} history={history} node={node} filter={filter} replay={replay} />
           </section>
         })}
       </div>
@@ -250,12 +266,15 @@ function NodeView({ events, count, replay }: { events: OutputEvent[]; count: num
   </div>
 }
 
-function RunView({ run, latest, followLatest, freeze }: {
+function RunView({ run, latest, followLatest, freeze, canStart }: {
+  canStart: boolean
   run: Run; latest: boolean; followLatest: () => void; freeze: () => void
 }) {
   const [position, setPosition] = useState<number>()
   const [playing, setPlaying] = useState(false)
   const [speed, setSpeed] = useState(1)
+  const [view, show] = useState<View>('output')
+  const [selected, select] = useState<string>()
   const events = run.events
   const total = events.length
   const cursor = Math.min(total, position ?? total)
@@ -265,6 +284,21 @@ function RunView({ run, latest, followLatest, freeze }: {
   const hasNext = !!next
   const nextIsLast = cursor + 1 === total
   const playback = position !== undefined
+  const visible = useMemo(() => cursor === total ? events : events.slice(0, cursor), [events, cursor, total])
+  const counts = useMemo(() => {
+    const cases = new Set<string>(), scripts = new Set<string>()
+    let frames = 0
+    for (const event of visible) {
+      if (event.kind === 'browser.frame') frames++
+      if (event.kind === 'case.updated') cases.add(event.item_id || String(event.seq))
+      if (event.kind === 'script.updated') scripts.add(event.item_id || String(event.seq))
+    }
+    return { cases: cases.size, scripts: scripts.size, browser: frames, output: 0, graph: 0 }
+  }, [visible])
+  function openNode(id: string) {
+    select(id)
+    show('output')
+  }
 
   // Advance through stored records only. Compress idle gaps without imposing a
   // new timer on each incoming packet while reviewing a long-running task.
@@ -277,7 +311,19 @@ function RunView({ run, latest, followLatest, freeze }: {
     return () => window.clearTimeout(timer)
   }, [cursor, distance, hasNext, nextIsLast, playing, speed])
   return <>
-    <NodeView events={events} count={cursor} replay={playback} />
+    <div className="nmViews" role="group" aria-label="运行视图">
+      {(Object.keys(views) as View[]).map(key => <button type="button" key={key}
+        aria-pressed={view === key} onClick={() => show(key)}>
+        {views[key]}{counts[key] > 0 && <span>{counts[key]}</span>}
+      </button>)}
+    </div>
+    {view === 'output' && <NodeView events={visible} count={cursor} replay={playback}
+      selected={selected} show={show} />}
+    {view === 'graph' && <DependencyGraph events={visible} replay={playback} onSelect={openNode} />}
+    {(view === 'cases' || view === 'scripts') && <CaseArtifacts events={visible} mode={view}
+      onMode={show} replay={playback} onSelect={openNode} />}
+    {view === 'browser' && <BrowserPreview events={visible} replay={playback}
+      canStart={canStart && latest && !playback} onSelect={openNode} />}
     <div className="nmPlayback">
       <button type="button" className="nmPlay" disabled={total < 2} onClick={() => {
         freeze()
@@ -305,7 +351,7 @@ function RunView({ run, latest, followLatest, freeze }: {
   </>
 }
 
-export function NodeMonitor({ events, currentTurn, connection, onClose }: Props) {
+export function NodeMonitor({ events, currentTurn, connection, onClose, canStart }: Props) {
   const dialog = useRef<HTMLDialogElement>(null)
   const runs = useMemo(() => runsOf(events), [events])
   const [picked, pick] = useState('')
@@ -329,7 +375,7 @@ export function NodeMonitor({ events, currentTurn, connection, onClose }: Props)
       </select>
       <button type="button" onClick={onClose} aria-label="关闭节点实时输出"><i aria-hidden="true">close</i>关闭</button>
     </div>
-    {selected ? <RunView key={selected.key} run={selected} latest={selected === latest && !picked}
+    {selected ? <RunView key={selected.key} run={selected} canStart={canStart} latest={selected === latest && !picked}
       freeze={() => pick(selected.key)} followLatest={() => pick('')} />
       : <div className="nmEmpty">当前轮暂无节点记录。{runs.length ? '可以切换查看以往运行。' : '历史任务可能只保留了执行步骤。'}</div>}
   </dialog>, document.body)

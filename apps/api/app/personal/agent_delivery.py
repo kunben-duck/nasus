@@ -8,7 +8,7 @@ from threading import Lock
 from langchain_core.tools import tool
 
 from . import agent_artifacts as items, agent_cases, agent_generation, agent_regression, provider
-from . import case_quality, code_git, code_index, code_tree, impact, node_output, project_context
+from . import case_output, case_quality, code_git, code_index, code_tree, impact, node_output, project_context
 from .design import Case
 from .agent_budget import check_current
 from .planning import BATCH_SIZE
@@ -299,6 +299,7 @@ class Delivery:
             intent = self.progress["operation"]
             _check_version(db, self.task, self.inputs)
         report = None
+        requires = ()
         if intent in ("analyze", "supplement"):
             with node_output.activity("tool", "比较代码与分析回归范围") as activity:
                 options = self._comparison_options()
@@ -315,8 +316,9 @@ class Delivery:
                     node_output.publish("artifact.updated", receipt)
                     activity.waiting("等待确认比较依据")
                     return receipt
+            requires = (activity.identifier,)
         if intent != "analyze":
-            self._design(report)
+            self._design(report, requires=requires)
         with self.ws.transaction(write=True) as db:
             rows = db.execute("""SELECT kind,body FROM agent_items WHERE turn_id=? ORDER BY rowid""", (self.turn,))
             summary = {"任务仍待澄清": [q["text"] for q in _open_questions(db, self.tid)],
@@ -420,7 +422,7 @@ class Delivery:
         self.previous = report
         return report
 
-    def _design(self, report):
+    def _design(self, report, *, requires=()):
         inputs, progress = self.inputs, self.progress
         key = self.resolve_key("generator")
         context = {"report": report["evidence"]} if report else {}
@@ -429,31 +431,37 @@ class Delivery:
         if inputs.get("clarifications"):
             requirement += "\n" + "\n".join(" / ".join(d.get("questions", [])) + "：" + d["answer"]
                 for d in inputs["clarifications"] if d.get("answer"))
-        revisions = []
-        with self.ws.transaction(write=True) as db:
-            check_current(db, self.task)
-            if inputs.get("scope_id") and "points" not in progress:
-                scope, origin = items.get(db, self.tid, "scopes", inputs["scope_id"])
-                _, planned = items.work(db, self.tid, origin)
-                proposals = planned.get("proposed_revisions", {})
-                selected = []
-                for index, point in enumerate(scope["points"]):
-                    proposal = proposals.get(str(index))
-                    if proposal is None:
-                        selected.append(point)
-                    elif point["included"]:
-                        items.put(db, self.task, "drafts", **{**proposal, "point": point["title"]})
-                        revisions.append(proposal["content"])
-                progress.update(scope_id=inputs["scope_id"], points=selected, staged=False)
-                _save(db, self.task, progress)
-        if revisions:
-            node_output.publish("artifact.updated", f"已保存 {len(revisions)} 条入选的修订草稿",
-                                detail=_preview(revisions))
+        if "points" in progress:
+            case_output.resume_pending(self.ws, self.task)
+        elif inputs.get("scope_id"):
+            with node_output.activity("generator", "接收已确认的测试范围", requires=requires) as scope_node:
+                revisions = []
+                with self.ws.transaction(write=True) as db:
+                    check_current(db, self.task)
+                    scope, origin = items.get(db, self.tid, "scopes", inputs["scope_id"])
+                    _, planned = items.work(db, self.tid, origin)
+                    proposals = planned.get("proposed_revisions", {})
+                    selected = []
+                    for index, point in enumerate(scope["points"]):
+                        proposal = proposals.get(str(index))
+                        if proposal is None:
+                            selected.append(point)
+                        elif point["included"]:
+                            items.put(db, self.task, "drafts", **{**proposal, "point": point["title"]})
+                            revisions.append(proposal["content"])
+                    progress.update(scope_id=inputs["scope_id"], points=selected, staged=False)
+                    _save(db, self.task, progress)
+                if revisions:
+                    node_output.publish("artifact.updated", f"已保存 {len(revisions)} 条入选的修订草稿",
+                                        detail=_preview(revisions))
+            requires = (scope_node.identifier,)
+            case_output.handoff(self.ws, self.task, scope_node.identifier, "入选修订 · 候选脚本")
         with self.ws.transaction() as db:
+            check_current(db, self.task)
             history = agent_cases.history(db, self.task["project_id"], requirement + " " + inputs.get("answer", ""))
         history = project_context.prioritize_cases(inputs, history)
         if "points" not in progress:
-            with node_output.activity("generator", "规划测试点") as activity:
+            with node_output.activity("generator", "规划测试点", requires=requires) as activity:
                 if not report and not any(r["kind"] in ("code", "report") for r in inputs.get("resources", ())):
                     context["structure"] = _image_matches(self.ws, self.task["project_id"], requirement, self.on_root)
                 reference = f"已选取 {len(history)} 条历史用例作为参考" if history else "本轮未选取历史用例"
@@ -468,6 +476,8 @@ class Delivery:
                     activity.waiting("等待确认范围")
                 elif not progress["points"] and plan["questions"]:
                     activity.waiting("等待补充澄清项")
+            requires = (activity.identifier,)
+            case_output.handoff(self.ws, self.task, activity.identifier, "历史用例 · 候选脚本")
         if progress["staged"]:
             return
         points = [p for p in progress["points"] if p["included"]]
@@ -478,7 +488,8 @@ class Delivery:
                 previous = [Case.model_validate_json(r[0]) for r in db.execute(
                     """SELECT json_extract(body,'$.content') FROM agent_items
                        WHERE task_id=? AND turn_id=? AND kind='drafts' ORDER BY rowid""", (self.tid, self.turn))]
-            with node_output.activity("generator", f"生成用例 · 第 {start // BATCH_SIZE + 1}/{total_batches} 批"):
+            group = f"第 {start // BATCH_SIZE + 1}/{total_batches} 批"
+            with node_output.activity("generator", f"生成用例 · {group}", requires=requires) as generation:
                 span = str(start + 1) if len(batch) == 1 else f"{start + 1} 至 {start + len(batch)}"
                 self.emit("generate", f"正在为第 {span} 个测试点生成用例，共 {len(points)} 个测试点")
                 results = agent_generation.generate(self.model, key, self.meter, points=batch,
@@ -501,6 +512,10 @@ class Delivery:
                 node_output.publish("artifact.updated",
                                     f"本批已保存 {len(drafts)} 条用例草稿，累计完成 {progress['through']}/{len(points)} 个测试点",
                                     detail=_preview(drafts))
+            # The next batch consumes previous cases for duplicate detection,
+            # but neither batch depends on the other group's candidate script.
+            requires = (generation.identifier,)
+            case_output.handoff(self.ws, self.task, generation.identifier, f"候选脚本 · {group}")
 
     def _save_plan(self, plan, history):
         request = self.prompt if self.inputs.get("resources") else self.inputs["requirement"]

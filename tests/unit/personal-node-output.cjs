@@ -71,3 +71,16 @@ test('another task cannot advance the cursor, and switching tasks cancels furthe
   assert.deepEqual(paths, ['tasks/abc/output/stream?after=0', 'tasks/abc/output?limit=200&after=0'])
   assert.deepEqual(events, [])
 })
+
+test('watch mode keeps a completed run subscribed for review edits and browser frames', async () => {
+  const received = []
+  await followOutput({
+    id: 'abc', after: 120, active: false, watch: true, signal: new AbortController().signal,
+    read: async path => {
+      assert.equal(path, 'tasks/abc/output/stream?after=120&watch=true')
+      return sse(frame({ ...row(121), kind: 'browser.frame' }) + end)
+    },
+    status() {}, receive(batch) { received.push(...batch) },
+  })
+  assert.deepEqual(received.map(event => event.seq), [121])
+})

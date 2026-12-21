@@ -1,6 +1,7 @@
 """Task-local output for the personal graph. No credentials or callbacks in graph state."""
 from __future__ import annotations
 
+import json
 import re
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -59,6 +60,11 @@ class Recorder:
         self.lock = Lock()
         self.keys = set()
         self.analysts = 0
+        # Graph tool_call_id is scoped to its caller. Parallel analysts may use
+        # the same provider-generated call id for two completely different reads.
+        self.calls: dict[tuple[str, str], str] = {}
+        self.planned: dict[tuple[str, str], _Node] = {}
+        self.joins: dict[frozenset[str], _Node] = {}
 
     @contextmanager
     def bind(self):
@@ -96,6 +102,47 @@ def _hide_line(line):
     return line[:match.start()] + "[已隐藏]" if match else line
 
 
+def current_id():
+    node = _node.get()
+    return node.identifier if node else None
+
+
+def safe_json(payload):
+    """Filter values before serialization to keep newlines, quotes and keys valid."""
+    node = _node.get()
+    recorder = node.recorder if node else Recorder("", None)
+
+    def clean(value):
+        if isinstance(value, str):
+            return recorder.safe(value)
+        if isinstance(value, list):
+            return [clean(item) for item in value]
+        if isinstance(value, dict):
+            # IDs and enum tags are application-generated protocol fields. A
+            # short test key must not turn "draft" or a UUID into a different id.
+            protocol = {"id", "language", "state", "source", "result", "requires"}
+            return {k: item if k in protocol else clean(item) for k, item in value.items()}
+        return value
+
+    return json.dumps(clean(payload), ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def structured_event(kind, text, payload):
+    node = _node.get()
+    if node:
+        node.send(kind, node.recorder.safe(text), payload.get("id", ""), safe_json(payload))
+
+
+def call_dependencies(call_ids):
+    node = _node.get()
+    if not node:
+        return []
+    with node.recorder.lock:
+        calls = node.recorder.calls
+        return list(dict.fromkeys(calls[node.identifier, key] for key in call_ids
+                                  if (node.identifier, key) in calls))
+
+
 def publish(kind, text="", *, detail=""):
     node = _node.get()
     if node:
@@ -105,6 +152,7 @@ def publish(kind, text="", *, detail=""):
 
 @dataclass
 class _Outcome:
+    identifier: str = ""
     kind: str = "activity.completed"
     text: str = "已完成"
 
@@ -115,20 +163,64 @@ class _Outcome:
         self.kind, self.text = "activity.failed", text
 
 
+def _child(parent, role, label):
+    recorder = parent.recorder
+    if role == "analyst" and label == "只读分析":
+        with recorder.lock:
+            recorder.analysts += 1
+            label = f"{label} {recorder.analysts}"
+    return _Node(recorder, uuid4().hex, parent.identifier, role, label)
+
+
+def _edges(child, requires):
+    dependencies = list(dict.fromkeys(ref for ref in requires if ref))
+    if dependencies:
+        # References are local UUIDs. Never transmit model tool ids or instructions.
+        child.send("activity.dependencies", f"关联 {len(dependencies)} 项前置活动",
+                   detail=json.dumps({"requires": dependencies}, separators=(",", ":")))
+
+
+def plan_calls(calls, predecessor=None):
+    """Show the real fan-out and pending join before the parallel tools return."""
+    parent = _node.get()
+    if parent is None or not calls or (len(calls) == 1 and not predecessor):
+        return
+    recorder = parent.recorder
+    branches = []
+    for call_id, role, label in calls:
+        child = _child(parent, role, label)
+        with recorder.lock:
+            recorder.planned[parent.identifier, call_id] = child
+        child.send("activity.pending", "等待调度")
+        _edges(child, [predecessor])
+        branches.append(child.identifier)
+    if len(branches) > 1:
+        join = _child(parent, "reviewer", "汇总并行结果")
+        with recorder.lock:
+            recorder.joins[frozenset(branches)] = join
+        join.send("activity.pending", "等待并行活动返回")
+        _edges(join, branches)
+
+
 @contextmanager
-def activity(role, label):
+def activity(role, label, *, requires=(), call_id=None):
     outcome = _Outcome()
     parent = _node.get()
     if parent is None:
         yield outcome
         return
     recorder = parent.recorder
-    if role == "analyst" and label == "只读分析":
+    with recorder.lock:
+        planned = (recorder.planned.pop((parent.identifier, call_id), None) if call_id else
+                   recorder.joins.pop(frozenset(requires), None) if role == "reviewer" else None)
+    child = planned or _child(parent, role, label)
+    outcome.identifier = child.identifier
+    if call_id:
         with recorder.lock:
-            recorder.analysts += 1
-            label = f"{label} {recorder.analysts}"
-    child = _Node(recorder, uuid4().hex, parent.identifier, role, label)
-    child.send("activity.started", label)
+            recorder.calls[parent.identifier, call_id] = child.identifier
+    child.send("activity.started", child.label)
+    if not planned:
+        _edges(child, requires)
     token = _node.set(child)
     try:
         yield outcome

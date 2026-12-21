@@ -15,7 +15,7 @@ export type OutputEvent = {
 }
 
 type Subscription = {
-  id: string; active: boolean; after: number; signal: AbortSignal
+  id: string; active: boolean; watch?: boolean; after: number; signal: AbortSignal
   read: (path: string, signal: AbortSignal) => Promise<Response>
   receive: (rows: OutputEvent[]) => void
   status: (message: string) => void
@@ -70,9 +70,9 @@ function delay(ms: number, signal: AbortSignal) {
 
 // A single reader owns the cursor. Gaps are normal because seq is shared
 // across tasks. Reconnects and pagination never issue a task command.
-export async function followOutput({ id, active, after, signal, read, receive, status }: Subscription) {
+export async function followOutput({ id, active, watch = false, after, signal, read, receive, status }: Subscription) {
   const path = 'tasks/' + encodeURIComponent(id) + '/output'
-  let polling = !active
+  let polling = !active && !watch
   let retry = 500
   function accept(rows: OutputEvent[]) {
     if (!Array.isArray(rows)) throw new Error('无法读取节点记录')
@@ -100,7 +100,7 @@ export async function followOutput({ id, active, after, signal, read, receive, s
     heartbeat()
     try {
       if (!polling) {
-        const response = await read(path + '/stream?after=' + after, request)
+        const response = await read(path + '/stream?after=' + after + (watch ? '&watch=true' : ''), request)
         if (signal.aborted) return
         status('实时连接')
         await stream(response, accept, heartbeat)
@@ -116,7 +116,7 @@ export async function followOutput({ id, active, after, signal, read, receive, s
         if (before === after) throw new Error('分页游标未更新')
         continue
       }
-      if (!active) {
+      if (!active && !watch) {
         status('已同步')
         return
       }
