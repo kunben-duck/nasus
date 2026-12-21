@@ -116,7 +116,7 @@ export function ModelSettings({ models, config, saved, roleError, reloadRoles, r
         saveRoles(e.currentTarget)
       }}>
         <h3>模型角色</h3>
-        <p className="muted">新 Agent 任务的主控和分析模型需通过工具调用测试。生成模型用于用例设计。修改设置不会更换已有 Agent 任务的模型。</p>
+        <p className="muted">主控模型和分析模型需通过工具调用测试。生成模型用于用例设计。修改设置只影响新对话，已有对话沿用原来的模型。</p>
         <fieldset disabled={busy}>
           {roles.map(role => <label key={role}>{roleLabels[role]}模型
             <select name={role} aria-label={roleLabels[role] + '模型'} defaultValue={config[role] ?? ''}>

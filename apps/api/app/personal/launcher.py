@@ -91,14 +91,14 @@ def run_tray(url, workspace, icon_file, server):
         server.should_exit = True
         icon.stop()
 
-    icon = pystray.Icon("Nasus Personal", Image.open(icon_file).resize((64, 64)), "Nasus 个人版",
+    icon = pystray.Icon("Nasus Personal", Image.open(icon_file).resize((64, 64)), "nasus 个人版",
                         pystray.Menu(
-                            pystray.MenuItem("Nasus 个人版 · 运行中", None, enabled=False),
-                            pystray.MenuItem("打开 Nasus", lambda: webbrowser.open(url), default=True),
+                            pystray.MenuItem("nasus 个人版 · 运行中", None, enabled=False),
+                            pystray.MenuItem("打开 nasus", lambda: webbrowser.open(url), default=True),
                             pystray.MenuItem("打开数据目录", show_folder),
                             pystray.MenuItem("备份本机数据库…", backup),
                             pystray.Menu.SEPARATOR,
-                            pystray.MenuItem("退出 Nasus", quit_app),
+                            pystray.MenuItem("退出 nasus", quit_app),
                         ))
     icon.run()
 
@@ -127,7 +127,7 @@ def main():
                         webbrowser.open(url)
                     return
             time.sleep(0.1)
-        raise SystemExit("Nasus 正在启动或退出，请稍后重试。")
+        raise SystemExit("nasus 正在启动或退出，请稍后重试。")
 
     try:
         marker.unlink(missing_ok=True)

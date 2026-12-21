@@ -317,7 +317,7 @@ export function App() {
   const configProps = { models: space.models, config: roleConfig, roleError, reloadRoles: () => setRoleRequest(n => n + 1) }
   return <div className={'layout' + (collapsed ? ' compact' : '')}>
     {!collapsed && <aside>
-      <div className="brand"><img src="/nasus.png" alt="" />Nasus Studio</div>
+      <div className="brand"><img src="/nasus.png" alt="" />nasus</div>
       <div className="newItems">
         <button className="new" disabled={busy || !enabled} aria-pressed={taskPath === 'task'}
           onClick={() => void navigate(workspacePath(project, 'task'))}><i aria-hidden="true">add</i>新建对话</button>
@@ -372,7 +372,7 @@ export function App() {
         <button onClick={() => void navigate(saved.id)}>{saved.count === undefined ? '查看需求' : '查看本批'}</button>
         <button aria-label="关闭提示" onClick={() => setSaved(undefined)}><i aria-hidden="true">close</i></button>
       </div>}
-      {!enabled && taskPath && <p className="error taskError">Agent 已停用，历史任务仅供查看。重新启用后即可继续对话。</p>}
+      {!enabled && taskPath && <p className="error taskError">nasus 对话功能已停用。你仍可查看历史对话，重新启用后即可继续。</p>}
       {error && <p className={taskPath ? 'error taskError' : 'error'} role="alert">{error}</p>}
       {loadError && <div className="error" role="alert">{loadError}
         <button disabled={busy} onClick={() => void reload()}><i aria-hidden="true">refresh</i>重新读取</button></div>}
@@ -426,7 +426,7 @@ export function App() {
           <button disabled={busy} onClick={() => void stopLegacyJob()}>停止</button></div>}
         {last?.error && <p className="error">{last.error}</p>}
         {!!design.criteria.length && <details open={!design.points.length}>
-          <summary>AI 整理的需求条件 · {design.criteria.length} 条</summary>
+          <summary>nasus 整理的需求条件 · {design.criteria.length} 条</summary>
           <ol>{design.criteria.map((c, i) => <li key={i}>{c}</li>)}</ol>
         </details>}
         {!!design.coverage?.length && <Coverage rows={design.coverage}

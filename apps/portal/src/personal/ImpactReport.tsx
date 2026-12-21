@@ -85,9 +85,9 @@ export function ImpactReport({ report: r, refresh, draft }: {
         {r.active && <button onClick={() => draft('请补充验证 ' + p + ' 的行为变化，重点核对修改前后的输入和预期结果。')}>起草补测需求</button>}
       </div>)}</>}
     <section className="aiNotes">
-      <header><h3><i>auto_awesome</i> AI 影响解读</h3>
+      <header><h3><i>auto_awesome</i> nasus 影响解读</h3>
         {r.active && !!r.changes.length && <button disabled={busy || !!running} onClick={() => draft("请分析这份变更报告并推荐回归范围。")}>
-          {running ? states[ai.state] : '在主控对话中分析'}</button>}
+          {running ? states[ai.state] : '在对话中分析'}</button>}
       </header>
       {!ai && <p className="muted">仅完成本地分析。主动解读时才发送相关差异片段。</p>}
       {ai?.state === 'unlocking' && <p className="muted">请查看系统凭据授权弹窗。模型请求尚未发出，本地比较仍可使用。</p>}

@@ -80,6 +80,6 @@ export async function download(design: Design, format: string) {
 }
 
 export function errorText(e: unknown) {
-  return e instanceof TypeError ? '与本机服务的连接已断开，请重新打开 Nasus 查看进度。'
+  return e instanceof TypeError ? '与本机服务的连接已断开，请重新打开 nasus 查看进度。'
     : e instanceof Error ? e.message : '操作失败，请稍后再试。'
 }

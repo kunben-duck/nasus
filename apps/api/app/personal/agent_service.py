@@ -81,7 +81,7 @@ class AgentService:
                 if self.process_next():
                     continue
             except Exception:
-                logging.error("Agent 本地存储异常，请检查磁盘并重启。")
+                logging.error("nasus 本地存储异常，请检查磁盘并重启。")
             self.wake.wait(3)
 
     def process_next(self):
@@ -107,7 +107,7 @@ class AgentService:
             except provider.ModelError as exc:
                 self._complete(task, "unknown" if exc.unknown else "failed", str(exc))
             except Exception:
-                self._complete(task, "failed", "主控处理失败，已保留任务记录。请检查本地环境和模型配置。")
+                self._complete(task, "failed", "nasus 处理失败，已保留任务记录。请检查本地环境和模型配置。")
             return True
         finally:
             with self.lock:

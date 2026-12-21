@@ -112,6 +112,8 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(request.headers["authorization"], "Bearer " + self.keys[role])
             self.assertEqual(request.url.path, "/v1/chat/completions")
             self.assertEqual(body["model"], self.models[role].model)
+            system = [m["content"] for m in body["messages"] if m["role"] == "system"]
+            self.assertIn("我是 nasus", str(system))
             allowed = {"project_summary", "task"} if role == "controller" else {"project_summary"}
             self.assertEqual(names(body), allowed)
             self.assertNotIn("general-purpose", str(body))
@@ -514,9 +516,22 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(len(self.sent), 2)
         self.assertEqual(len(self.settled), 1)
 
+    def test_product_name_does_not_change_quoted_terms_or_conversation_history(self):
+        question = "你叫什么？保留原文中的 Agent、AI 和 OpenAI。"
+        answer = "我是 nasus。原文是“Agent、AI 和 OpenAI”。"
+        self.queue.extend([answer, "可以继续。"])
+        self.assertEqual(self.turn(question), answer)
+        self.turn("继续", turn_id="t2")
+        history = self.sent[-1][1]["messages"]
+        self.assertIn(question, [m["content"] for m in history if m["role"] == "user"])
+        self.assertIn(answer, [m["content"] for m in history if m["role"] == "assistant"])
+        self.assertIn(("step", "nasus 分析任务"), self.events)
+
     def test_controller_cannot_claim_test_execution_or_confirmation(self):
         self.queue.extend(["我已执行全部用例并确认成功。", "我已帮你确认范围。", "已确认的用例有 3 条。"])
         self.assertIn("仅支持只读", self.turn())
         self.assertIn("仅支持只读", self.turn(turn_id="t2"))
         self.assertEqual(self.turn(turn_id="t3"), "已确认的用例有 3 条。")
+        self.queue.append("nasus 执行了全部测试。")
+        self.assertIn("仅支持只读", self.turn(turn_id="t4"))
         self.assertNotIn("我已", str(self.sent[-1][1]["messages"]))

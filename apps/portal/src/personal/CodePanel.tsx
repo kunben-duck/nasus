@@ -226,7 +226,7 @@ export function CodePanel({ project, refresh, onReport, attach }: PanelProps) {
         title: rootName + ' · ' + modes[report.args.mode] + ' · ' + report.id.slice(0, 8) })}>
         <i aria-hidden="true">attach_file</i>引用报告到对话</button>
       <button onClick={() => onReport({ root_id: report.root_id, report_id: report.id })}>
-        <i aria-hidden="true">auto_awesome</i>用此报告新建 Agent 任务</button>
+        <i aria-hidden="true">auto_awesome</i>用此报告新建对话</button>
     </footer>}
     {report && <ImpactReport key={report.id} report={report}
       draft={text => onReport({ root_id: report.root_id, report_id: report.id }, text)} refresh={reload} />}

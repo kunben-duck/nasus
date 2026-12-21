@@ -70,7 +70,7 @@ function Transcript({ task }: { task: TaskDetail }) {
   }, [task.messages.length])
   return <div ref={log} className="transcript" role="log" aria-label="任务对话" tabIndex={0}>
     {task.messages.map(m => <article key={m.id} className={m.role}>
-      <h3>{m.role === 'user' ? '你' : 'Agent'}<small>{time(m.created_at)}</small></h3>
+      <h3>{m.role === 'user' ? '你' : 'nasus'}<small>{time(m.created_at)}</small></h3>
       {m.role === 'assistant'
         ? <div className="taskMarkdown"><Suspense fallback={<p>{m.content}</p>}>
           <MarkdownRenderer content={m.content} /></Suspense></div>

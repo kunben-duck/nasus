@@ -42,7 +42,7 @@ function badge(item: Resource) {
 function origin(item: Resource) {
   if (item.kind === 'import' || item.kind === 'scope') return
   if (item.source === 'imported') return '历史导入'
-  if (item.source === 'agent') return 'Agent 生成'
+  if (item.source === 'agent') return 'nasus 生成'
   if (item.kind === 'case') return '需求生成'
   if (item.kind === 'report') return '代码分析'
 }

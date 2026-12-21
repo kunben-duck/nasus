@@ -68,7 +68,7 @@ function Revision({ item, designId, refresh, setEditing, imported, partial }: {
       <select aria-label="查看用例修订" value={current.revision} disabled={busy || !!draft}
         onChange={e => setRevision(Number(e.target.value))}>
         {item.versions.map(v => <option key={v.revision} value={v.revision}>
-          v{v.revision} · {v.revision === 1 ? (imported ? '导入原稿' : 'AI 原稿') : v.confirmed ? '个人确认' : '已编辑'}
+          v{v.revision} · {v.revision === 1 ? (imported ? '导入原稿' : 'nasus 原稿') : v.confirmed ? '个人确认' : '已编辑'}
         </option>)}
       </select>
       {draft ? <span>未保存</span> : historical ? <span>历史版本 · 只读</span>

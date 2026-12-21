@@ -124,7 +124,7 @@ def model_map(db, cfg):
     choices = {role: cfg[role] or (default[0] if default else None) for role in ROLES}
     if not all(choices.values()):
         raise Conflict("请先配置外部模型。")
-    for role, label in (("controller", "主控"), ("analyst", "子 Agent")):
+    for role, label in (("controller", "主控"), ("analyst", "分析")):
         cap = cfg["capabilities"].get(choices[role])
         if not cap or not cap["tools"]:
             raise Conflict(f"请在模型设置中完成{label}模型的工具调用测试，或选择已通过测试的模型。")
