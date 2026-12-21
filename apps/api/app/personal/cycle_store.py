@@ -78,11 +78,10 @@ class Start(Contract):
         return value.strip()
 
 
-class AutoStart(Contract):
+class AutoOptions(Contract):
     url: str = Field(min_length=1, max_length=2048)
     authorized: bool
     browser_authorized: bool
-    cases: list[CaseRef] = Field(min_length=1, max_length=50)
     title: str = Field(default="", max_length=120)
     environment: str = Field(default="", max_length=80)
     build: str = Field(default="", max_length=120)
@@ -95,10 +94,22 @@ class AutoStart(Contract):
     parallel_review: bool = False
 
 
+class AutoStart(AutoOptions):
+    cases: list[CaseRef] = Field(min_length=1, max_length=50)
+
+
+class Delegate(AutoOptions):
+    design_id: str = Field(min_length=1, max_length=100)
+    design_revision: int = Field(ge=1)
+    auto_bug: bool = True
+    include_code: bool = False
+    remember: bool = True
+
+
 class Action(Contract):
     revision: int = Field(ge=1)
     action: Literal["pause", "resume", "retry", "regress", "file", "assign", "fixed",
-                    "sign", "return", "supplement"]
+                    "sign", "return", "supplement", "clarify"]
     issue_id: str = Field(default="", max_length=100)
     owner: str = Field(default="", max_length=80)
     name: str = Field(default="", max_length=80)
@@ -141,7 +152,9 @@ def summaries(db, project):
     return [dict(row) for row in db.execute("""
         SELECT id,project_id,status,revision,created_at,updated_at,
                json_extract(data,'$.title') AS title, json_extract(data,'$.environment') AS environment,
-               json_extract(data,'$.build') AS build
+               json_extract(data,'$.build') AS build,
+               json_extract(data,'$.delegation.design_id') AS design_id,
+               json_extract(data,'$.delegation.stage') AS stage
         FROM test_cycles WHERE project_id=? ORDER BY updated_at DESC, rowid DESC""", (project,))]
 
 
@@ -170,6 +183,11 @@ def candidates(db, project, ids=None):
 def stale(db, cycle):
     if cycle["signature"]:
         return ""
+    if "delegation" in cycle:
+        from . import delegate_store
+        reason = delegate_store.stale(db, cycle)
+        if reason or delegate_store.preparing(cycle):
+            return reason
     expected = {case["case_id"]: case for case in cycle["cases"]}
     current = list(candidates(db, cycle["project_id"], expected))
     if len(current) != len(expected) or any(
@@ -235,7 +253,7 @@ def new(db, project, command):
         raise Conflict("请先核对执行范围并授权测试。")
     if command.auto_regress and not command.build_path:
         raise Conflict("自动回归需要提供构建查询路径。")
-    automatic = isinstance(command, AutoStart)
+    automatic = isinstance(command, AutoOptions)
     try:
         if automatic:
             origin, entry = cycle_ui.entry_url(command.url)
@@ -249,12 +267,12 @@ def new(db, project, command):
     except ValueError:
         raise Conflict("请核对测试环境地址、构建查询路径和版本字段。") from None
     model_id = None
-    if command.parallel_review or (automatic and command.model_planning):
+    if not isinstance(command, Delegate) and (command.parallel_review or (automatic and command.model_planning)):
         model_id = one(db, """SELECT coalesce(analyst,(SELECT id FROM models WHERE active=1))
                               FROM agent_settings""")[0]
         if not model_id:
             raise Conflict("用例理解或并行复核需要配置分析模型。可关闭模型选项后直接执行。")
-    cycle = command.model_dump(exclude={"cases", "origin", "url"})
+    cycle = command.model_dump(exclude={"cases", "origin", "url", "design_id", "design_revision", "include_code", "remember"})
     identifier = new_id()
     if automatic:
         host = origin.split("://", 1)[1]
@@ -267,6 +285,10 @@ def new(db, project, command):
     cycle.update(id=identifier, project_id=project, revision=0, created_at=now(), origin=origin,
                  browser_authorized=False,
                  issues=[], runs=[], cases=[], signature=None, history=[], stale_reason="", _model=model_id)
+    if isinstance(command, Delegate):
+        from . import delegate_store
+        delegate_store.start(db, cycle, command)
+        return cycle
     bind(db, cycle, command.cases, browser_authorized=command.browser_authorized)
     queue(cycle, "initial", cycle["build"], "已授权自主 UI 测试" if automatic else "已授权初测")
     if cycle["browser_authorized"]:
@@ -307,6 +329,13 @@ def act(db, cycle, command):
     check_action(db, cycle, command)
     kind, note, state = command.action, command.note.strip(), cycle["status"]
     run = cycle["runs"][-1]
+    if "delegation" in cycle:
+        from . import delegate_store
+        if command.cases or command.auto_cases:
+            raise Conflict("全程测试仅可执行当前需求已复核的范围。")
+        if delegate_store.preparing(cycle) and kind not in ("pause", "resume"):
+            delegate_store.continue_design(cycle, command)
+            return
     if command.auto_cases and (not cycle.get("auto_ui") or kind != "supplement"):
         raise Conflict("仅自主测试补测可追加已确认用例。")
     if kind == "pause" and state in ("queued", "running", "waiting_fix"):

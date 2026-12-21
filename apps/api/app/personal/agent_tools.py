@@ -39,8 +39,8 @@ def make_tools(ws: Workspace, project_id: str, on_root: Callable[[str], None]) -
         """读取当前项目名、需求数（不含历史用例导入记录）、生效用例总数及已确认和草稿数。"""
         with ws.transaction() as db:
             name = one(db, "SELECT name FROM projects WHERE id=?", project_id)["name"]
-            requirements = one(db, "SELECT count(*) FROM designs WHERE project_id=? AND mode!='imported'",
-                               project_id)[0]
+            requirements = one(db, """SELECT count(*) FROM designs
+                WHERE project_id=? AND mode NOT IN ('imported','delegated')""", project_id)[0]
             total, confirmed = one(db, f"SELECT count(*), count(*) FILTER (WHERE r.confirmed=1) {EFFECTIVE_CASES}",
                                    project_id)
         return encode({"project": _title(name), "requirements": requirements, "cases": total,
@@ -52,7 +52,7 @@ def make_tools(ws: Workspace, project_id: str, on_root: Callable[[str], None]) -
         with ws.transaction() as db:
             rows = db.execute("""
                 SELECT CASE WHEN source_id IS NULL THEN requirement ELSE '文档需求' END AS title, status
-                FROM designs WHERE project_id=? AND mode!='imported' AND instr(lower(requirement),lower(?))
+                FROM designs WHERE project_id=? AND mode NOT IN ('imported','delegated') AND instr(lower(requirement),lower(?))
                 ORDER BY updated_at DESC,rowid DESC LIMIT 10""", (project_id, query.strip()))
             return encode([{"title": _title(row["title"]), "status": _title(row["status"])} for row in rows])
 

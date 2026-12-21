@@ -413,8 +413,8 @@ function checkTarget(data: Target): Target {
   return { ...data, title, environment, build, origin, ...buildOptions(data) }
 }
 
-export function EnvironmentFields({ target, set, automatic }: {
-  target: Target; set: (target: Target) => void; automatic?: boolean
+export function EnvironmentFields({ target, set, automatic, delegated }: {
+  target: Target; set: (target: Target) => void; automatic?: boolean; delegated?: boolean
 }) {
   return <>
     <div className="csLine">
@@ -430,7 +430,8 @@ export function EnvironmentFields({ target, set, automatic }: {
     <small>仅填写协议、主机和端口。不要在地址、路径、请求体或预期值中填写密钥。</small></>}
     <div className="csLine">
       <label className="csGrow">构建检查路径{!automatic && ' · 可选'}<input value={target.build_path} maxLength={500} placeholder="/version"
-        onChange={e => set({ ...target, build_path: e.target.value, auto_regress: !!e.target.value.trim() && target.auto_regress })} /></label>
+        onChange={e => set({ ...target, build_path: e.target.value,
+          auto_regress: !!e.target.value.trim() && ((!!delegated && !target.build_path.trim()) || target.auto_regress) })} /></label>
       <label className="csGrow">构建版本字段<input value={target.build_field} maxLength={120}
         disabled={!target.build_path.trim()} onChange={e => set({ ...target, build_field: e.target.value })} /></label>
     </div>

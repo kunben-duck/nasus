@@ -1,0 +1,40 @@
+.delegateSetup .csOriginal { padding:0; border:0; margin:0 }
+.delegateSetup .csOriginal > p { padding:10px 14px; background:var(--panel); border-radius:10px }
+.delegateSetup .csPrivacy .cyLine { justify-content:space-between; margin-top:-6px }
+.delegateSetup .csPrivacy p { margin:4px 0 }
+.dgFlow { margin:8px 0 12px }
+.dgStages { display:flex; list-style:none; margin:12px 0; padding:0; gap:6px; align-items:center }
+.dgStages li { display:flex; align-items:center; gap:6px; color:var(--muted); font-size:13px }
+.dgStages li:not(:last-child) { flex:1 }
+.dgStages li:not(:last-child)::after { content:''; height:1px; background:var(--line); flex:1 }
+.dgStages span { display:grid; place-items:center; font-size:12px; width:22px; height:22px; border-radius:50%; background:var(--fill) }
+.dgStages i { font-size:15px }
+.dgStages [data-past=true] { color:var(--cyGood) }
+.dgStages [data-past=true] span { background:var(--cyTint) }
+.dgStages [aria-current] { color:var(--blue); font-weight:550 }
+.dgStages [aria-current] span { background:var(--selected) }
+.dgStages:is([data-state=blocked],[data-state=stale],[data-state=paused]) [aria-current] { color:var(--cyWaiting) }
+.dgStages:is([data-state=blocked],[data-state=stale],[data-state=paused]) [aria-current] span { background:var(--cyAlert) }
+.dgAssessment { padding:10px 0 0; font-size:13px }
+.dgAssessment summary { color:var(--blue) }
+.dgBody { margin-top:8px; padding:12px 14px; border-radius:12px; background:var(--raised); max-height:46dvh; overflow:auto }
+.dgBody details { border:0; padding:0; margin:0 }
+.dgBody h3 { margin-top:8px; font-size:13px }
+.dgBody ul,.dgNeed ol { padding-left:20px; margin:6px 0 }
+.dgNeed { background:var(--cyAlert); padding:15px; border-radius:12px; font-size:13px; margin-top:12px }
+.dgNeed textarea { background:var(--raised); color:var(--ink); padding:10px; border-radius:9px }
+.dgNeed button { margin-top:12px }
+.dgActivity { margin:0 0 14px; padding:10px 14px; border:1px solid var(--line); border-radius:12px; font-size:13px }
+.dgActivity > div { padding:4px 0; display:grid; gap:8px; grid-template-columns:minmax(120px,22%) minmax(0,1fr) auto }
+.dgActivity span { color:var(--muted) }
+.dgActivity span,.dgActivity strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.dgActivity [data-state="activity.started"] small { color:var(--blue) }
+@container (max-width:750px) {
+  .dgStages { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px 3px }
+  .dgStages li:not(:last-child)::after { display:none }
+  .dgActivity > div { grid-template-columns:minmax(0,1fr) auto; gap:3px 8px }
+  .dgActivity span { grid-row:2; grid-column:1/-1 }
+}
+@container (max-width:375px) {
+  .dgStages { grid-template-columns:repeat(2,minmax(0,1fr)) }
+}

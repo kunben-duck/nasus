@@ -50,6 +50,11 @@
 .projectLibrary .libraryActions { justify-content:flex-end; gap:3px }
 .projectLibrary .libraryActions button { padding:6px 8px; border-radius:9px; white-space:nowrap }
 .projectLibrary .libraryActions .libraryAttach { color:var(--blue) }
+.libraryActions { display:flex; align-items:center; flex-wrap:wrap; gap:6px }
+.libraryDelegate { color:var(--blue); background:var(--selected); font-size:13px }
+@container (min-width:651px) {
+  .projectLibrary .libraryRow:has(.libraryDelegate) { grid-template-columns:minmax(0,1fr) auto auto }
+}
 .projectLibrary .libraryPages { justify-content:center; margin-top:16px; gap:15px }
 .projectLibrary .libraryPages small,.projectLibrary .librarySummary { font-variant-numeric:tabular-nums }
 .projectLibrary .libraryEmpty {

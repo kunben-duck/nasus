@@ -6,7 +6,7 @@ import logging
 import time
 from threading import Event, Thread
 
-from . import cycle_events, cycle_execution, cycle_quality, cycle_runner, cycle_store as store
+from . import cycle_events, cycle_execution, cycle_quality, cycle_runner, cycle_store as store, delegate_store
 from .storage import Conflict, new_id
 
 LOG = logging.getLogger(__name__)
@@ -23,6 +23,9 @@ def check_build(cycle):
 
 
 def _interrupt(db, cycle, message):
+    if delegate_store.preparing(cycle):
+        delegate_store.block(db, cycle, message, unknown=True)
+        return
     run = cycle["runs"][-1]
     run.update(error=message, finished_at=store.now())
     run["report"] = cycle_quality.make_report(cycle, run)
@@ -36,7 +39,12 @@ def recover(db):
     # A paused worker can still have a request in flight. Never replay it on startup.
     for row in db.execute("""SELECT data FROM test_cycles
                              WHERE status='running' OR (status='paused' AND json_extract(data,'$._active'))""").fetchall():
-        _interrupt(db, json.loads(row[0]), "上次运行中断，部分请求结果未知。请先核实写入和计费情况，再手动重试。")
+        cycle = json.loads(row[0])
+        if delegate_store.preparing(cycle) and not cycle["_work"].get("in_flight"):
+            cycle.update(_active=False, status="paused" if cycle["status"] == "paused" else "queued")
+            store.save(db, cycle)
+        else:
+            _interrupt(db, cycle, "上次运行中断，部分请求结果未知。请先核实写入和计费情况，再手动重试。")
 
 
 def _manual_event(db, cycle, action):
@@ -171,6 +179,11 @@ class CycleService:
                                   "开始执行 · " + run["build"])
             store.save(db, cycle)
         try:
+            if delegate_store.preparing(cycle):
+                from . import delegate_flow
+                cycle = delegate_flow.advance(self, cycle)
+                if cycle is None:
+                    return True
             cycle_execution.execute(self, cycle, check_build)
         except Exception:
             LOG.exception("Cycle interrupted")

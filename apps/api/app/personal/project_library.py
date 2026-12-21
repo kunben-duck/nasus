@@ -51,8 +51,9 @@ _SCOPES = f"""
       AND (:q='' OR instr(lower(json_extract(w.inputs,'$.requirement')),:q) OR instr(lower(t.title),:q))
 """
 
-# Publishing a case creates a design to own it. Hide only copies made from an
-# explicit, unchanged requirement. The case still links to its actual owner.
+# Publishing a case creates a design to own it. Delegated case batches and
+# unchanged copies of linked requirements stay out of the requirement picker.
+# Their cases still link to the batch that owns the exact evidence.
 _REQUIREMENTS = f"""
     SELECT 'requirement' AS kind, d.id, substr(d.requirement,1,120) AS title, d.status, d.revision,
            origin.task_id, d.id AS design_id, iif(origin.task_id IS NULL,'design','agent') AS source,
@@ -74,7 +75,7 @@ _REQUIREMENTS = f"""
     LEFT JOIN designs linked ON linked.id=origin.linked_id AND linked.id!=d.id
         AND linked.project_id=d.project_id AND linked.mode!='imported'
         AND linked.requirement=d.requirement AND json(linked.dialogue)=json(d.dialogue)
-    WHERE d.project_id=:project AND d.mode!='imported' AND linked.id IS NULL
+    WHERE d.project_id=:project AND d.mode NOT IN ('imported','delegated') AND linked.id IS NULL
       AND (d.status!='draft' OR origin.revoked IS NOT 1)
       AND (:q='' OR instr(lower(d.requirement),:q) OR instr(lower(s.filename),:q))
 """
@@ -97,6 +98,7 @@ _CASES = f"""
            iif(r.confirmed,'confirmed','pending') AS status, r.revision, origin.task_id,
            d.id AS design_id, c.id AS case_id,
            CASE WHEN origin.task_id IS NOT NULL THEN 'agent'
+                WHEN d.mode='delegated' AND r.revision=1 THEN 'delegated'
                 WHEN d.mode='imported' THEN 'imported' ELSE 'design' END AS source,
            r.saved_at AS updated_at, r.rowid AS seq,
            coalesce(nullif(c.number,''),'TC-'||substr(c.id,1,12)) || ' · ' || substr(p.title,1,100) AS subtitle
@@ -111,6 +113,7 @@ _CASES = f"""
     ) origin ON origin.case_id=c.id AND origin.revision=r.revision
     WHERE d.project_id=:project AND d.status IN ('ready','confirmed')
       AND (:q='' OR instr(lower(p.title),:q)
+           OR (d.mode='delegated' AND (instr(lower(c.requirement_ref),:q) OR instr(lower(d.requirement),:q)))
            OR instr(lower(coalesce(nullif(c.number,''),'TC-'||substr(c.id,1,12))),:q)
            OR EXISTS (SELECT 1 FROM json_tree(r.content) WHERE type='text' AND instr(lower(atom),:q)))
 """

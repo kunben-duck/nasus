@@ -52,6 +52,11 @@ def _evaluate(cycle, run):
     counts = Counter(scope)
     results = {}
     blockers = []
+    delegation = cycle.get("delegation")
+    if delegation and (delegation["stage"] != "execution" or delegation["questions"]
+                       or not delegation["review"] or not delegation["criteria"]
+                       or delegation["reused"] + delegation["generated"] != len(current)):
+        blockers.append("全程测试尚未完成需求覆盖与用例复核")
     if any(cycle_ui.browser_case(c) for c in cases.values()) and not cycle.get("browser_authorized"):
         blockers.append("缺少浏览器操作授权")
     if counts != Counter(current):
@@ -221,6 +226,24 @@ def _evidence(assessed, priority):
     return lines
 
 
+def _delegated_scope(cycle):
+    d = cycle["delegation"]
+    lines = ["", "## 需求分析与用例复核", "",
+             f"- 需求 {_md(d['design_id'])} · v{d['design_revision']} · 补充 {len(d['answers'])} 次",
+             "- 可测性 " + _md(d["summary"]), "- 质量复核 " + _md(d["review"]),
+             f"- nasus 自动纳入 {d['generated']} 条，复用已确认用例 {d['reused']} 条"]
+    if d["code_summary"]:
+        lines.append("- 代码影响 " + _md(d["code_summary"]))
+    lines.extend("- 风险 " + _md(item) for item in d["risks"])
+    lines.extend(["", "| 用例 | 纳入方式 | 原文依据 |", "| --- | --- | --- |"])
+    for case in cycle["cases"]:
+        origin = "复用" if case["reused"] else "自动生成"
+        if prior := case.get("based_on"):
+            origin = f"基于 {prior['case_id']} v{prior['revision']} 另建"
+        lines.append(_row(case["number"], origin, case["basis"]))
+    return lines
+
+
 def make_report(cycle, run):
     """Build a frozen assessment. Model notes and historical passes never enter the gate."""
     assessed, blockers = _evaluate(cycle, run)
@@ -256,6 +279,8 @@ def make_report(cycle, run):
             lines.append("- " + _md(reason))
     if run.get("reason"):
         lines.extend(["", "本轮原因 " + _md(run["reason"])])
+    if cycle.get("delegation"):
+        lines.extend(_delegated_scope(cycle))
     lines.extend(["", *_evidence(assessed, run.get("priority", [])), "", "## 本地缺陷", "",
                   f"累计 {len(cycle['issues'])} 条，尚未关闭 {len(unresolved)} 条。"])
     for issue in cycle["issues"]:

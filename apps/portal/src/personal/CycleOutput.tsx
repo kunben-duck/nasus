@@ -4,11 +4,17 @@ import { runLabels, supportsBrowser, type Cycle } from './cycles'
 import { CycleBrowser } from './CycleBrowser'
 import type { BrowserTarget } from './browserTracks'
 import { followOutput, type OutputEvent } from './nodeOutput'
+import { latestActivities } from './delegation'
 
 const NodeMonitor = lazy(() => import('./NodeMonitor').then(module => ({ default: module.NodeMonitor })))
 
 type Props = { cycle: Cycle; target?: BrowserTarget }
 type Mode = 'browser' | 'output'
+const labels: Record<string, string> = {
+  'activity.completed': '已完成', 'activity.started': '进行中', 'activity.failed': '失败',
+  'activity.unknown': '待核实', 'activity.blocked': '已阻塞', 'activity.waiting': '等待中',
+  'activity.pending': '待开始', 'activity.stopped': '已停止',
+}
 
 // One read-only subscription shared by the inline view and the full monitor.
 // Neither closing a view nor replaying a run can issue execution commands.
@@ -42,6 +48,17 @@ function CycleWatch({ cycle, mode, target, onClose }: Props & { mode?: Mode; onC
   }, [id])
 
   const latest = cycle.runs.at(-1)?.id ?? ''
+  if (!mode && !supportsBrowser(cycle)) {
+    const activities = latestActivities(events, latest)
+    return <section className="dgActivity" aria-label="协作动态">
+      <small>协作动态 · {connection}</small>
+      {activities.map(([id, node]) => <div key={id} data-state={node.state}>
+        <strong title={node.label}>{node.label}</strong>
+        <span title={node.detail}>{node.detail}</span>
+        <small>{labels[node.state] ?? '更新中'}</small>
+      </div>)}
+    </section>
+  }
   if (!mode) return <CycleBrowser key={latest} compact events={events} runId={latest} connection={connection} />
   return <Suspense fallback={<small>正在打开周期节点记录…</small>}>
     <NodeMonitor events={events} currentTurn={latest} cycleRuns={cycle.runs}
@@ -67,7 +84,7 @@ export function CycleOutput({ cycle, target }: Props) {
         {active ? '查看实时输出' : '查看节点回放'}
       </button>
     </div>
-    {(mode || (active && browser)) && <CycleWatch key={cycle.id} cycle={cycle} mode={mode} target={focus}
+    {(mode || (active && (browser || cycle.delegation))) && <CycleWatch key={cycle.id} cycle={cycle} mode={mode} target={focus}
       onClose={() => { dismiss(target); open(undefined) }} />}
   </>
 }

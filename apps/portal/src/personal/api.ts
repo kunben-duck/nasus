@@ -3,7 +3,7 @@ import type { Delivery, TaskSummary } from './tasks'
 export type Model = { id: string; name: string; url: string; model: string; active: number }
 export type Status = 'draft' | 'queued' | 'unlocking' | 'sending' | 'waiting' | 'failed' | 'unknown' | 'cancelled' | 'ready' | 'confirmed' | 'scope' | 'paused'
 export type Summary = {
-  id: string; project_id: string; title: string; status: Status; revision: number; mode?: 'auto' | 'staged' | 'imported'
+  id: string; project_id: string; title: string; status: Status; revision: number; mode?: 'auto' | 'staged' | 'imported' | 'delegated'
 }
 export type Workspace = {
   agent_enabled?: boolean
@@ -26,7 +26,7 @@ export type Point = { id: string; title: string; criteria: number[]; cases: Test
 export type Design = Omit<Summary, 'title'> & {
   coverage?: Delivery['coverage']
   requirement: string
-  mode: 'auto' | 'staged' | 'imported'
+  mode: NonNullable<Summary['mode']>
   scope: Scope[]
   source?: { filename: string; digest: string }
   dialogue: { questions: string[]; answer?: string }[]

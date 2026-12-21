@@ -53,13 +53,15 @@ def upgrade(db):
         db.rollback()
 
 
-def ranked(db, project, query, *, limit=24, generation=False):
+def ranked(db, project, query, *, limit=24, generation=False, confirmed_only=False):
     from .agent_cases import VISIBLE_REVISION, _SELECT, _item
     # Very short or stop-word identifiers (e.g. "A", "TC") still have an exact lookup.
     exact = normalized(query)
     if not exact:
         return []
     scope = " AND (r.confirmed=1 OR (d.mode='imported' AND r.revision=1))" if generation else ""
+    if confirmed_only:
+        scope = " AND r.confirmed=1"
     exact_rows = db.execute(_SELECT + scope + """
         AND lower(coalesce(nullif(c.number,''),'TC-'||substr(c.id,1,12)))=?
         ORDER BY r.confirmed DESC,c.rowid DESC LIMIT ?""", (project, exact, limit)).fetchall()

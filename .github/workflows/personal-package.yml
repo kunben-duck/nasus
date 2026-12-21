@@ -4,7 +4,16 @@ on:
   workflow_dispatch:
   push:
     branches: [1201/nasus-personal]
-    paths: [scripts/verify-personal-ui.mjs]
+    paths:
+      - .github/workflows/personal-package.yml
+      - scripts/verify-personal-ui.mjs
+      - scripts/verify_personal_delegate.py
+      - scripts/personal.spec
+      - scripts/personal_entry.py
+      - apps/api/app/personal/delegate*.py
+      - apps/api/app/personal/cycle_*.py
+      - apps/api/app/personal/launcher.py
+      - apps/portal/src/personal/**/*
 
 permissions:
   contents: read
@@ -40,7 +49,7 @@ jobs:
         run: npm run verify:personal
       - run: npm run build:personal
         if: github.event_name == 'push'
-      - name: Test Windows source startup and autonomous UI execution
+      - name: Test Windows source startup, delegation, browser and signoff
         if: runner.os == 'Windows'
         env:
           NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}
@@ -51,9 +60,11 @@ jobs:
         env:
           NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}
         run: node scripts/personal.mjs package
-      - name: Test Windows executable startup and autonomous UI execution
+      - name: Test Windows executable startup, task recovery, browser retest and signoff
         if: runner.os == 'Windows'
-        run: node scripts/verify-personal-ui.mjs --packaged
+        env:
+          NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: node scripts/verify-personal-ui.mjs --packaged --with-handoff
       - name: Exercise packaged workspace, Excel and history lookup
         if: github.event_name == 'workflow_dispatch'
         run: npm run verify:personal-package

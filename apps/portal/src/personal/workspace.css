@@ -15,7 +15,9 @@
 .workTabs button[aria-current=page],.codeTabs button[aria-pressed=true] { background:var(--selected); color:var(--blue); font-weight:550 }
 .codeTabs { width:min(1060px,92%); margin:20px auto 0; gap:4px }
 .codeTabs button { font-size:13px; padding:6px 12px }
-.libraryNotice { width:min(1060px,92%); margin:16px auto; padding:6px 12px; background:var(--selected); border-radius:12px }
+.libraryNotice { width:min(1060px,92%); margin:16px auto; padding:6px 12px; background:var(--selected); border-radius:12px; flex-wrap:wrap }
+.libraryNotice .libraryDelegate { background:var(--raised) }
+.importDialog footer { flex-wrap:wrap; justify-content:flex-end }
 .libraryNotice button { color:var(--blue) }
 .libraryNotice button:last-child { margin-left:auto }
 .projectDialog { width:min(420px,92vw) }

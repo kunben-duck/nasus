@@ -153,13 +153,14 @@ def _check_expectations(case, source, previous=None):
 
 
 def plan(config: ModelConfig, key: str, meter, *, requirement: str, answer: str, question: str,
-         history: list, context: dict) -> dict:
+         history: list, context: dict, execution_guide: str = "") -> dict:
     """Plan only the current question on follow-up; never apply a historical edit."""
     cases, records = _history(history)
     inputs = {"requirement": requirement, "question": question, "answer": answer,
               "history": records, "revisable_ids": [cid for cid, case in cases.items() if case.confirmed],
               "context": context}
-    result = _request(config, key, meter, _PLAN + (_FOLLOW_UP if question or answer else ""), inputs, _Plan)
+    result = _request(config, key, meter, _PLAN + (_FOLLOW_UP if question or answer else "") + execution_guide,
+                      inputs, _Plan)
     if not (result.questions or result.points or result.reuse or result.revisions):
         raise ModelError("生成模型未提供测试点、澄清问题或历史用例处理建议。")
     _unique(result.questions, "问题")
@@ -188,7 +189,8 @@ def plan(config: ModelConfig, key: str, meter, *, requirement: str, answer: str,
     return result.model_dump(exclude_none=True)
 
 
-def generate(config: ModelConfig, key: str, meter, *, points: list, context: dict) -> list[list[dict]]:
+def generate(config: ModelConfig, key: str, meter, *, points: list, context: dict,
+             execution_guide: str = "") -> list[list[dict]]:
     """Generate a single numbered batch and restore the caller's point order."""
     if not 1 <= len(points) <= planning.BATCH_SIZE:
         raise ModelError("每批需要 1 到 3 个测试点。")
@@ -203,7 +205,7 @@ def generate(config: ModelConfig, key: str, meter, *, points: list, context: dic
     for entry in inputs["points"]:
         if hint := outcome_hint(entry["source"]):
             entry["result_quote"] = hint
-    batch = _request(config, key, meter, planning.BATCH + _BATCH, inputs, planning.Batch)
+    batch = _request(config, key, meter, planning.BATCH + _BATCH + execution_guide, inputs, planning.Batch)
     numbered = {item.number: item.cases for item in batch.items}
     if len(numbered) != len(batch.items) or set(numbered) != set(range(1, len(selected) + 1)):
         raise ModelError("生成模型必须为本批每个测试点返回一组用例，编号不能缺失、重复或越界。")

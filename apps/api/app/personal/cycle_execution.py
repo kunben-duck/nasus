@@ -91,8 +91,11 @@ def _case(service, cycle, case, requires):
         if not prepared or service.stop.is_set():
             return None
         case, requires = prepared
-    node = ((new_id(), "browser", "浏览器 · " + case["number"]) if browser else
-            (new_id(), "executor", "执行 · " + case["number"]))
+    label = case["number"]
+    if cycle.get("delegation"):
+        label += " · " + case["content"]["title"][:60]
+    node = ((new_id(), "browser", "浏览器 · " + label) if browser else
+            (new_id(), "executor", "执行 · " + label))
     with service.ws.transaction(write=True) as db:
         if db.execute("SELECT status FROM test_cycles WHERE id=?", (cycle["id"],)).fetchone()[0] != "running":
             return None
@@ -213,7 +216,7 @@ def _review(service, cycle, run):
 
 def execute(service, cycle, check_build):
     run = cycle["runs"][-1]
-    check, error = _verify(service, cycle, check_build, [], "执行前检查")
+    check, error = _verify(service, cycle, check_build, [run["admission"]] if run.get("admission") else [], "执行前检查")
     requires = [check, *run.get("activities", {}).values()]
     if not error:
         completed = {r["case_id"] for r in run["results"]}

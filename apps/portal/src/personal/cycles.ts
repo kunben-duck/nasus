@@ -1,9 +1,11 @@
 import type { Content } from './api'
+import type { Delegation } from './delegation'
 
 export type CycleStatus = 'queued' | 'running' | 'paused' | 'blocked' | 'awaiting_issue'
   | 'waiting_fix' | 'awaiting_signoff' | 'returned' | 'released' | 'stale'
 
 export type CycleSummary = {
+  design_id?: string; stage?: Delegation['stage']
   id: string; project_id: string; title: string; environment: string; build: string
   status: CycleStatus; revision: number; updated_at: string; created_at: string
 }
@@ -33,11 +35,12 @@ export type Step = HttpStep | UIStep
 export type CaseRef = Pick<Candidate, 'case_id' | 'revision' | 'design_revision'>
 export type Binding = CaseRef & { steps: Step[] }
 type TestCase = Candidate & Binding & {
+  reused?: boolean; basis?: string
   auto_ui?: boolean; plan_error?: string; plan_source?: '' | 'local' | 'model' | 'unresolved'
 }
 
-export function supportsBrowser(cycle: Pick<Cycle, 'auto_ui' | 'cases'>) {
-  return !!cycle.auto_ui || cycle.cases.some(item => item.auto_ui || item.steps.some(step => step.method === 'UI'))
+export function supportsBrowser(cycle: Pick<Cycle, 'auto_ui' | 'cases' | 'delegation'>) {
+  return (!cycle.delegation && !!cycle.auto_ui) || cycle.cases.some(item => item.auto_ui || item.steps.some(step => step.method === 'UI'))
 }
 
 export function uiStepText(step: UIStep) {
@@ -54,7 +57,7 @@ export type Start = {
 
 export type Action = {
   revision: number; action: 'pause' | 'resume' | 'retry' | 'regress' | 'file' | 'assign'
-    | 'fixed' | 'sign' | 'return' | 'supplement'
+    | 'fixed' | 'sign' | 'return' | 'supplement' | 'clarify'
   issue_id?: string; owner?: string; note?: string; build?: string; name?: string
   report_id?: string; cases?: Binding[]; browser_authorized?: boolean; auto_cases?: CaseRef[]
 }
@@ -81,6 +84,7 @@ export type Issue = {
   history: { at: string; build: string; text: string; run_id: string; kind?: string }[]
 }
 export type Cycle = CycleSummary & {
+  delegation?: Delegation
   auto_ui?: boolean; entry_path?: string; model_planning?: boolean; build_source?: 'manual' | 'probe' | 'unknown'
   origin: string; build_path: string; build_field: string; auto_regress: boolean; auto_bug: boolean
   allow_writes: boolean; browser_authorized?: boolean; parallel_review: boolean; cases: TestCase[]

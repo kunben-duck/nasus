@@ -15,9 +15,10 @@ const fields = { number: '用例编号', reference: '关联需求', point: '测�
 
 const titles = { attachment: '附加需求文档', requirement: '新增需求', cases: '导入历史用例' }
 
-export function FileImport({ project, mode, close, onText, onSaved }: {
+export function FileImport({ project, mode, close, onText, onSaved, onDelegate }: {
   project: string; mode: keyof typeof titles; close: () => void
   onText: (doc: DocumentSource) => void; onSaved: (id: string, count?: number) => void
+  onDelegate?: (id: string) => void
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const [source, setSource] = useState<Upload>()
@@ -47,12 +48,14 @@ export function FileImport({ project, mode, close, onText, onSaved }: {
       setSource(data)
     })
   }
-  function submitText() {
+  const invalidText = busy || !text.trim() || text.length > 16000 || (mode === 'requirement' && !project.trim())
+  function submitText(delegate = false) {
     if (mode === 'attachment' && doc) onText(doc)
     if (mode === 'requirement') void perform(async () => {
       const result = await api<{ id: string }>('designs',
         { project: project.trim(), requirement: text.trim(), source_id: doc?.id }, receipt.current)
-      onSaved(result.id)
+      if (delegate && onDelegate) onDelegate(result.id)
+      else onSaved(result.id)
     })
   }
   function remap(sheet: string, columns?: Columns) {
@@ -104,8 +107,10 @@ export function FileImport({ project, mode, close, onText, onSaved }: {
           setSource(undefined)
           setError('')
         }}>移除文档</button>}
-        <button className="primary" disabled={busy || !text.trim() || text.length > 16000 || (mode === 'requirement' && !project.trim())}
-          onClick={submitText}>{mode === 'attachment' ? '附加到对话' : '保存到需求库'}</button>
+        <button className={mode === 'requirement' && onDelegate ? '' : 'primary'} disabled={invalidText}
+          onClick={() => submitText()}>{mode === 'attachment' ? '附加到对话' : '保存到需求库'}</button>
+        {mode === 'requirement' && onDelegate && <button className="primary" disabled={invalidText}
+          onClick={() => submitText(true)}>保存并交给 nasus 全程测试<i aria-hidden="true">arrow_forward</i></button>}
       </footer>
     </>}
     {source?.kind === 'table' && <>

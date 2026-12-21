@@ -31,9 +31,9 @@ export function CaseFields({ value, editing, busy, onChange }: {
   </fieldset>
 }
 
-function Revision({ item, designId, refresh, setEditing, imported, partial }: {
+function Revision({ item, designId, refresh, setEditing, mode, partial }: {
   item: TestCase; designId: string; refresh: () => Promise<void>; setEditing: (value: boolean) => void
-  imported: boolean; partial: boolean
+  mode: Design['mode']; partial: boolean
 }) {
   const newest = item.versions.at(-1)!
   const [revision, setRevision] = useState<number>()
@@ -68,7 +68,7 @@ function Revision({ item, designId, refresh, setEditing, imported, partial }: {
       <select aria-label="查看用例修订" value={current.revision} disabled={busy || !!draft}
         onChange={e => setRevision(Number(e.target.value))}>
         {item.versions.map(v => <option key={v.revision} value={v.revision}>
-          v{v.revision} · {v.revision === 1 ? (imported ? '导入原稿' : 'nasus 原稿') : v.confirmed ? '个人确认' : '已编辑'}
+          v{v.revision} · {v.revision === 1 ? (mode === 'imported' ? '导入原稿' : mode === 'delegated' ? 'nasus 自动纳入' : 'nasus 原稿') : v.confirmed ? '个人确认' : '已编辑'}
         </option>)}
       </select>
       {draft ? <span>未保存</span> : historical ? <span>历史版本 · 只读</span>
@@ -118,7 +118,7 @@ export function Cases({ design, refresh, editing, setEditing }: {
         })}
       </section>)}</nav>
       <Revision key={item.id} item={item} designId={design.id} refresh={refresh} setEditing={setEditing}
-        imported={design.mode === 'imported'} partial={!['ready', 'confirmed'].includes(design.status)} />
+        mode={design.mode} partial={!['ready', 'confirmed'].includes(design.status)} />
     </div>
   </section>
 }

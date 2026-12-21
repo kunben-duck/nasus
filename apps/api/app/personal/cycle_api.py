@@ -45,6 +45,16 @@ def router(service):
     def auto_start(project_id: str, command: store.AutoStart, key: Key):
         return service.dispatch(project_id, command, key)
 
+    @api.get("/delegate-defaults")
+    def defaults(project_id: str):
+        from . import delegate_store
+        with service.ws.transaction() as db:
+            return delegate_store.defaults(db, project_id)
+
+    @api.post("/delegate")
+    def delegate(project_id: str, command: store.Delegate, key: Key):
+        return service.dispatch(project_id, command, key)
+
     @api.get("/{identifier}")
     def detail(project_id: str, identifier: str):
         with service.ws.transaction() as db:

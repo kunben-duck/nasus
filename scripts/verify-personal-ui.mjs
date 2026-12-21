@@ -26,10 +26,11 @@ if (!packaged) {
 }
 const desktop = process.platform === 'darwin' ? 'Nasus Personal.app/Contents/MacOS/Nasus Personal'
   : 'Nasus Personal/Nasus Personal' + (win ? '.exe' : '')
-const exe = packaged
-  ? resolve(process.env.NASUS_PERSONAL_DISTPATH || 'output/personal/app', desktop)
-  : resolve(process.env.NASUS_PERSONAL_PYTHON || join('.nasus', 'personal-venv', win ? 'Scripts/python.exe' : 'bin/python'))
-assert.ok(existsSync(exe), 'Missing executable: ' + exe)
+const python = resolve(process.env.NASUS_PERSONAL_PYTHON || join('.nasus', 'personal-venv',
+  win ? 'Scripts/python.exe' : 'bin/python'))
+const executable = resolve(process.env.NASUS_PERSONAL_DISTPATH || 'output/personal/app', desktop)
+const handoff = process.argv.includes('--with-handoff')
+assert.ok(!handoff || packaged, '--with-handoff requires --packaged and a source Python environment')
 
 // No HTML id or selector matching the case. The expected text appears only after
 // the correct form interaction makes a real, same-origin request.
@@ -53,76 +54,180 @@ const target = createServer((request, response) => {
     requests.push(city)
     response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
     response.end(city === '上海' ? '可配送' : '地址错误')
+  } else if (request.method === 'GET' && url.pathname === '/availability') {
+    requests.push(url.pathname)
+    response.writeHead(200, { 'Content-Type': 'application/json' })
+    response.end(JSON.stringify({ available: true }))
   } else {
     response.writeHead(404).end()
   }
 })
 
-async function verify(url, targetUrl) {
+async function connect(url) {
   const html = await (await fetch(url)).text()
   const session = html.match(/name="personal-session" content="([^"]+)"/)?.[1]
   assert.ok(session, 'Personal page did not load')
   const bundle = html.match(/<script[^>]+src="(\/assets\/[^"]+\.js)"/)?.[1]
   assert.ok(bundle && (await fetch(url + bundle)).ok, 'Missing personal UI bundle')
   assert.equal((await (await fetch(url + '/readyz')).json()).status, 'ready')
-  async function api(path, body) {
+  return async function api(path, body, expectedError) {
     const post = body !== undefined
-    const csv = typeof body === 'string'
+    const file = typeof body === 'string'
     const response = await fetch(url + '/local/v1/' + path, {
       method: post ? 'POST' : 'GET',
       headers: { 'X-Personal-Session': session, 'Idempotency-Key': randomUUID(),
-        'Content-Type': csv ? 'text/csv' : 'application/json' },
-      body: csv ? body : JSON.stringify(body),
+        'Content-Type': file ? 'application/octet-stream' : 'application/json' },
+      body: file ? body : JSON.stringify(body),
       signal: AbortSignal.timeout(15000),
     })
+    if (expectedError) {
+      assert.equal(response.status, expectedError, path)
+      return response.json()
+    }
     if (!response.ok) throw new Error(path + ' failed: ' + response.status + ' ' + await response.text())
     if (response.headers.get('content-type') === 'image/jpeg') return Buffer.from(await response.arrayBuffer())
+    if (response.headers.get('content-type')?.startsWith('text/markdown')) return response.text()
     return response.json()
   }
+}
+
+async function importRequirement(api, base, project, targetUrl) {
+  const source = await api('files?name=delivery.md', '在城市输入框输入“上海”，点击“查询”按钮，页面显示“可配送”。\n' +
+    'GET /availability 返回 HTTP 200，available = true。')
+  const { id } = await api('designs', { project, source_id: source.id, requirement: source.text })
+  const design = await api('designs/' + id)
+  assert.equal(design.requirement, source.text)
+  const command = { design_id: id, design_revision: design.revision, url: targetUrl,
+    authorized: true, browser_authorized: true }
+  const unauthorized = await api(base + '/delegate', { ...command, authorized: false }, 409)
+  assert.match(unauthorized.message, /授权/)
+  const error = await api(base + '/delegate', command, 409)
+  assert.match(error.message, /模型/)
+  assert.deepEqual(await api(base), [])
+  return command
+}
+
+async function verifyOriginal(api, targetUrl) {
   const project = '配送测试'
   const { id: pid } = await api('projects', { name: project })
+  const root = 'projects/' + pid
+  const base = root + '/cycles'
+  await importRequirement(api, base, project, targetUrl)
+  console.log('Passed', process.platform, mode, 'requirement import and P5 model readiness guard')
   const csv = await api('files?name=ui.csv',
     '编号,标题,步骤,预期\nUI-001,配送查询,在城市输入框输入“上海”，点击“查询”按钮,页面显示“可配送”')
   const { id } = await api('files/' + csv.id + '/import', { project, columns: csv.columns, sheet: csv.sheet })
-  const root = 'projects/' + pid
   const [draft] = await api(root + '/case-search?q=UI-001')
   assert.equal(draft.design_id, id)
   await api('designs/' + id + '/cases/' + draft.case_id + '/revisions',
     { revision: draft.revision, content: draft.content, confirm: true })
-  const base = root + '/cycles'
   const [{ case_id, revision, design_revision }] = await api(base + '/cases')
   const cycle = await api(base + '/auto', { url: targetUrl, authorized: true, browser_authorized: true,
     cases: [{ case_id, revision, design_revision }] })
+  await verifyGate(api, base + '/' + cycle.id)
+  console.log('Passed', process.platform, mode, 'startup, approved case, automatic browser operation, assertion, replay and gate')
+}
+
+async function verifyGate(api, path) {
   let detail
   for (let n = 0; n < 240; n++) {
-    detail = await api(base + '/' + cycle.id)
+    detail = await api(path)
     if (!['queued', 'running'].includes(detail.status)) break
     await pause(250)
   }
   const run = detail.runs.at(-1)
   assert.equal(detail.status, 'awaiting_signoff', 'Automatic UI cycle stopped: ' +
-    JSON.stringify([detail.status, run.error, run.results.map(r => r.summary)]))
-  assert.equal(run.report.passed, 1)
+    JSON.stringify([detail.status, detail.delegation?.issue, run.error, run.results.map(r => r.summary)]))
+  assert.equal(run.report.passed, detail.delegation ? 2 : 1)
   assert.equal(detail.signature, null)
-  assert.deepEqual(requests, ['上海'])
-  const log = await api('cycles/' + cycle.id + '/output?limit=500')
+  assert.deepEqual(requests.splice(0).sort(), detail.delegation ? ['/availability', '上海'] : ['上海'])
+  const log = (await api('cycles/' + detail.id + '/output?limit=500')).filter(e => e.run_id === run.id)
+  assert.ok(log.some(e => e.kind === 'activity.dependencies'))
+  assert.ok(log.some(e => e.kind === 'report.created'))
+  if (detail.delegation && run.kind === 'initial') {
+    const roles = new Set(log.filter(e => e.kind === 'activity.completed').map(e => e.role))
+    for (const role of ['analyst', 'generator', 'reviewer', 'executor', 'browser']) {
+      assert.ok(roles.has(role), 'Missing completed P5 node: ' + role)
+    }
+    assert.ok(log.some(e => e.role === 'generator' && e.kind === 'progress'))
+    assert.ok(log.some(e => e.role === 'gate' && e.kind === 'activity.waiting'))
+  }
   const frame = log.findLast(e => e.kind === 'browser.frame' && JSON.parse(e.detail).has_image)
   assert.ok(frame, 'No browser screenshot was recorded')
-  const image = await api('cycles/' + cycle.id + '/browser/' + frame.activity_id + '/frames/' + JSON.parse(frame.detail).index)
+  const image = await api('cycles/' + detail.id + '/browser/' + frame.activity_id + '/frames/' + JSON.parse(frame.detail).index)
   assert.ok(image.length > 128 && image[0] === 0xff && image[1] === 0xd8)
-  console.log('Passed', process.platform, mode, 'startup, approved case, automatic browser operation, assertion, replay and gate')
+  return detail
 }
 
-const home = mkdtempSync(join(tmpdir(), 'nasus UI 验收-'))
-try {
-  target.listen(0, '127.0.0.1')
-  await once(target, 'listening')
-  const args = packaged ? [] : ['-m', 'apps.api.app.personal']
-  const app = spawn(exe, [...args, '--data-dir', home, '--port', '0', '--no-browser', '--no-tray'],
-    { cwd: packaged ? home : process.cwd(), stdio: 'inherit', windowsHide: true })
+async function delegate(api, targetUrl) {
+  const project = '全流程委托测试'
+  const { id } = await api('projects', { name: project })
+  const base = 'projects/' + id + '/cycles'
+  const command = await importRequirement(api, base, project, targetUrl)
+  await api('models', { name: '验收专用', url: 'https://model.invalid/v1', model: 'offline-delivery', api_key: randomUUID() })
+  const cycle = await api(base + '/delegate', command)
+  const path = base + '/' + cycle.id
+  const detail = await verifyGate(api, path)
+  assert.equal(detail.delegation.design_id, command.design_id)
+  assert.equal(detail.delegation.generated, 2)
+  assert.equal(detail.delegation.review, '覆盖完整')
+  assert.equal(detail.cases.length, 2)
+  const ids = cases => cases.map(c => c.case_id).sort()
+  assert.deepEqual(ids(detail.cases), ids(await api(base + '/cases')))
+  assert.equal(detail.runs[0].report.eligible, true)
+  console.log('Passed', process.platform, 'P5 source with offline model fixture: import, review, design, admission, HTTP, browser and gate')
+  return { path, detail }
+}
+
+async function sign(api, path, detail) {
+  const run = detail.runs.at(-1)
+  await api(path + '/actions', { revision: detail.revision, action: 'sign', name: '测试签署人',
+    note: '验收脚本模拟人工确认', report_id: run.report.id })
+  const signed = await api(path)
+  assert.equal(signed.status, 'released')
+  assert.equal(signed.signature.report_id, run.report.id)
+  assert.match(await api(path + '/report?run_id=' + run.id), /测试签署人/)
+  console.log('Passed', process.platform, mode, 'P5 explicit signoff and signed report export')
+}
+
+async function verifyHandoff(api, { path, detail }) {
+  // Reopen an existing reviewed task in the unmodified packaged executable.
+  // No model calls or credentials are needed for re-executing its frozen plan.
+  const reopened = await api(path)
+  assert.equal(reopened.status, 'awaiting_signoff')
+  assert.equal(reopened.runs[0].report.id, detail.runs[0].report.id)
+  await api(path + '/actions', { revision: reopened.revision, action: 'return',
+    note: '验证新一轮测试', report_id: reopened.runs[0].report.id })
+  const returned = await api(path)
+  assert.equal(returned.status, 'returned')
+  await api(path + '/actions', { revision: returned.revision, action: 'supplement',
+    note: '复测原范围', browser_authorized: true })
+  const retested = await verifyGate(api, path)
+  assert.equal(retested.runs.length, 2)
+  assert.notEqual(retested.runs[1].report.id, reopened.runs[0].report.id)
+  assert.deepEqual(retested.cases.map(c => c.case_id), reopened.cases.map(c => c.case_id))
+  await api(path + '/actions', { revision: retested.revision, action: 'sign', name: '测试签署人',
+    note: '旧报告不能准出', report_id: reopened.runs[0].report.id }, 409)
+  assert.equal((await api(path)).signature, null)
+  console.log('Passed', process.platform, mode, 'P5 reopen, return, HTTP and browser retest and new report')
+  await sign(api, path, retested)
+}
+
+async function launch(home, fixture, verify) {
+  const useDesktop = packaged && !fixture
+  const exe = useDesktop ? executable : python
+  assert.ok(existsSync(exe), 'Missing executable: ' + exe)
+  const marker = join(home, 'running.port')
+  // A Windows process terminated by the harness can leave a stale marker.
+  // Its predecessor has exited and its workspace lock has been released.
+  rmSync(marker, { force: true, maxRetries: 5, retryDelay: 200 })
+  const args = fixture ? ['-m', 'scripts.verify_personal_delegate', home] : [
+    ...(useDesktop ? [] : ['-m', 'apps.api.app.personal']),
+    '--data-dir', home, '--port', '0', '--no-browser', '--no-tray',
+  ]
+  const app = spawn(exe, args, { cwd: useDesktop ? home : process.cwd(), stdio: 'inherit', windowsHide: true })
   const exit = once(app, 'exit')
   try {
-    const marker = join(home, 'running.port')
     for (let n = 0; n < 600; n++) {
       if (existsSync(marker) && readFileSync(marker, 'ascii').trim()) break
       assert.equal(app.exitCode, null, 'Launcher exited during startup')
@@ -131,13 +236,30 @@ try {
     assert.ok(existsSync(marker), 'Timed out starting nasus')
     const port = readFileSync(marker, 'ascii').trim()
     assert.match(port, /^\d+$/)
-    await verify('http://127.0.0.1:' + port, 'http://127.0.0.1:' + target.address().port + '/delivery')
+    return await verify(await connect('http://127.0.0.1:' + port))
   } finally {
     if (app.exitCode === null) app.kill(win ? 'SIGTERM' : 'SIGINT')
     await exit
   }
+}
+
+const home = mkdtempSync(join(tmpdir(), 'nasus UI 验收-'))
+const isolated = mkdtempSync(join(tmpdir(), 'nasus UI 验收-'))
+try {
+  target.listen(0, '127.0.0.1')
+  await once(target, 'listening')
+  const url = 'http://127.0.0.1:' + target.address().port + '/delivery'
+  await launch(home, false, api => verifyOriginal(api, url))
+  if (!packaged || handoff) {
+    const record = await launch(isolated, true, async api => {
+      const result = await delegate(api, url)
+      if (!handoff) await sign(api, result.path, result.detail)
+      return result
+    })
+    if (handoff) await launch(isolated, false, api => verifyHandoff(api, record))
+  }
 } finally {
   target.close()
   target.closeAllConnections()
-  rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+  for (const dir of [home, isolated]) rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
 }

@@ -86,7 +86,7 @@ export function App() {
   const enabled = space.agent_enabled !== false
   const hasJobs = space.designs.some(d => pending(d.status)) || (enabled && (
     space.tasks.some(t => taskPending(t.status)) || taskPending(task?.status)))
-  const needsRoles = taskPath === 'task' || settings
+  const needsRoles = taskPath === 'task' || settings || page === 'cycles'
   const taskProjectId = task?.project_id ?? space.projects.find(p => p.name === project.trim())?.id
   const currentDraft = draftKey(path, project)
   const chats = space.tasks.filter(t => t.project_id === taskProjectId)
@@ -251,6 +251,11 @@ export function App() {
     if (name.trim()) void navigate(codeURL(name.trim()).slice(1))
   }
 
+  function cycleRoute(route = '') {
+    void navigate(workspacePath(project, 'cycles') + (route ? '/' + route : ''))
+  }
+  const delegate = enabled ? (id: string) => cycleRoute('start/' + id) : undefined
+
   async function runTask(commandBody: TaskCommand) {
     if (busy || opening || loadError || taskRoute(location.hash.slice(1)) !== taskPath) return false
     const creating = 'mode' in commandBody
@@ -373,6 +378,8 @@ export function App() {
       {saved && <div className="libraryNotice" role="status">
         {saved.count === undefined ? '已保存到需求库' : '已导入 ' + saved.count + ' 条历史用例'}
         <button onClick={() => void navigate(saved.id)}>{saved.count === undefined ? '查看需求' : '查看本批'}</button>
+        {delegate && saved.count === undefined && <button className="libraryDelegate"
+          onClick={() => delegate(saved.id)}>交给 nasus 全程测试</button>}
         <button aria-label="关闭提示" onClick={() => setSaved(undefined)}><i aria-hidden="true">close</i></button>
       </div>}
       {!enabled && taskPath && <p className="error taskError">nasus 对话功能已停用。你仍可查看历史对话，重新启用后即可继续。</p>}
@@ -388,9 +395,15 @@ export function App() {
           options={taskOptions} setOptions={setTaskOptions} submit={runTask} settings={() => setSettings(true)} refresh={reload} /> : null
       ) : page === 'cycles' ? <Suspense fallback={<p className="detail muted">正在读取测试周期…</p>}>
         <Cycles key={taskProjectId ?? project} projectId={taskProjectId} project={project}
+          route={path.split('/').slice(3).join('/')} navigate={route => {
+            if (path === location.hash.slice(1)) cycleRoute(route)
+          }}
+          enabled={enabled} designs={space.designs.filter(d => d.project_id === taskProjectId && d.mode !== 'imported' && d.mode !== 'delegated')}
+          {...configProps} settings={() => setSettings(true)}
+          importDocument={() => setImporting('requirement')}
           onAsk={text => void navigate(workspacePath(project, 'task'), { prefill: text })} />
       </Suspense> : library ? <ProjectLibrary page={library} projectId={taskProjectId} project={project} version={version}
-        open={id => void navigate(id)} attach={attach} busy={busy}
+        open={id => void navigate(id)} attach={attach} busy={busy} delegate={delegate}
         importCases={() => setImporting('cases')} importDocument={() => setImporting('requirement')} />
       : codeProject ? <Suspense fallback={<p className="detail muted">正在读取代码目录…</p>}>
         <CodePanel key={codeProject} project={codeProject} refresh={refresh} attach={attach}
@@ -401,7 +414,7 @@ export function App() {
         <header><h1>{titleOf(design.requirement)}</h1><span>{statusLabels[design.status]}</span></header>
         <div className="exchange">
           <small title={design.source?.digest}>{design.source?.filename} {design.mode === 'staged' ? '分阶段确认' :
-            design.mode === 'imported' ? '本机导入' : '一键生成'}</small>
+            design.mode === 'imported' ? '本机导入' : design.mode === 'delegated' ? '全程测试 · nasus 自动纳入' : '一键生成'}</small>
           {(!!design.scope.length || !!design.points.length) && <select aria-label="导出" value="" disabled={editing || scopeDirty}
             onChange={e => void exportFile(e.target.value)}>
             <option disabled value="">导出</option>
@@ -415,8 +428,11 @@ export function App() {
           <summary>{design.mode === 'imported' ? '导入记录' : '需求原文'}</summary>
           <p>{design.requirement}</p>
         </details>}
-        {design.mode !== 'imported' && <button disabled={busy || sending} onClick={() =>
-          attachRequirement()}>引用到对话</button>}
+        {design.mode !== 'imported' && design.mode !== 'delegated' && <div className="libraryActions">
+          <button disabled={busy || sending} onClick={() => attachRequirement()}>引用到对话</button>
+          {delegate && <button className="libraryDelegate" disabled={busy || sending}
+            onClick={() => delegate(design.id)}>交给 nasus 全程测试</button>}
+        </div>}
         {design.status === 'scope' && <details open><summary>历史测试范围</summary>
           <ul>{design.scope.map((p, i) => <li key={i}>{p.title}</li>)}</ul></details>}
         {!!selectedCount && design.status !== 'scope' && <p className="muted">
@@ -459,6 +475,7 @@ export function App() {
       else switchProject(name)
     }} />}
     {importing && <Suspense><FileImport project={project} mode={importing} close={() => setImporting(undefined)}
+      onDelegate={delegate && (id => { setImporting(undefined); delegate(id) })}
       onText={file => {
         setSource(file)
         if (!prompt.trim()) setPrompt('请根据所附需求设计测试用例。')

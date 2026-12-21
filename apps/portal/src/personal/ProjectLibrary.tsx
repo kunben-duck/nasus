@@ -19,6 +19,7 @@ type Props = {
   page: keyof typeof pages; projectId?: string; project: string; version: number
   open: (path: string) => void; attach: (resource: Resource) => void
   importCases: () => void; importDocument: () => void; busy: boolean
+  delegate?: (id: string) => void
 }
 const pageSize = 30
 
@@ -42,12 +43,13 @@ function badge(item: Resource) {
 function origin(item: Resource) {
   if (item.kind === 'import' || item.kind === 'scope') return
   if (item.source === 'imported') return '历史导入'
+  if (item.source === 'delegated') return 'nasus 自动纳入'
   if (item.source === 'agent') return 'nasus 生成'
   if (item.kind === 'case') return '需求生成'
   if (item.kind === 'report') return '代码分析'
 }
 
-function LibraryRow({ item, busy, project, open, attach }: Pick<Props, 'busy' | 'project' | 'open' | 'attach'> & {
+function LibraryRow({ item, busy, project, open, attach, delegate }: Pick<Props, 'busy' | 'project' | 'open' | 'attach' | 'delegate'> & {
   item: Resource
 }) {
   const path = pathFor(item, project)
@@ -69,6 +71,8 @@ function LibraryRow({ item, busy, project, open, attach }: Pick<Props, 'busy' | 
       {item.kind !== 'import' && <button className="libraryAttach" disabled={busy} onClick={() => attach(item)}>
         引用到对话
       </button>}
+      {delegate && item.kind === 'requirement' && <button disabled={busy} className="libraryDelegate"
+        onClick={() => delegate(item.id)}>交给 nasus 全程测试</button>}
     </div>
   </li>
 }
@@ -78,7 +82,7 @@ export function ProjectLibrary(props: Props) {
   return <LibraryList key={props.page + ':' + (props.projectId ?? props.project)} {...props} />
 }
 
-function LibraryList({ page, projectId, project, version, open, attach, importCases, importDocument, busy }: Props) {
+function LibraryList({ page, projectId, project, version, open, attach, delegate, importCases, importDocument, busy }: Props) {
   const info = pages[page]
   const [filter, setFilter] = useState<Filter>('all')
   const [query, setQuery] = useState('')
@@ -155,7 +159,7 @@ function LibraryList({ page, projectId, project, version, open, attach, importCa
           共 {data.total} {imports ? '批' : '条'}{data.total > pageSize && ' · 当前 ' + (offset + 1) + '–' + (offset + data.items.length)}
         </div>
         <ul className="libraryRows">{data.items.map(item =>
-          <LibraryRow key={resourceKey(item)} item={item} project={project} busy={busy} open={open} attach={attach} />
+          <LibraryRow key={resourceKey(item)} item={item} project={project} busy={busy} open={open} attach={attach} delegate={delegate} />
         )}</ul>
         {data.total > pageSize && <div className="libraryPages">
           <button disabled={!offset} onClick={() => setOffset(offset - pageSize)}>上一页</button>
