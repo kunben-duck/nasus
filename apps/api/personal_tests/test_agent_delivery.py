@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 
-from apps.api.app.personal import agent_store as store, project_library, provider
+from apps.api.app.personal import agent_artifacts, agent_store as store, project_library, provider
 from apps.api.app.personal.agent_artifacts import Decision
 from apps.api.app.personal.agent_service import AgentService, recover
 from apps.api.app.personal.storage import Conflict, Workspace
@@ -225,6 +225,9 @@ class DeliveryTests(unittest.TestCase):
         result = self.submit(mode="staged")
         self.assertEqual(result["status"], "ready", result["error"])
         scope = result["delivery"]["scopes"][0]
+        first_turn = result["messages"][0]["turn_id"]
+        self.assertEqual(scope["turn_id"], first_turn)
+        self.assertEqual(result["delivery"]["questions"][0]["turn_id"], first_turn)
         self.assertEqual(result["delivery"]["coverage"][0]["state"], "scope")
         self.assertFalse(scope["confirmed"])
         self.assertFalse(result["delivery"]["drafts"])
@@ -241,6 +244,10 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(ready["delivery"]["coverage"][0]["state"], "draft")
         self.assertIn("旧地址怎么办", ready["messages"][-1]["content"])
         draft = ready["delivery"]["drafts"][0]
+        self.assertNotEqual(first_turn, receipt["turn_id"])
+        self.assertEqual([m["turn_id"] for m in ready["messages"]], [first_turn] * 2 + [receipt["turn_id"]] * 2)
+        self.assertEqual(ready["delivery"]["scopes"][0]["turn_id"], first_turn)
+        self.assertEqual(draft["turn_id"], receipt["turn_id"])
         self.assertFalse(self.ws.overview()["designs"])
         confirm = Decision(revision=ready["revision"], action="confirm", target=draft["id"])
         received = self.service.dispatch("confirm-case", confirm, self.tid)
@@ -250,10 +257,36 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(len(self.ws.overview()["designs"]), 1)
         self.assertEqual(self.detail()["delivery"]["coverage"][0]["state"], "confirmed")
         current = self.detail()["delivery"]["drafts"][0]
+        self.assertEqual(current["turn_id"], receipt["turn_id"])
         from apps.api.app.personal.design import Case
         self.ws.edit_case(current["design_id"], current["case_id"], 1,
                           Case.model_validate(dict(CASE, title="改版后回读")), True)
         self.assertEqual(self.detail()["delivery"]["coverage"][0]["state"], "review")
+
+    def test_follow_up_keeps_previous_outputs_on_their_own_turn_even_without_a_reply(self):
+        first = self.service.dispatch("first", store.Start(project="文章", message="分析回归范围"))
+        self.tid = first["id"]
+        with self.ws.transaction(write=True) as db:
+            project = db.execute("SELECT project_id FROM agent_tasks WHERE id=?", (self.tid,)).fetchone()[0]
+            db.execute("""INSERT INTO code_roots(id,project_id,path,identity,exclusions)
+                          VALUES('root',?,'/example','test','')""", (project,))
+            agent_artifacts.put(db, first, "reports", report_id="report", root_id="root",
+                                summary="历史报告", recommendations=[], selected=[], files=[])
+            agent_artifacts.put(db, first, "reuse", case_id="case", title="旧用例", reason="行为相同", revision=1)
+            agent_artifacts.put(db, first, "warning", text="请核对基线", intent="analyze")
+        self.service.dispatch("stop", store.Action(revision=self.detail()["revision"], action="stop"), self.tid)
+        second = self.service.dispatch("follow", store.Message(revision=self.detail()["revision"],
+                                       message="请解释一下回归范围"), self.tid)
+        self.queue = [lambda body: {"role": "assistant", "content": "这是一次普通追问。"}]
+        self.assertTrue(self.service.process_next())
+        result = self.detail()
+        self.assertEqual([m["turn_id"] for m in result["messages"]], [first["turn_id"], second["turn_id"],
+                                                                      second["turn_id"]])
+        delivery = result["delivery"]
+        self.assertEqual(delivery["reports"][0]["turn_id"], first["turn_id"])
+        self.assertEqual(delivery["reuse"][0]["turn_id"], first["turn_id"])
+        self.assertEqual(delivery["change_warning"], "请核对基线")
+        self.assertEqual(delivery["change_warning_turn_id"], first["turn_id"])
 
     def test_model_omission_does_not_shrink_the_source_checklist(self):
         self.queue = ["design_tests", outline(), batch()]

@@ -1,8 +1,9 @@
-import { useRef, useState } from 'react'
+import { lazy, Suspense, useRef, useState } from 'react'
 import type { Summary } from './api'
 import { codeURL } from './code'
-import { TaskDrafts } from './TaskDrafts'
 import { caseLink, type Delivery, type TaskDecision, type TaskPoint, type TaskReport, type TaskStatus } from './tasks'
+
+const TaskDrafts = lazy(() => import('./TaskDrafts').then(m => ({ default: m.TaskDrafts })))
 
 type Controls = {
   disabled: boolean; submit: (decision: TaskDecision) => Promise<boolean>; setDirty: (changed: boolean) => void
@@ -98,43 +99,66 @@ function Regression({ report, project, disabled, submit, setDirty }: Controls & 
   </section>
 }
 
-export function TaskDelivery({ delivery, designs, project, status, disabled, submit, setDirty, reply }: Controls & {
+export function TaskDelivery({ delivery, latest, linkedDraft, designs, project, status, disabled, submit, setDirty, reply }: Controls & {
+  latest: boolean; linkedDraft?: string
   delivery: Delivery; designs: Summary[]; project: string; status: TaskStatus; reply: (text: string) => void
 }) {
   const edited = useRef(new Set<string>())
+  const [editing, setEditing] = useState(false)
+  const [view, setView] = useState({ latest, open: latest || !!linkedDraft })
+  // Collapse when a new turn starts, but never unmount unsaved edits.
+  const expanded = editing || (view.latest === latest && view.open)
   const { questions, scopes, drafts, reuse, reports, change_warning: warning } = delivery
   const canContinue = ['ready', 'stopped', 'failed'].includes(status)
-  const waiting = warning || questions.some(q => !q.answer) || scopes.some(s => !s.confirmed)
-  if (!waiting && !questions.length && !scopes.length && !drafts.length && !reuse.length && !reports.length) return null
+  const waiting = Number(!!warning) + questions.filter(q => !q.answer).length + scopes.filter(s => !s.confirmed).length
+  const pending = drafts.filter(d => d.status === 'draft').length
+  const summary = [
+    questions.length && questions.length + ' 个问题',
+    scopes.length && '测试范围',
+    drafts.length && drafts.length + ' 条用例',
+    reuse.length && reuse.length + ' 条复用建议',
+    reports.length && reports.length + ' 份回归报告',
+    warning && '比较依据有变',
+  ].filter(Boolean).join(' · ')
   function controls(key: string, continues = false): Controls {
     return { disabled: disabled || (continues && !canContinue), submit, setDirty: changed => {
       if (changed) edited.current.add(key)
       else edited.current.delete(key)
+      setEditing(edited.current.size > 0)
       setDirty(edited.current.size > 0)
     } }
   }
-  // A decision targets the latest occurrence when a report is reused in this task.
-  const latestReports = new Map(reports.map(report => [report.report_id, report]))
-  return <section className="taskDelivery" aria-label="任务成果">
-    <header><h2>任务成果</h2>{disabled && <span>暂不可提交决策</span>}</header>
-    {waiting && <p className="muted">{!disabled && !canContinue ? '请先处理上一轮暂停原因。' :
-      '回答问题、确认范围或重新分析会继续执行任务，可能调用模型并计费。'}</p>}
-    {warning && <div className="changeWarning">
-      <p role="alert">{warning}</p>
-      <button disabled={disabled || !canContinue} onClick={() => void submit({ action: 'accept_change', target: 'change' })}>
-        确认变化并重新分析</button>
+  return <section className="taskDelivery" aria-label="本轮成果">
+    <button className="deliveryToggle" type="button" aria-expanded={expanded} disabled={editing}
+      onClick={() => setView({ latest, open: !expanded })}>
+      <i aria-hidden="true">{expanded ? 'expand_more' : 'chevron_right'}</i>
+      <strong>本轮成果</strong><span>{summary}</span>
+      {waiting > 0 && <small>待处理 {waiting}</small>}
+      {pending > 0 && <small>待复核 {pending}</small>}
+      {editing && <small>编辑中</small>}
+    </button>
+    {expanded && <div className="deliveryBody">
+      {waiting > 0 && <p className="muted">{!disabled && !canContinue ? '请先处理上一轮暂停原因。' :
+        '回答问题、确认范围或重新分析会继续执行任务，可能调用模型并计费。'}</p>}
+      {warning && <div className="changeWarning">
+        <p role="alert">{warning}</p>
+        <button disabled={disabled || !canContinue} onClick={() => void submit({ action: 'accept_change', target: 'change' })}>
+          确认变化并重新分析</button>
+      </div>}
+      {questions.map(q => <Question key={q.id} item={q} reply={reply} disabled={disabled} />)}
+      {scopes.map(s => <Scope key={s.id} item={s} {...controls(s.id, true)} />)}
+      {reports.map(r => <Regression key={r.report_id} report={r} project={project} {...controls(r.report_id)} />)}
+      {!!reuse.length && <details open>
+        <summary>历史用例建议 · {reuse.length} 条</summary>
+        {reuse.map((c, i) => <p key={c.case_id + ':' + i}>
+          {c.design_id ? <a href={caseLink(c.design_id, c.case_id)}>{c.title}</a> : <strong title={c.case_id}>{c.title}</strong>}
+          {c.revision && ' · v' + c.revision}{c.confirmed === false && ' · 未确认'}{c.outdated && ' · 修订已变更'} · {c.reason}
+          {c.source && <small> · 依据：{c.source}</small>}
+        </p>)}
+      </details>}
+      {!!drafts.length && <Suspense fallback={<p role="status">正在读取用例草稿…</p>}>
+        <TaskDrafts drafts={drafts} designs={designs} linkedId={linkedDraft} {...controls('drafts')} />
+      </Suspense>}
     </div>}
-    {questions.map(q => <Question key={q.id} item={q} reply={reply} disabled={disabled} />)}
-    {scopes.map(s => <Scope key={s.id} item={s} {...controls(s.id, true)} />)}
-    {[...latestReports.values()].map(r => <Regression key={r.report_id} report={r} project={project} {...controls(r.report_id)} />)}
-    {!!reuse.length && <details open>
-      <summary>历史用例建议 · {reuse.length} 条</summary>
-      {reuse.map((c, i) => <p key={c.case_id + ':' + i}>
-        {c.design_id ? <a href={caseLink(c.design_id, c.case_id)}>{c.title}</a> : <strong title={c.case_id}>{c.title}</strong>}
-        {c.revision && ' · v' + c.revision}{c.confirmed === false && ' · 未确认'}{c.outdated && ' · 修订已变更'} · {c.reason}
-        {c.source && <small> · 依据：{c.source}</small>}
-      </p>)}
-    </details>}
-    {!!drafts.length && <TaskDrafts drafts={drafts} designs={designs} {...controls('drafts')} />}
   </section>
 }

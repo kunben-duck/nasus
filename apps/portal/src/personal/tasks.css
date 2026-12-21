@@ -27,14 +27,14 @@
 .transcript { max-height:55dvh; overflow:auto; position:relative; padding:2px 4px }
 .transcript article > h3 { display:flex; gap:10px; align-items:center; margin-bottom:5px; color:var(--blue) }
 .transcript article { margin-bottom:20px }
-.transcript .user p { white-space:pre-wrap; line-height:1.85 }
+.transcript .user > p { white-space:pre-wrap; line-height:1.85 }
 .taskMarkdown { line-height:1.75; overflow-wrap:anywhere }
 .taskMarkdown p,.taskMarkdown ul,.taskMarkdown ol { margin:.55em 0 }
 .taskMarkdown pre { overflow:auto; padding:12px; background:var(--fill); border-radius:8px }
 .taskMarkdown table { display:block; overflow-x:auto; border-collapse:collapse }
 .taskMarkdown td,.taskMarkdown th { border:1px solid var(--line); padding:4px 8px }
-.transcript .user h3 { justify-content:flex-end; color:var(--muted) }
-.transcript .user p { background:var(--fill); border-radius:17px 17px 4px 17px; margin-left:auto;
+.transcript .user > h3 { justify-content:flex-end; color:var(--muted) }
+.transcript .user > p { background:var(--fill); border-radius:17px 17px 4px 17px; margin-left:auto;
   max-width:86%; width:fit-content; padding:10px 16px }
 .taskPanel .error { width:100% }
 .taskPanel .progress,.taskAction { display:flex; align-items:center; gap:10px; flex-wrap:wrap;
@@ -71,14 +71,18 @@
 .traceRule button { display:block; margin-top:6px; background:var(--fill); color:var(--blue); font-size:13px; padding:5px 10px }
 .historyHits { max-height:360px; overflow:auto }
 .historyHits a { color:var(--blue) }
-.taskDelivery { margin:12px 0 22px; border:1px solid var(--line); border-radius:20px; padding:18px 22px; background:var(--raised) }
-.taskDelivery h2 { font-size:17px }
+.taskDelivery { margin-top:12px; border:1px solid var(--line); border-radius:14px; background:var(--raised) }
+.deliveryToggle { width:100%; padding:10px 12px; justify-content:flex-start; text-align:left; flex-wrap:wrap; gap:6px }
+.deliveryToggle i { color:var(--blue) }
+.deliveryToggle strong { font-weight:550 }
+.deliveryToggle span { color:var(--muted); margin-right:auto }
+.deliveryToggle small { padding:1px 7px; border-radius:8px; font-size:12px; background:var(--selected); color:var(--blue) }
+.deliveryBody { padding:0 16px 14px }
 .taskDelivery h3 { font-size:15px }
 .taskDelivery header,.taskDelivery footer { flex-wrap:wrap }
 .taskDelivery footer { margin-top:14px; justify-content:flex-end }
 .taskDelivery footer small { margin-right:auto }
-.taskDelivery > header { margin-bottom:10px }
-.taskDelivery > .muted { margin:6px 0 12px }
+.deliveryBody > .muted { margin:6px 0 12px }
 .taskDelivery p,.taskDelivery li,.taskDelivery small { white-space:pre-wrap }
 .taskDelivery button { font-size:13px }
 .taskDelivery .answer,.casePreview { background:var(--panel); padding:12px 15px; border-radius:12px; margin:10px 0 0 }
@@ -125,7 +129,8 @@
 .roleSettings input { resize:none }
 @media (max-width:540px) {
   .taskInputs .taskDesign { flex-basis:110px }
-  .taskDelivery,.taskComparison { padding:14px }
+  .deliveryBody { padding:0 10px 12px }
+  .taskComparison { padding:14px }
   .taskDelivery footer { gap:6px }
   .taskDelivery footer button { padding:8px 10px }
   .taskDelivery .step { gap:5px }

@@ -176,7 +176,7 @@ def detail(db, task_id):
     result["usage"] = [dict(r) for r in db.execute("""SELECT turn_id,role,state,tokens,served_model,created_at
                                                  FROM agent_calls WHERE task_id=? ORDER BY rowid""", (task_id,))]
     result["messages"] = []
-    for row in db.execute("""SELECT m.id,m.role,m.content,m.created_at,
+    for row in db.execute("""SELECT m.id,m.turn_id,m.role,m.content,m.created_at,
             CASE WHEN m.role='user' THEN json_extract(w.inputs,'$.resources') END AS refs,
             CASE WHEN m.role='assistant' THEN json_extract(w.progress,'$.requirement_id') END AS artifact
             FROM agent_messages m LEFT JOIN agent_work w

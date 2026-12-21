@@ -134,6 +134,7 @@ def delivery(db, tid):
         body = json.loads(row["body"])
         if row["kind"] == "warning":
             data["change_warning"] = body["text"]
+            data["change_warning_turn_id"] = row["turn_id"]
             continue
         if row["kind"] == "reports":
             if not db.execute("SELECT 1 FROM code_roots WHERE id=? AND active=1", (body["root_id"],)).fetchone():
@@ -166,7 +167,7 @@ def delivery(db, tid):
                                    (row["kind"] == "drafts" and body.get("status") == "confirmed")):
             body["outdated"] = active_revision(body["case_id"]) != body.get("revision")
         groups.setdefault(row["turn_id"], []).append((row["kind"], body))
-        data[row["kind"]].append(dict(body, id=row["id"]))
+        data[row["kind"]].append(dict(body, id=row["id"], turn_id=row["turn_id"]))
     data["coverage"] = requirement_coverage.trace(db, tid, groups)
     return data
 

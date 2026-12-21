@@ -74,12 +74,12 @@ function Published({ id, caseId }: { id: string; caseId?: string }) {
   </>
 }
 
-export function TaskDrafts({ drafts, designs, disabled, submit, setDirty }: {
+export function TaskDrafts({ drafts, designs, disabled, submit, setDirty, linkedId }: {
   drafts: TaskDraft[]; designs: Summary[]; disabled: boolean; submit: (decision: TaskDecision) => Promise<boolean>
+  linkedId?: string
   setDirty: (changed: boolean) => void
 }) {
   const review = useRef<HTMLElement>(null)
-  const [linkedId] = useState(() => location.hash.match(/^#task\/[^/]+\/draft\/([^/]+)$/)?.[1])
   const [id, setId] = useState(() => (drafts.find(d => d.id === linkedId)
     ?? drafts.find(d => d.status === 'draft') ?? drafts[0]).id)
   useEffect(() => {
@@ -97,8 +97,6 @@ export function TaskDrafts({ drafts, designs, disabled, submit, setDirty }: {
   }
   return <section className="deliveryItem draftReview" ref={review}>
     <header><h3>用例复核</h3><span>待确认 {pending}/{drafts.length}</span></header>
-    {linkedId && !drafts.some(d => d.id === linkedId) &&
-      <p className="changeWarning" role="status">未找到链接中的草稿，请重新选择。</p>}
     <select aria-label="选择用例草稿" value={item.id} disabled={!!edit}
       onChange={e => { setId(e.target.value); setSaved(false) }}>
       {drafts.map((d, i) => <option value={d.id} key={d.id}>

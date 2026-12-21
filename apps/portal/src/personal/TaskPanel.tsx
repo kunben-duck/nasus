@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { ChatPromptInput } from '../shared/ui/chat-composer/ChatPromptInput'
 import type { Summary } from './api'
 import type { DocumentSource } from './FileImport'
@@ -8,7 +8,7 @@ import { CaseSearch, Coverage } from './TaskEvidence'
 import { ResourceChips, ResourcePicker } from './ResourcePicker'
 import { MAX_RESOURCES, resourceKey, type Resource } from './resources'
 import {
-  roleLabels, roles, taskLabels, taskPending,
+  deliveriesByTurn, roleLabels, roles, taskLabels, taskPending,
   type Comparison, type RoleProps, type TaskCommand, type TaskDetail, type TaskMode, type TaskOptions,
 } from './tasks'
 
@@ -62,22 +62,49 @@ function TaskControl({ task, busy, submit }: Required<Pick<Props, 'task' | 'busy
   </>
 }
 
-function Transcript({ task }: { task: TaskDetail }) {
+function Transcript({ task, designs, project, disabled, submit, setDirty, reply }: {
+  task: TaskDetail; disabled: boolean; reply: (question: string) => void
+} & Pick<Props, 'designs' | 'project' | 'submit' | 'setDirty'>) {
   const log = useRef<HTMLDivElement>(null)
+  const editedTurns = useRef(new Set<string>())
+  const turns = useMemo(() => deliveriesByTurn(task.delivery), [task.delivery])
+  const [link] = useState(() => {
+    const id = location.hash.match(/^#task\/[^/]+\/draft\/([^/]+)$/)?.[1]
+    if (!id) return
+    const draft = task.delivery?.drafts.find(item => item.id === id)
+    return { id, turn: draft?.turn_id, count: task.messages.length }
+  })
   useEffect(() => {
+    // On a library deep link the draft editor, even in an older turn, owns the initial scroll.
+    if (link?.turn && link.count === task.messages.length) return
     const box = log.current
     if (box?.lastElementChild instanceof HTMLElement) box.scrollTop = box.lastElementChild.offsetTop
-  }, [task.messages.length])
+  }, [task.messages.length, link])
+  function markEdited(turn: string, changed: boolean) {
+    if (changed) editedTurns.current.add(turn)
+    else editedTurns.current.delete(turn)
+    setDirty(editedTurns.current.size > 0)
+  }
   return <div ref={log} className="transcript" role="log" aria-label="任务对话" tabIndex={0}>
-    {task.messages.map(m => <article key={m.id} className={m.role}>
-      <h3>{m.role === 'user' ? '你' : 'nasus'}<small>{time(m.created_at)}</small></h3>
-      {m.role === 'assistant'
-        ? <div className="taskMarkdown"><Suspense fallback={<p>{m.content}</p>}>
-          <MarkdownRenderer content={m.content} /></Suspense></div>
-        : <p>{m.content}</p>}
-      {m.resources && <ResourceChips items={m.resources} />}
-      {m.requirement_id && <a className="draftLink" href={'#' + m.requirement_id}>查看需求草稿</a>}
-    </article>)}
+    {link && !link.turn && <p className="changeWarning" role="status">未找到链接中的草稿，请从用例库重新选择。</p>}
+    {task.messages.map((m, index) => {
+      // A stopped turn may have saved work before producing an assistant message.
+      const next = task.messages[index + 1]
+      const result = m.turn_id !== next?.turn_id ? turns.get(m.turn_id) : undefined
+      return <article key={m.id} className={m.role}>
+        <h3>{m.role === 'user' ? '你' : 'nasus'}<small>{time(m.created_at)}</small></h3>
+        {m.role === 'assistant'
+          ? <div className="taskMarkdown"><Suspense fallback={<p>{m.content}</p>}>
+            <MarkdownRenderer content={m.content} /></Suspense></div>
+          : <p>{m.content}</p>}
+        {m.resources && <ResourceChips items={m.resources} />}
+        {m.requirement_id && <a className="draftLink" href={'#' + m.requirement_id}>查看需求草稿</a>}
+        {result && <TaskDelivery delivery={result} latest={!next} designs={designs} project={project}
+          linkedDraft={link?.turn === m.turn_id ? link.id : undefined}
+          disabled={disabled} status={task.status} submit={submit} reply={reply}
+          setDirty={changed => markEdited(m.turn_id, changed)} />}
+      </article>
+    })}
   </div>
 }
 
@@ -211,8 +238,6 @@ export function TaskPanel({ task, project, projectId, models, config, roleError,
         <small>{time(event.created_at)}</small> {event.text}</li>)}</ol>
       <small>最后更新 {time(task.updated_at)} · 版本 {task.revision}</small>
     </details>
-    <Transcript task={task} />
-    <TaskControl key={task.status} task={task} busy={busy} submit={submit} />
     {!!task.delivery?.coverage?.length && <Coverage rows={task.delivery.coverage}
       fill={disabled || source || prompt.trim() ? undefined : rule => {
         setOptions({ ...options, design_id: undefined, comparison: undefined })
@@ -220,11 +245,12 @@ export function TaskPanel({ task, project, projectId, models, config, roleError,
         form.current?.scrollIntoView({ block: 'center' })
         form.current?.querySelector('textarea')?.focus()
       }} />}
-    {task.delivery && <TaskDelivery delivery={task.delivery} designs={designs} project={project} disabled={disabled} status={task.status}
+    <Transcript task={task} designs={designs} project={project} disabled={disabled}
       submit={submit} setDirty={setDirty} reply={question => {
         if (!prompt.trim()) setPrompt('关于“' + question + '”：')
         form.current?.querySelector('textarea')?.focus()
-      }} />}
+      }} />
+    <TaskControl key={task.status} task={task} busy={busy} submit={submit} />
     {composer}
   </section>
 }

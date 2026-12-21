@@ -23,11 +23,13 @@ export type ModelRoles = Record<Role, string | null> & { capabilities: Record<st
 export type RoleProps = { models: Model[]; config?: ModelRoles; roleError: string; reloadRoles: () => void }
 export type TaskPoint = { title: string; source: string; included: boolean }
 export type TaskDraft = {
+  turn_id: string
   outdated?: boolean; issues?: string[]; grouped?: Content; history?: Content[]
   id: string; point: string; source: string; content: Content; case_id?: string; revision?: number
   original?: Content; conflict?: Content; reason?: string; status: 'draft' | 'confirmed' | 'rejected'; design_id?: string
 }
 export type TaskReport = {
+  turn_id: string
   report_id: string; root_id: string; summary: string; gaps: string[]; selected: string[]
   delta?: { added: number; updated: number; removed: number }
   recommendations: {
@@ -37,16 +39,43 @@ export type TaskReport = {
 }
 export type Delivery = {
   coverage?: { rule: string; state: 'confirmed' | 'missing' | 'question' | 'review' | 'scope' | 'pending' | 'excluded' | 'reuse' | 'draft'; links: string[] }[]
-  questions: { id: string; text: string; answer: string }[]
-  scopes: { id: string; points: TaskPoint[]; confirmed: boolean; automatic?: boolean }[]
+  questions: { id: string; turn_id: string; text: string; answer: string }[]
+  scopes: { id: string; turn_id: string; points: TaskPoint[]; confirmed: boolean; automatic?: boolean }[]
   drafts: TaskDraft[]
-  reuse: { case_id: string; title: string; reason: string; revision?: number; design_id?: string; confirmed?: boolean; outdated?: boolean; source?: string }[]
+  reuse: { turn_id: string; case_id: string; title: string; reason: string; revision?: number; design_id?: string; confirmed?: boolean; outdated?: boolean; source?: string }[]
   reports: TaskReport[]
   change_warning: string
+  change_warning_turn_id?: string
 }
+
+// Coverage spans multiple turns of the same requirement. Leave that rollup at conversation level.
+export function deliveriesByTurn(delivery?: Delivery) {
+  const turns = new Map<string, Delivery>()
+  function group(turn: string) {
+    let result = turns.get(turn)
+    if (!result) {
+      result = { questions: [], scopes: [], drafts: [], reuse: [], reports: [], change_warning: '' }
+      turns.set(turn, result)
+    }
+    return result
+  }
+  if (!delivery) return turns
+  for (const q of delivery.questions) group(q.turn_id).questions.push(q)
+  for (const s of delivery.scopes) group(s.turn_id).scopes.push(s)
+  for (const d of delivery.drafts) group(d.turn_id).drafts.push(d)
+  for (const c of delivery.reuse) group(c.turn_id).reuse.push(c)
+  // The save-selection command addresses only the latest occurrence of a report.
+  const reports = new Map(delivery.reports.map(r => [r.report_id, r]))
+  for (const r of reports.values()) group(r.turn_id).reports.push(r)
+  if (delivery.change_warning && delivery.change_warning_turn_id) {
+    group(delivery.change_warning_turn_id).change_warning = delivery.change_warning
+  }
+  return turns
+}
+
 export type TaskDetail = TaskSummary & {
   messages: {
-    id: string; role: 'user' | 'assistant'; content: string; created_at: string
+    id: string; turn_id: string; role: 'user' | 'assistant'; content: string; created_at: string
     resources?: Resource[]; requirement_id?: string
   }[]
   events: { seq: number; kind: string; text: string; created_at: string }[]
