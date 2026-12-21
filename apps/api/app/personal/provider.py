@@ -12,7 +12,7 @@ from threading import Lock
 from urllib.parse import urlsplit
 
 import httpx
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 
 from .design import Contract, SYSTEM
@@ -40,7 +40,7 @@ class ModelConfig(Contract):
 
     @field_validator("url")
     @classmethod
-    def external_https(cls, value: str) -> str:
+    def external_url(cls, value: str) -> str:
         url = value.strip().rstrip("/")
         try:
             parsed = urlsplit(url)
@@ -48,8 +48,8 @@ class ModelConfig(Contract):
             httpx.URL(url)
         except (ValueError, httpx.InvalidURL):
             raise PydanticCustomError("model_url", "模型地址格式有误，请检查主机名和端口。") from None
-        if parsed.scheme != "https" or not parsed.hostname or port == 0:
-            raise PydanticCustomError("model_url", "请填写完整的 HTTPS 模型地址，例如 https://gateway.example.com/v1。")
+        if parsed.scheme not in ("https", "http") or not parsed.hostname or port == 0:
+            raise PydanticCustomError("model_url", "请填写完整的 HTTPS 或 HTTP 模型地址，例如 https://gateway.example.com/v1。")
         if parsed.username is not None:
             raise PydanticCustomError("model_url", "模型地址不能包含账号或密码，请将密钥单独填入 API Key。")
         if "?" in url or "#" in url:
@@ -67,12 +67,20 @@ class ModelConfig(Contract):
         return url
 
     def chat_url(self) -> httpx.URL:
-        base = self.external_https(self.url)
+        base = self.external_url(self.url)
         return httpx.URL(base if base.endswith("/chat/completions") else base + "/chat/completions")
 
 
 class Connection(ModelConfig):
     api_key: SecretStr = Field(min_length=1, max_length=2048)
+    allow_http: bool = Field(default=False, exclude=True)
+
+    @model_validator(mode="after")
+    def confirm_http(self) -> Connection:
+        # Only a new connection needs consent. Saved models have immutable URLs.
+        if urlsplit(self.url).scheme == "http" and not self.allow_http:
+            raise PydanticCustomError("http_consent", "HTTP 会明文传输 API Key 和请求内容。请确认风险或使用 HTTPS。")
+        return self
 
 
 class ModelError(Exception):
@@ -164,7 +172,8 @@ class ModelKeys:
 def _prepare(url: httpx.URL, key: str, body: dict) -> httpx.Request:
     try:
         host = url.raw_host.decode("ascii")
-        addresses = socket.getaddrinfo(host, url.port or 443, type=socket.SOCK_STREAM)
+        port = url.port or (443 if url.scheme == "https" else 80)
+        addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
         if not addresses:
             raise ModelError("无法解析模型地址，请检查网络或 URL。")
         if any(_unusable_address(ipaddress.ip_address(a[4][0])) for a in addresses):
@@ -172,8 +181,10 @@ def _prepare(url: httpx.URL, key: str, body: dict) -> httpx.Request:
         # Pin this connection to a validated address without changing Host or TLS identity.
         request = httpx.Request(
             "POST", url, json=body, headers={"Authorization": "Bearer " + key},
-            extensions={"timeout": httpx.Timeout(120, connect=12).as_dict(), "sni_hostname": host},
+            extensions={"timeout": httpx.Timeout(120, connect=12).as_dict()},
         )
+        if url.scheme == "https":
+            request.extensions["sni_hostname"] = host
         request.url = url.copy_with(host=addresses[0][4][0])
         return request
     except OSError:
@@ -196,6 +207,8 @@ def post_chat(url: httpx.URL, key: str, body: dict):
             response.read()
             return response.json()
     except (httpx.ConnectError, httpx.ConnectTimeout):
+        if url.scheme == "http":
+            raise ModelError("无法连接 HTTP 模型，请检查网络、网关地址和端口。") from None
         raise ModelError("无法连接外部模型，请检查网络、URL 和证书。") from None
     except (httpx.HTTPError, OSError, ValueError):
         raise ModelError("未收到有效响应，结果未知，可能已计费。不会自动重发。", unknown=True) from None

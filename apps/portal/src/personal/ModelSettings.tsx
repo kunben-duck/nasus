@@ -4,6 +4,10 @@ import { roleLabels, roles, type Capability, type ModelRoles, type RoleProps } f
 
 type Props = RoleProps & { saved: (value: ModelRoles) => void; refresh: () => Promise<void>; close: () => void }
 
+function usesHttp(url: string) {
+  return /^http:\/\//i.test(url.trim())
+}
+
 export function ModelSettings({ models, config, saved, roleError, reloadRoles, refresh, close }: Props) {
   const dialog = useRef<HTMLDialogElement>(null)
   const [adding, setAdding] = useState(false)
@@ -37,6 +41,14 @@ export function ModelSettings({ models, config, saved, roleError, reloadRoles, r
     })
   }
 
+  function saveModel(form: HTMLFormElement) {
+    if (busy) return
+    const data = Object.fromEntries(new FormData(form))
+    const http = usesHttp(String(data.url))
+    if (http && !window.confirm('此网关使用明文 HTTP。测试和后续调用会明文传输 API Key 及请求内容，可能包括需求、代码和用例。建议使用 HTTPS。确认继续测试并保存吗？')) return
+    void save('models', http ? { ...data, allow_http: true } : data)
+  }
+
   function saveRoles(form: HTMLFormElement) {
     const data = new FormData(form)
     void perform(async () => {
@@ -66,13 +78,13 @@ export function ModelSettings({ models, config, saved, roleError, reloadRoles, r
     </header>
     {adding ? <form autoComplete="off" onSubmit={e => {
       e.preventDefault()
-      void save('models', Object.fromEntries(new FormData(e.currentTarget)))
+      saveModel(e.currentTarget)
     }}>
       <label>显示名称<input name="name" placeholder="例如：需求评审" maxLength={100} required /></label>
       <label>外部模型 URL<input name="url" type="url" placeholder="https://api.example.com/v1" required /></label>
       <label>模型名称<input name="model" required /></label>
       <label>API Key<input name="api_key" autoComplete="new-password" type="password" required /></label>
-      <p className="muted">支持公网和公司内网的 OpenAI 兼容 HTTPS 接口。可填基础地址或以 /chat/completions 结尾的完整地址。请将密钥单独填入 API Key。连接测试成功后，密钥存入系统凭据库。</p>
+      <p className="muted">支持 OpenAI 兼容的基础地址或完整的 /chat/completions 地址。建议使用 HTTPS。HTTP 会明文传输 API Key 和请求内容。测试成功后，密钥存入系统凭据库。</p>
       <footer>
         <button type="button" disabled={busy} onClick={() => { setAdding(false); setError('') }}>返回</button>
         <button className="primary" disabled={busy}>{busy ? '正在测试…' : '测试并保存'}</button>
@@ -84,6 +96,7 @@ export function ModelSettings({ models, config, saved, roleError, reloadRoles, r
         const capability = config?.capabilities[m.id]
         return <section className="modelRow" key={m.id} aria-label={m.name}>
           <div><strong>{m.name}</strong><small>{m.model} · {m.url}</small>
+            {usesHttp(m.url) && <small className="unsupported">HTTP 明文传输</small>}
             {capability ? <small role="status" className={capability.tools ? 'good' : 'unsupported'}>
               {capability.tools ? '支持工具调用' : '工具调用未通过'} · {capability.message}</small>
               : <small>工具调用未测试</small>}</div>

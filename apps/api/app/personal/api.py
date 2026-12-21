@@ -44,6 +44,8 @@ def _model_validation_message(exc: RequestValidationError) -> str:
         "api_key": "API Key 不能为空，最多 2048 个字符。",
     }
     for error in exc.errors():
+        if error["type"] == "http_consent":
+            return error["msg"]
         location = error.get("loc", ())
         if len(location) == 2 and location[0] == "body" and location[1] in fields:
             if location[1] == "url" and error["type"] == "model_url":
@@ -104,7 +106,7 @@ def create_app(workspace: Workspace, web: Path, origin: str):
     async def invalid(request, exc):
         if request.method == "POST" and request.url.path == "/local/v1/models":
             return JSONResponse({"message": _model_validation_message(exc)}, 422)
-        return JSONResponse({"message": "请检查必填项、内容长度和外部 HTTPS 模型地址。"}, 422)
+        return JSONResponse({"message": "请检查必填项、内容长度和提交格式。"}, 422)
 
     @app.exception_handler(Conflict)
     @app.exception_handler(ModelError)

@@ -211,6 +211,17 @@ class RuntimeTests(unittest.TestCase):
             self.assertFalse(agent_runtime.probe(self.models["controller"], "test")["tools"])
         self.assertEqual(len(self.sent), 5)
 
+    def test_saved_http_gateway_preserves_protocol_for_both_tool_calls(self):
+        config = provider.ModelConfig(name="gateway", model="chat", url="http://gateway.invalid/v1")
+        self.dns.return_value = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.1.2.3", 80))]
+        self.queue.extend([call("check_receipt"), lambda body: body["messages"][-1]["content"]])
+        self.assertTrue(agent_runtime.probe(config, "test")["tools"])
+        self.assertEqual(len(self.sent), 2)
+        for request, _, _ in self.sent:
+            self.assertEqual(str(request.url), "http://10.1.2.3/v1/chat/completions")
+            self.assertEqual(request.headers["host"], "gateway.invalid")
+            self.assertNotIn("sni_hostname", request.extensions)
+
     def test_network_restrictions_and_uncertain_result(self):
         self.dns.return_value.append((socket.AF_INET, 1, 6, "", ("127.0.0.1", 443)))
         with self.assertRaises(provider.ModelError):

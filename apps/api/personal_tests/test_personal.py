@@ -58,11 +58,38 @@ class ModelApiTests(unittest.TestCase):
         self.assertEqual(overview["models"][0]["active"], 1)
         self.assertNotIn("test-secret", result.text + str(overview))
 
+    def test_http_requires_confirmation_before_connecting_and_keeps_the_saved_scheme(self):
+        model = self.model | {"url": "http://gateway.invalid/v1"}
+        for flags in ({}, {"allow_http": False}, {"allow_http": "true"}):
+            response = self.client.post("/local/v1/models", json=model | flags)
+            self.assertEqual(response.status_code, 422)
+            self.assertNotIn("test-secret", response.text)
+            if not flags:
+                self.assertIn("明文", response.json()["message"])
+        self.dns.assert_not_called()
+        self.send.assert_not_called()
+        self.save.assert_not_called()
+        self.assertEqual(self.workspace.overview()["models"], [])
+
+        self.dns.return_value = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.1.2.3", 80))]
+        self.send.return_value = httpx.Response(200, json={"choices": [{"message": {"content": '{"ok":true}'}}]})
+        result = self.client.post("/local/v1/models", json=model | {"allow_http": True})
+        self.assertEqual(result.status_code, 201)
+        self.save.assert_called_once_with(result.json()["id"], "test-secret")
+        self.send.assert_called_once()
+        request = self.send.call_args.args[-1]
+        self.assertEqual(str(request.url), "http://10.1.2.3/v1/chat/completions")
+        self.assertEqual(request.headers["host"], "gateway.invalid")
+        saved = Workspace(self.home).overview()["models"][0]
+        self.assertEqual(saved["url"], model["url"])
+        self.assertNotIn("allow_http", saved)
+        self.assertNotIn("test-secret", str(saved))
+
     def test_invalid_fields_are_identified_without_reflecting_input(self):
         for changes, expected in (
             ({"name": " "}, "显示名称"), ({"model": "a" * 161}, "模型名称"),
             ({"api_key": "test-secret" * 210}, "API Key"), ({"url": "https://example.com/" + "a" * 500}, "500"),
-            ({"url": "http://gateway.invalid/v1"}, "HTTPS"),
+            ({"url": "ftp://gateway.invalid/v1"}, "HTTPS"),
             ({"url": "https://gateway.invalid/v1?key=test-secret"}, "查询参数"),
             ({"url": "https://127.0.0.1/v1"}, "回环"), ({"test-secret": "x"}, "格式"),
         ):
@@ -233,7 +260,7 @@ class PersonalTests(unittest.TestCase):
         self.assertEqual((result["status"], result["points"]), ("failed", []))
 
     def test_external_only_and_keyring_failure(self):
-        for url in ("http://example.org", "https://localhost", "https://127.0.0.1", "https://[::1]",
+        for url in ("ftp://example.org", "https://localhost", "https://127.0.0.1", "https://[::1]",
                     "https://u:p@example.org", "https://example.org?key=value"):
             with self.assertRaises(ValueError):
                 provider.ModelConfig(name="test", model="test", url=url)
