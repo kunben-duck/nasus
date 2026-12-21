@@ -13,15 +13,23 @@ type Upload = { id: string; name: string } & (
 const fields = { number: '用例编号', reference: '关联需求', point: '测试点', title: '用例标题 *',
   precondition: '前置条件', step: '步骤序号', action: '操作步骤 *', expected: '预期结果 *' }
 
-export function FileImport({ project, forTask, close, onText, onCases }: {
-  project: string; forTask?: boolean; close: () => void; onText: (doc: DocumentSource) => void; onCases: (id: string) => void
+const titles = { attachment: '附加需求文档', requirement: '新增需求', cases: '导入历史用例' }
+
+export function FileImport({ project, mode, close, onText, onSaved }: {
+  project: string; mode: keyof typeof titles; close: () => void
+  onText: (doc: DocumentSource) => void; onSaved: (id: string, count?: number) => void
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const [source, setSource] = useState<Upload>()
+  const [pasted, setPasted] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const receipt = useRef(crypto.randomUUID())
   useEffect(() => { dialog.current?.showModal() }, [])
+  const isTable = mode === 'cases'
+  const accept = isTable ? '.xlsx,.csv' : '.txt,.md,.pdf,.docx'
+  const doc = source?.kind === 'document' ? source : undefined
+  const text = doc?.text ?? pasted
 
   async function perform(fn: () => Promise<void>) {
     setBusy(true)
@@ -29,11 +37,22 @@ export function FileImport({ project, forTask, close, onText, onCases }: {
     try { await fn() } catch (reason) { setError(errorText(reason)) } finally { setBusy(false) }
   }
   function upload(file: File) {
-    setSource(undefined)
-    receipt.current = crypto.randomUUID()
     void perform(async () => {
+      const invalid = isTable ? '请选择 Excel (.xlsx) 或 CSV 用例表格。' : '请选择 DOCX、PDF、Markdown (.md) 或 TXT 需求文档。'
+      if (!accept.split(',').some(ext => file.name.toLowerCase().endsWith(ext))) throw new Error(invalid)
       if (file.size > 6 * 1024 * 1024) throw new Error('仅支持 6 MB 以内的文件。')
-      setSource(await api<Upload>('files?name=' + encodeURIComponent(file.name), file))
+      const data = await api<Upload>('files?name=' + encodeURIComponent(file.name), file)
+      if (data.kind !== (isTable ? 'table' : 'document')) throw new Error(invalid)
+      receipt.current = crypto.randomUUID()
+      setSource(data)
+    })
+  }
+  function submitText() {
+    if (mode === 'attachment' && doc) onText(doc)
+    if (mode === 'requirement') void perform(async () => {
+      const result = await api<{ id: string }>('designs',
+        { project: project.trim(), requirement: text.trim(), source_id: doc?.id }, receipt.current)
+      onSaved(result.id)
     })
   }
   function remap(sheet: string, columns?: Columns) {
@@ -49,37 +68,47 @@ export function FileImport({ project, forTask, close, onText, onCases }: {
     void perform(async () => {
       const result = await api<{ id: string }>('files/' + source.id + '/import',
         { sheet: source.sheet, columns: source.columns, project }, receipt.current)
-      onCases(result.id)
+      onSaved(result.id, source.count)
     })
   }
-  return <dialog className="importDialog" ref={dialog} onClose={close} aria-label="导入文件"
+  return <dialog className="importDialog" ref={dialog} onClose={close} aria-label={titles[mode]}
     onCancel={e => { if (busy) e.preventDefault() }}>
-    <header><h2>导入文件</h2><button className="icon" aria-label="关闭" disabled={busy} onClick={close}><i>close</i></button></header>
-    <p className="muted">{forTask
-      ? '文档在本机解析，可编辑正文后再发送。发送时，正文和相关项目证据可能交给外部模型。确认导入 Excel 或 CSV 会直接保存到本项目的历史用例，不会启动任务。'
-      : '文件仅在本机解析和保存。生成时只发送你采用的需求正文。'}单个文件不超过 6 MB。</p>
+    <header><h2>{titles[mode]}</h2><button className="icon" aria-label="关闭" disabled={busy} onClick={close}><i>close</i></button></header>
+    {mode === 'attachment' && <p className="muted">文档在本机解析，可编辑正文后再附加到对话。发送时，正文和相关项目资料可能交给外部模型。</p>}
+    {mode === 'requirement' && <p className="muted">粘贴正文或选择文档，保存到「{project}」的需求库。保存时不会调用模型。</p>}
+    {isTable && <p className="muted">历史用例将保存到「{project}」，不会覆盖原用例或沿用原审核状态。首行须为表头，必填标题、操作步骤和预期结果。</p>}
     <label className="chooseFile">
-      <i>upload_file</i>{source?.name || '选择需求文档或历史用例'}
-      <input type="file" aria-label="选择文件" accept=".txt,.md,.pdf,.docx,.xlsx,.csv" disabled={busy}
+      <i>upload_file</i>{source?.name || (isTable ? '选择用例表格' : '选择需求文档')}
+      <input type="file" aria-label="选择文件" accept={accept} disabled={busy}
         onChange={e => {
           const file = e.target.files?.[0]
           if (file) upload(file)
           e.target.value = ''
         }} />
     </label>
-    {!source && <p className="muted">需求：Word (.docx)、文本型 PDF、Markdown、TXT<br />
-      用例：Excel (.xlsx)、CSV。首行是表头，必填标题、步骤与预期。</p>}
-    {source?.kind === 'document' && <>
-      {source.warnings.map(w => <p key={w} className="error">{w}</p>)}
-      <label>预览并编辑正文 · {source.text.length} / 16000
-        <textarea aria-label="需求正文" rows={10} value={source.text}
-          onChange={e => setSource({ ...source, text: e.target.value })} />
+    {!source && <p className="muted">{isTable ? 'Excel (.xlsx)、CSV' : 'Word (.docx)、文本型 PDF、Markdown (.md)、TXT'} · 最大 6 MB</p>}
+    {(mode === 'requirement' || doc) && <>
+      {doc?.warnings.map(w => <p key={w} className="error">{w}</p>)}
+      <label>需求正文 · {text.length} / 16000
+        <textarea aria-label="需求正文" placeholder="在这里输入或粘贴需求正文" rows={10} value={text} disabled={busy}
+          onChange={e => {
+            receipt.current = crypto.randomUUID()
+            setError('')
+            if (doc) setSource({ ...doc, text: e.target.value })
+            else setPasted(e.target.value)
+          }} />
       </label>
-      <footer><button className="primary" disabled={!source.text.trim() || source.text.length > 16000}
-        onClick={() => onText(source)}>使用这份需求</button></footer>
+      <footer>
+        {doc && mode === 'requirement' && <button disabled={busy} onClick={() => {
+          receipt.current = crypto.randomUUID()
+          setSource(undefined)
+          setError('')
+        }}>移除文档</button>}
+        <button className="primary" disabled={busy || !text.trim() || text.length > 16000 || (mode === 'requirement' && !project.trim())}
+          onClick={submitText}>{mode === 'attachment' ? '附加到对话' : '保存到需求库'}</button>
+      </footer>
     </>}
     {source?.kind === 'table' && <>
-      <p>历史用例将保存到「{project}」，不会覆盖原用例或沿用原审核状态。</p>
       {source.sheets.length > 1 && <label>工作表 <select value={source.sheet} disabled={busy}
         onChange={e => remap(e.target.value)}>{source.sheets.map(s => <option key={s}>{s}</option>)}</select></label>}
       <div className="tableScroll"><table>

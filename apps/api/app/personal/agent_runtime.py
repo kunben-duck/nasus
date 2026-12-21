@@ -38,7 +38,8 @@ _DELIVERY = (
     "用户说继续时，若有待澄清项则指出具体问题；若在等范围或草稿确认，则说明待办，不重复生成。"
     "需要找回较早的讨论或核实原话时用 recall_task，不凭空补充。被纠正的旧说法不能当作新依据。"
     "如之前提供了需求、本轮才要求设计，请用 design_tests 的 requirement_turn 引用对应原文。"
-    "用户要求只记住规则时不生成。用户要求设计或直接交付需求时调用 design_tests；"
+    "用户要求只记住规则时不生成。明确要求编写、整理或保存独立需求文档时用 draft_requirement，"
+    "区分已提供的规则和待确认项。要求设计用例、交付测试点时调用 design_tests。"
     "只有本轮实际提供了待澄清业务规则的答案时才调用 "
     "answer_question。只分析变更、推荐回归时调用 analyze_changes，明确要求按变更补测才调用 "
     "supplement_tests。批量生成和查重由工具完成，不要在对话里模拟产物。每轮最多一次业务工具。"
@@ -131,7 +132,7 @@ class _ToolPolicy(AgentMiddleware):
             raise ModelError("无法使用未授权的工具。")
         if name == "task":
             self.emit("delegate", "委派只读分析员")
-        elif name in ("design_tests", "answer_question", "analyze_changes", "supplement_tests"):
+        elif name in ("draft_requirement", "design_tests", "answer_question", "analyze_changes", "supplement_tests"):
             self.emit("tool", "主控调用：" + name)
         else:
             self.emit("tool", "只读查询：" + name)

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api, download, errorText, type Content, type Design, type Summary } from './api'
 import { CaseFields } from './Cases'
 import { caseLink, type TaskDecision, type TaskDraft } from './tasks'
@@ -78,7 +78,13 @@ export function TaskDrafts({ drafts, designs, disabled, submit, setDirty }: {
   drafts: TaskDraft[]; designs: Summary[]; disabled: boolean; submit: (decision: TaskDecision) => Promise<boolean>
   setDirty: (changed: boolean) => void
 }) {
-  const [id, setId] = useState(() => (drafts.find(d => d.status === 'draft') ?? drafts[0]).id)
+  const review = useRef<HTMLElement>(null)
+  const [linkedId] = useState(() => location.hash.match(/^#task\/[^/]+\/draft\/([^/]+)$/)?.[1])
+  const [id, setId] = useState(() => (drafts.find(d => d.id === linkedId)
+    ?? drafts.find(d => d.status === 'draft') ?? drafts[0]).id)
+  useEffect(() => {
+    if (linkedId) review.current?.scrollIntoView({ block: 'start' })
+  }, [linkedId])
   const item = drafts.find(d => d.id === id) ?? drafts[0]
   const [edit, setEdit] = useState<Content>()
   const [saved, setSaved] = useState(false)
@@ -89,8 +95,10 @@ export function TaskDrafts({ drafts, designs, disabled, submit, setDirty }: {
     setEdit(undefined)
     setDirty(false)
   }
-  return <section className="deliveryItem draftReview">
+  return <section className="deliveryItem draftReview" ref={review}>
     <header><h3>用例复核</h3><span>待确认 {pending}/{drafts.length}</span></header>
+    {linkedId && !drafts.some(d => d.id === linkedId) &&
+      <p className="changeWarning" role="status">未找到链接中的草稿，请重新选择。</p>}
     <select aria-label="选择用例草稿" value={item.id} disabled={!!edit}
       onChange={e => { setId(e.target.value); setSaved(false) }}>
       {drafts.map((d, i) => <option value={d.id} key={d.id}>
@@ -122,8 +130,8 @@ export function TaskDrafts({ drafts, designs, disabled, submit, setDirty }: {
       <ol>{value.steps.map((step, i) => <li key={i}>{step.action}<p>预期：{step.expected}</p></li>)}</ol>
     </div>}
     {item.status === 'draft' ? <>
-      <p className="muted">{edit ? '保存只更新本任务的草稿，不会写入用例库。' :
-        item.original ? '确认后会为历史用例新增修订，保留原版本。' : '确认后将用例保存到当前项目。'}</p>
+      <p className="muted">{edit ? '保存后会同步更新用例库中的待复核草稿。' :
+        item.original ? '确认后会为历史用例新增修订，保留原版本。' : '确认后，这条用例会成为项目的已确认版本。'}</p>
       {saved && <p className="good" role="status">草稿已保存，尚未确认。</p>}
       <footer>{edit ? <>
         <button disabled={disabled} onClick={close}>取消编辑</button>

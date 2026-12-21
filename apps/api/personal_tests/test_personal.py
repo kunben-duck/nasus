@@ -52,6 +52,19 @@ class ModelApiTests(unittest.TestCase):
         self.send = self.enterContext(patch.object(httpx.HTTPTransport, "handle_request"))
         self.save = self.enterContext(patch.object(provider, "save_key"))
 
+    def test_project_can_be_created_before_saving_any_resource(self):
+        def create(name):
+            return self.client.post("/local/v1/projects", json={"name": name})
+
+        self.assertEqual(create("  ").status_code, 409)
+        self.assertEqual(create("名" * 81).status_code, 422)
+        project = create("  订单 / 支付  ").json()
+        self.assertEqual(project["name"], "订单 / 支付")
+        self.assertEqual(create("订单 / 支付").json(), project)
+        self.assertEqual(self.workspace.overview()["projects"], [project])
+        self.assertFalse(self.workspace.overview()["tasks"])
+        self.send.assert_not_called()
+
     def test_add_intranet_gateway_and_reopen(self):
         self.send.return_value = httpx.Response(200, json={"choices": [{"message": {"content": '{"ok":true}'}}]})
         result = self.client.post("/local/v1/models", json=self.model)

@@ -9,6 +9,7 @@ from pydantic import Field
 
 from .design import Contract, Requirement
 from . import agent_artifacts as artifacts
+from . import project_context
 from .storage import Conflict, encode, new_id, one, project_id
 
 SCHEMA = """
@@ -77,6 +78,7 @@ class Inputs(Contract):
     design_id: str | None = None
     source_id: str | None = None
     document_text: Requirement | None = None
+    resources: list[project_context.ResourceRef] = Field(default_factory=list, max_length=8)
 
 
 class Start(Inputs):
@@ -173,8 +175,20 @@ def detail(db, task_id):
     result["budget"] = budget(db, task_id)
     result["usage"] = [dict(r) for r in db.execute("""SELECT turn_id,role,state,tokens,served_model,created_at
                                                  FROM agent_calls WHERE task_id=? ORDER BY rowid""", (task_id,))]
-    result["messages"] = [dict(r) for r in db.execute("""SELECT id,role,content,created_at FROM agent_messages
-                                               WHERE task_id=? ORDER BY rowid""", (task_id,))]
+    result["messages"] = []
+    for row in db.execute("""SELECT m.id,m.role,m.content,m.created_at,
+            CASE WHEN m.role='user' THEN json_extract(w.inputs,'$.resources') END AS refs,
+            CASE WHEN m.role='assistant' THEN json_extract(w.progress,'$.requirement_id') END AS artifact
+            FROM agent_messages m LEFT JOIN agent_work w
+            ON w.task_id=m.task_id AND w.turn_id=m.turn_id
+            WHERE m.task_id=? ORDER BY m.rowid""", (task_id,)):
+        message = dict(row)
+        refs = message.pop("refs")
+        if refs:
+            message["resources"] = [project_context.label(ref) for ref in json.loads(refs)]
+        if identifier := message.pop("artifact"):
+            message["requirement_id"] = identifier
+        result["messages"].append(message)
     result["events"] = events(db, task_id)
     result["delivery"] = artifacts.delivery(db, task_id)
     return result
@@ -184,6 +198,8 @@ def dispatch(db, key, command: Start | Message | Action | artifacts.Decision, ta
     payload = command.model_dump()
     if isinstance(command, Inputs) and command.document_text is None:
         payload.pop("document_text")  # Preserve fingerprints issued before separate document attachments.
+    if isinstance(command, Inputs) and not command.resources:
+        payload.pop("resources")
     data = [project, task_id, type(command).__name__, payload]
     fingerprint = hashlib.sha256(encode(data).encode()).hexdigest()
     command_key = "agent:" + key
@@ -222,12 +238,14 @@ def dispatch(db, key, command: Start | Message | Action | artifacts.Decision, ta
         elif isinstance(command, Message):
             if task["status"] in ("queued", "running"):
                 raise Conflict("请等本轮结束或先停止。")
-            db.execute("UPDATE agent_tasks SET turn_id=? WHERE id=?", (turn, task_id))
-            state(db, task_id, "queued")
         else:
             apply_action(db, task, command)
     if isinstance(command, Inputs):
+        # A draft in this conversation still has the revision the user selected.
         artifacts.record_input(db, task_id, turn, command)
+        if isinstance(command, Message):
+            db.execute("UPDATE agent_tasks SET turn_id=? WHERE id=?", (turn, task_id))
+            state(db, task_id, "queued")
         db.execute("""INSERT INTO agent_messages(id,task_id,turn_id,role,content)
                       VALUES(?,?,?,'user',?)""", (turn, task_id, turn, command.message))
         event(db, task_id, "queued", "任务已提交")

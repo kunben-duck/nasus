@@ -8,11 +8,11 @@ from threading import Lock
 from langchain_core.tools import tool
 
 from . import agent_artifacts as items, agent_cases, agent_generation, agent_regression, provider
-from . import case_quality, code_git, code_index, code_tree, impact
+from . import case_quality, code_git, code_index, code_tree, impact, project_context
 from .design import Case
 from .agent_budget import check_current
 from .planning import BATCH_SIZE
-from .storage import Conflict, encode, one
+from .storage import Conflict, encode, new_id, one
 
 _TOOLS = {"design": "design_tests", "analyze": "analyze_changes", "supplement": "supplement_tests"}
 _STAGED = re.compile(r"(?:先|只).{0,8}(?:测试点|测试范围)|确认.{0,4}(?:再|后).{0,5}(?:生成|写)|分阶段")
@@ -31,7 +31,7 @@ def _latest_report(db, tid):
     return json.loads(row[0]) if row else None
 
 
-def _comparison_scope(ws, task, message, fallback):
+def _comparison_scope(ws, task, message, fallback, root_id=None):
     if "工作区" in message or "未提交" in message:
         return {"kind": "workspace"}
     commits = re.findall(r"(?<![a-f0-9])[a-f0-9]{40}(?![a-f0-9])", message, re.I)
@@ -40,7 +40,8 @@ def _comparison_scope(ws, task, message, fallback):
     if "分支" not in message:
         return fallback
     with ws.transaction() as db:
-        roots = db.execute("SELECT * FROM code_roots WHERE active=1 AND project_id=?", (task["project_id"],)).fetchall()
+        roots = db.execute("""SELECT * FROM code_roots WHERE active=1 AND project_id=?
+                              AND (? IS NULL OR id=?)""", (task["project_id"], root_id, root_id)).fetchall()
     if len(roots) != 1:
         raise Conflict("请在比较范围里选择代码目录和分支。")
     binding = roots[0]
@@ -152,6 +153,7 @@ class Delivery:
         if selected:
             data["引用资料"] = self.inputs["requirement"]
             data["历史澄清"] = self.inputs.get("clarifications", [])
+        project_context.add_context(data, self.inputs)
         return encode(data)
 
     def tools(self):
@@ -170,6 +172,11 @@ class Delivery:
                     (m.role='user' AND instr(json_extract(w.inputs,'$.requirement'),?)>0))
                     ORDER BY m.rowid DESC LIMIT 4""", (self.tid, self.turn, term, term, term))
                 return encode([dict(r) for r in rows])
+
+        @tool
+        def draft_requirement(content: str) -> str:
+            """仅当本轮用户明确要求编写、整理或保存独立需求文档时调用。传完整正文（最多 16000 字），不确认需求或用例。"""
+            return self.execute("requirement", rule=content)
 
         @tool
         def design_tests(requirement_turn: str = "", additional_rule: str = "") -> str:
@@ -191,7 +198,7 @@ class Delivery:
             """用户在本轮回答了某个待澄清项。指定其序号，仅补这一项，不能代用户作答。"""
             return self.execute("answer", number)
 
-        available = [design_tests, analyze_changes, supplement_tests]
+        available = [design_tests, analyze_changes, supplement_tests, draft_requirement]
         if self.force:
             return [t for t in available if t.name == self.force]
         if self.only:
@@ -212,11 +219,31 @@ class Delivery:
     def _execute(self, intent, number, reference, rule):
         with self.ws.transaction(write=True) as db:
             check_current(db, self.task)
+            if intent == "requirement":
+                if self.only or self.force or self.progress.get("operation"):
+                    raise Conflict("本轮已有指定操作，请另发消息整理需求。")
+                text = rule.strip()
+                if not text or len(text) > 16000:
+                    raise Conflict("需求正文不能为空，最多 16000 个字符。")
+                _check_version(db, self.task, self.inputs)
+                # Publish only a draft. The source, receipt and draft commit together
+                # so a resumed tool call cannot produce a second library entry.
+                identifier = new_id()
+                db.execute("INSERT INTO designs(id,project_id,requirement,status) VALUES(?,?,?,'draft')",
+                           (identifier, self.task["project_id"], text))
+                self.progress.update(operation=intent, requirement_id=identifier)
+                return self._finish(db, "需求草稿已保存到本项目的需求库，请核对内容。\n\n" + text)
             if not self.progress.get("operation"):
                 if intent == "design" and reference and not (self.inputs.get("design_id") or self.inputs.get("source_id")):
                     if reference == self.turn or self.force:
                         raise Conflict("请使用本轮固定的需求输入。")
-                    prior, _ = items.work(db, self.tid, reference)
+                    prior, progress = items.work(db, self.tid, reference)
+                    if identifier := progress.get("requirement_id"):
+                        draft = one(db, "SELECT requirement,revision FROM designs WHERE id=? AND project_id=?",
+                                    identifier, self.task["project_id"])
+                        prior.update(requirement=draft["requirement"], design_id=identifier,
+                                     design_revision=draft["revision"], clarifications=[])
+                        prior.pop("source_id", None)
                     # Only carry facts, never replay approvals, comparison targets or old scope decisions.
                     for field in ("requirement", "origin_turn", "design_id", "design_revision", "source_id",
                                   "clarifications", "answer", "question"):
@@ -249,6 +276,8 @@ class Delivery:
                             notes.append(note)
                     base["clarifications"] = notes
                     base.update(question=q["text"], answer=self.prompt, intent="design")
+                    if self.inputs.get("resources"):
+                        base["resources"] = self.inputs["resources"]
                     self.inputs = base
                     q["answer"] = self.prompt
                     items.update(db, self.tid, qid, q)
@@ -259,10 +288,15 @@ class Delivery:
             _check_version(db, self.task, self.inputs)
         report = None
         if intent in ("analyze", "supplement"):
+            options = self._comparison_options()
             try:
-                report = self._compare()
+                report = self._compare(options)
             except agent_regression.ChangeConfirmation as exc:
                 with self.ws.transaction(write=True) as db:
+                    # The next turn contains the confirmation, not the original branch/commit names.
+                    self.inputs["comparison"] = options
+                    db.execute("UPDATE agent_work SET inputs=? WHERE task_id=? AND turn_id=?",
+                               (encode(self.inputs), self.tid, self.turn))
                     items.put(db, self.task, "warning", text=str(exc), intent=intent)
                     return self._finish(db, "比较依据变化，已暂停。请核对变化后点击确认。")
         if intent != "analyze":
@@ -315,14 +349,27 @@ class Delivery:
                 titles = [entry["原因"] if isinstance(entry, dict) else entry for entry in entries]
                 lines.append(f"**{label}（{len(entries)}）**\n" + "\n".join("- " + t for t in titles))
         if data["候选修订"] or data["新增草稿"]:
-            lines.append("请在下方审阅草稿。未确认的内容不会写入用例库。")
+            lines.append("请在下方审阅草稿。用例库会同步显示草稿，确认后才成为已确认版本。")
         return "\n\n".join(lines) or answer
 
-    def _compare(self):
+    def _comparison_options(self):
+        if self.inputs.get("comparison"):
+            return self.inputs["comparison"]
+        targets = [r for r in self.inputs.get("resources", ()) if r["kind"] in ("code", "report")]
+        if len(targets) > 1:
+            raise Conflict("本轮引用了多份代码或回归资料，请在比较范围中指定一项。")
+        if targets and targets[0]["kind"] == "report":
+            return {"report_id": targets[0]["id"]}
+        # Only the current user's words can select a branch or commit, never quoted materials.
+        message = self.prompt if self.inputs.get("resources") else self.inputs["requirement"]
+        if targets:
+            root = targets[0]["id"]
+            return {**_comparison_scope(self.ws, self.task, message, {"kind": "workspace"}, root), "root_id": root}
+        return _comparison_scope(self.ws, self.task, message, (self.previous or {}).get("options", {}))
+
+    def _compare(self, options):
         self.emit("compare", "核对授权目录、代码差异和历史用例")
         previous = self.previous
-        options = self.inputs.get("comparison") or _comparison_scope(
-            self.ws, self.task, self.inputs["requirement"], (previous or {}).get("options", {}))
         if agent_regression.current(self.ws, self.task, options, previous):
             self.on_root(previous["root_id"])
             return previous
@@ -357,6 +404,7 @@ class Delivery:
         inputs, progress = self.inputs, self.progress
         key = self.resolve_key("generator")
         context = {"report": report["evidence"]} if report else {}
+        project_context.add_context(context, inputs)
         requirement = inputs["requirement"]
         if inputs.get("clarifications"):
             requirement += "\n" + "\n".join(" / ".join(d.get("questions", [])) + "：" + d["answer"]
@@ -378,8 +426,9 @@ class Delivery:
                 _save(db, self.task, progress)
         with self.ws.transaction() as db:
             history = agent_cases.history(db, self.task["project_id"], requirement + " " + inputs.get("answer", ""))
+        history = project_context.prioritize_cases(inputs, history)
         if "points" not in progress:
-            if not report:
+            if not report and not any(r["kind"] in ("code", "report") for r in inputs.get("resources", ())):
                 context["structure"] = _image_matches(self.ws, self.task["project_id"], requirement, self.on_root)
             self.emit("plan", "按需求原文核对历史用例，整理测试点和待澄清项")
             plan = agent_generation.plan(self.model, key, self.meter, requirement=requirement,
@@ -412,7 +461,8 @@ class Delivery:
                 _save(db, self.task, progress)
 
     def _save_plan(self, plan, history):
-        staged = self.task["mode"] == "staged" or bool(_STAGED.search(self.inputs["requirement"]))
+        request = self.prompt if self.inputs.get("resources") else self.inputs["requirement"]
+        staged = self.task["mode"] == "staged" or bool(_STAGED.search(request))
         points = [dict(p, included=True) for p in plan["points"]]
         known = {c["case_id"]: c for c in history}
         with self.ws.transaction(write=True) as db:

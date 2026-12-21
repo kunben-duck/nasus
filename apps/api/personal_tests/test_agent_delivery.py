@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 
-from apps.api.app.personal import agent_store as store, provider
+from apps.api.app.personal import agent_store as store, project_library, provider
 from apps.api.app.personal.agent_artifacts import Decision
 from apps.api.app.personal.agent_service import AgentService, recover
 from apps.api.app.personal.storage import Conflict, Workspace
@@ -66,6 +66,43 @@ class DeliveryTests(unittest.TestCase):
     def detail(self):
         with self.ws.transaction() as db:
             return store.detail(db, self.tid)
+
+    def test_standalone_requirement_draft_is_linked_and_can_seed_design(self):
+        def write_draft(body):
+            self.assertIn("draft_requirement", [t["function"]["name"] for t in body["tools"]])
+            return {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "doc", "type": "function", "function": {"name": "draft_requirement",
+                "arguments": json.dumps({"content": RULE})}}]}
+
+        cmd = store.Start(project="文章", message="请单独整理一份标题保存需求", mode="staged")
+        task = self.service.dispatch("draft-requirement", cmd)
+        self.tid = task["id"]
+        self.queue = [write_draft]
+        self.assertTrue(self.service.process_next())
+        result = self.detail()
+        self.assertEqual(result["status"], "ready", result["error"])
+        self.assertEqual(self.sent, ["controller"])
+        identifier = result["messages"][-1]["requirement_id"]
+        self.assertEqual(task, self.service.dispatch("draft-requirement", cmd))
+        self.assertEqual(len(self.ws.overview()["designs"]), 1)
+        self.assertEqual(self.ws.detail(identifier)["requirement"], RULE)
+        with self.ws.transaction() as db:
+            item, = project_library.page(db, result["project_id"], "requirement")["items"]
+        self.assertEqual((item["id"], item["status"], item["task_id"]), (identifier, "draft", self.tid))
+        self.assertEqual(result["delivery"]["drafts"], [])
+
+        def design(body):
+            return {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "cases", "type": "function", "function": {"name": "design_tests",
+                "arguments": json.dumps({"requirement_turn": task["turn_id"]})}}]}
+
+        self.queue = [design, outline()]
+        self.service.dispatch("design-from-draft", store.Message(revision=result["revision"],
+                              message="按刚才的需求草稿设计测试范围"), self.tid)
+        self.assertTrue(self.service.process_next())
+        result = self.detail()
+        self.assertEqual(result["status"], "ready", result["error"])
+        self.assertEqual(result["delivery"]["scopes"][0]["points"][0]["source"], RULE)
 
     def test_resume_by_reference_after_side_question_and_worker_restart(self):
         plain = lambda body: {"role": "assistant", "content": "仅回答问题"}

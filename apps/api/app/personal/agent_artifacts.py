@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import Field
 
-from . import case_quality, requirement_coverage
+from . import case_quality, project_context, requirement_coverage
 from .design import Case, Contract, Requirement, Text
 from .storage import Conflict, encode, insert_case, new_id, one, transition
 
@@ -89,6 +89,8 @@ def record_input(db, tid, turn, command):
         options["root_id"] = root
     if options.get("root_id"):
         one(db, "SELECT id FROM code_roots WHERE id=? AND project_id=? AND active=1", options["root_id"], pid)
+    if command.resources or command.design_id:
+        project_context.attach(db, pid, tid, inputs, command.resources)
     start_work(db, tid, turn, inputs)
 
 

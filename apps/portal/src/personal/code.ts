@@ -1,3 +1,5 @@
+import type { Resource } from './resources'
+
 export type Mode = 'branch' | 'commit' | 'workspace' | 'snapshot'
 export const modes: Record<Mode, string> = { workspace: '工作区', branch: '分支', commit: '提交', snapshot: '目录快照' }
 export const states: Record<string, string> = {
@@ -42,6 +44,7 @@ export type Report = {
 }
 export type PanelProps = {
   project: string; refresh: () => Promise<void>
+  attach: (resource: Resource) => void
   onReport: (comparison: { root_id: string; report_id: string }, text?: string) => void
 }
 export function codeURL(project: string, root = '', report = '') {

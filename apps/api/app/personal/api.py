@@ -11,19 +11,24 @@ from fastapi import FastAPI, Header, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import Field
 from starlette.concurrency import run_in_threadpool
 
 from .design import Case, Contract
 from .documents import MAX_BYTES, preview
 from .exports import MIME, export
 from .provider import Connection, ModelError
-from .storage import Conflict, Workspace
+from .storage import Conflict, Workspace, project_id
 from .tables import ImportCases, Selection, spreadsheet
 from .workflow import Action, Start, Workflow
 from .code_api import router as code_router
 from .code_service import CodeService
 from .agent_api import router as agent_router
 from .agent_service import AgentService
+
+
+class CreateProject(Contract):
+    name: str = Field(min_length=1, max_length=80)
 
 
 class SaveCase(Contract):
@@ -124,6 +129,11 @@ def create_app(workspace: Workspace, web: Path, origin: str):
     @app.get("/local/v1/workspace")
     def overview():
         return {**workspace.overview(), "agent_enabled": agent_enabled}
+
+    @app.post("/local/v1/projects")
+    def create_project(command: CreateProject):
+        with workspace.transaction(write=True) as db:
+            return {"id": project_id(db, command.name), "name": command.name.strip()}
 
     @app.post("/local/v1/files")
     async def upload(request: Request, name: Annotated[str, Query(min_length=1, max_length=240)]):

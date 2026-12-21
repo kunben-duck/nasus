@@ -1,0 +1,78 @@
+.projectLibrary {
+  width:min(1040px,92%); margin:30px auto 58px; overflow-wrap:anywhere;
+  container-type:inline-size;
+}
+.projectLibrary header,.projectLibrary .libraryToolbar,.projectLibrary .libraryFilters,
+.projectLibrary .libraryPages,.projectLibrary .libraryActions {
+  display:flex; align-items:center; flex-wrap:wrap; gap:8px;
+}
+.projectLibrary header { justify-content:space-between; margin-bottom:20px }
+.projectLibrary h1 { font-size:23px; letter-spacing:-.02em }
+.projectLibrary button { font-size:13px; gap:6px }
+.projectLibrary .libraryToolbar { gap:12px; margin-bottom:12px }
+.projectLibrary .libraryFilters { gap:4px }
+.projectLibrary .libraryFilters button { color:var(--muted); padding:7px 12px; border-radius:10px }
+.projectLibrary .libraryFilters button[aria-pressed=true] {
+  color:var(--blue); background:var(--selected); font-weight:550;
+}
+.projectLibrary input[type=search] {
+  min-width:min(190px,100%); max-width:100%; flex:1 1 210px; padding:8px 12px;
+  background:var(--panel); border:1px solid var(--line); border-radius:11px; font-size:13px;
+}
+.projectLibrary .libraryFilters + input[type=search] { margin-left:auto; max-width:min(330px,100%) }
+.projectLibrary .librarySummary { color:var(--muted); font-size:12px; margin-bottom:8px }
+.projectLibrary .libraryRows { list-style:none; margin:0; padding:0; border-top:1px solid var(--line) }
+.projectLibrary .libraryRow {
+  display:grid; grid-template-columns:minmax(0,1fr) auto 222px; gap:15px;
+  align-items:center; padding:15px 0; border-bottom:1px solid var(--line);
+}
+.projectLibrary .libraryRecord { min-width:0 }
+.projectLibrary .libraryTitle {
+  padding:0; border-radius:3px; font-weight:550; font-size:15px; text-align:left;
+  max-width:100%; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2;
+  overflow:hidden; white-space:normal; overflow-wrap:anywhere;
+}
+.projectLibrary .libraryTitle:hover:enabled { color:var(--blue); background:transparent; text-decoration:underline }
+.projectLibrary .libraryRecord small {
+  font-size:12px; margin-top:4px; display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+}
+.projectLibrary .libraryBadge {
+  color:var(--muted); background:var(--fill); font-size:12px; white-space:nowrap;
+  padding:3px 9px; border-radius:10px; justify-self:start;
+}
+.projectLibrary .libraryBadge:is([data-state=confirmed],[data-state=done]) {
+  color:light-dark(#126c57,#7bd6bc); background:light-dark(#edf7f4,#1d3835);
+}
+.projectLibrary .libraryBadge:is([data-state=pending],[data-state=waiting],[data-state=scope],[data-state=ready]) {
+  color:light-dark(#875211,#efbe83); background:light-dark(#fdf4e8,#3e3021);
+}
+.projectLibrary .libraryBadge:is([data-state=failed],[data-state=unknown]) { color:var(--warn) }
+.projectLibrary .libraryActions { justify-content:flex-end; gap:3px }
+.projectLibrary .libraryActions button { padding:6px 8px; border-radius:9px; white-space:nowrap }
+.projectLibrary .libraryActions .libraryAttach { color:var(--blue) }
+.projectLibrary .libraryPages { justify-content:center; margin-top:16px; gap:15px }
+.projectLibrary .libraryPages small,.projectLibrary .librarySummary { font-variant-numeric:tabular-nums }
+.projectLibrary .libraryEmpty {
+  display:grid; justify-items:center; text-align:center; gap:12px; padding:52px 10px;
+  color:var(--muted); border-top:1px solid var(--line);
+}
+.projectLibrary .libraryEmpty i { font-size:29px; color:var(--blue) }
+.projectLibrary .libraryEmpty p { max-width:32em; font-size:14px }
+.projectLibrary .libraryEmpty button { background:var(--fill); color:var(--blue) }
+.projectLibrary .error { width:100%; display:flex; gap:12px; align-items:center; flex-wrap:wrap }
+.projectLibrary .error button { color:var(--ink) }
+@container (max-width:650px) {
+  .projectLibrary .libraryFilters + input[type=search] { max-width:100%; flex-basis:100% }
+  .projectLibrary .libraryRow { grid-template-columns:minmax(0,1fr) auto; gap:7px 12px; padding:13px 0 8px }
+  .projectLibrary .libraryActions { grid-column:1 / -1; justify-content:flex-start }
+  .projectLibrary .libraryFilters button { padding:7px 8px }
+  .projectLibrary .libraryRecord small { white-space:normal }
+}
+@container (max-width:345px) {
+  .projectLibrary .libraryFilters { display:grid; width:100%; grid-template-columns:1fr 1fr }
+  .projectLibrary .libraryRow { grid-template-columns:1fr }
+}
+@media (pointer:coarse) {
+  .projectLibrary button { min-height:44px }
+  .projectLibrary input[type=search] { font-size:16px }
+}

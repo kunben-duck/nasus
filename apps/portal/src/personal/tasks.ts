@@ -1,5 +1,6 @@
 import type { Content, Model } from './api'
 import type { Mode } from './code'
+import type { Resource } from './resources'
 
 export type TaskStatus = 'queued' | 'running' | 'ready' | 'stopped' | 'failed' | 'unknown'
 export type TaskMode = 'auto' | 'staged'
@@ -8,7 +9,8 @@ export type Comparison = {
   root_id?: string; report_id?: string; kind?: Mode; base?: string; target?: string; direct?: boolean
 }
 export type TaskOptions = {
-  mode: TaskMode; design_id?: string; comparison?: Comparison; imported?: string
+  mode: TaskMode; design_id?: string; comparison?: Comparison
+  resources?: Resource[]
 }
 export const defaultTaskOptions: TaskOptions = { mode: 'auto' }
 export type TaskSummary = {
@@ -43,7 +45,10 @@ export type Delivery = {
   change_warning: string
 }
 export type TaskDetail = TaskSummary & {
-  messages: { id: string; role: 'user' | 'assistant'; content: string; created_at: string }[]
+  messages: {
+    id: string; role: 'user' | 'assistant'; content: string; created_at: string
+    resources?: Resource[]; requirement_id?: string
+  }[]
   events: { seq: number; kind: string; text: string; created_at: string }[]
   budget: { used_calls: number; used_tokens: number; reserved_calls: number; reserved_tokens: number }
   models: Record<Role, string>
@@ -57,7 +62,10 @@ export type TaskDecision =
   | { action: 'confirm' | 'reject'; target: string }
   | { action: 'select'; target: string; selected: string[] }
   | { action: 'accept_change'; target: 'change' }
-type Message = { message: string; document_text?: string; source_id?: string; design_id?: string; intent?: Intent; comparison?: Comparison }
+type Message = {
+  message: string; document_text?: string; source_id?: string; design_id?: string; intent?: Intent; comparison?: Comparison
+  resources?: Pick<Resource, 'kind' | 'id' | 'revision'>[]
+}
 export type TaskCommand =
   | (Message & { mode: TaskMode })
   | Message

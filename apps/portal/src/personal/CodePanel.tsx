@@ -98,7 +98,7 @@ export function Compare({ profile, root, open, choose }: CompareProps) {
   </fieldset>
 }
 
-export function CodePanel({ project, refresh, onReport }: PanelProps) {
+export function CodePanel({ project, refresh, onReport, attach }: PanelProps) {
   const [, , initialRoot, initialReport] = location.hash.split('/')
   const [roots, setRoots] = useState<Root[]>([])
   const [id, setId] = useState(initialRoot || '')
@@ -112,6 +112,7 @@ export function CodePanel({ project, refresh, onReport }: PanelProps) {
   const [caseId, setCaseId] = useState('')
   const [tick, setTick] = useState(0)
   const root = roots.find(x => x.id === id)
+  const rootName = root?.path.split(/[\\/]/).filter(Boolean).at(-1) || '代码目录'
   const current = profile?.snapshots[0]
   const chosen = profile?.items.find(x => x.path === file)
   const item = profile?.cases.find(x => x.id === caseId)
@@ -158,7 +159,10 @@ export function CodePanel({ project, refresh, onReport }: PanelProps) {
     setError('')
     try {
       await api('code/' + id + '/' + action, body)
-      if (action === 'revoke') setProfile(undefined)
+      if (action === 'revoke') {
+        setProfile(undefined)
+        setRoots(list => list.map(r => r.id === id ? { ...r, active: 0 } : r))
+      }
       await reload()
     } catch (e) { setError(errorText(e)) }
   }
@@ -174,6 +178,9 @@ export function CodePanel({ project, refresh, onReport }: PanelProps) {
       {roots.map(r => <option key={r.id} value={r.id}>{r.active ? '' : '已撤销 · '}{r.path}</option>)}</select>}
     {!!root?.active && <section className="portrait">
       <header><h2>系统画像</h2><span>{root.busy || (!current && !root.error) ? '扫描中' : root.error ? '更新失败' : '自动更新中'}</span>
+        {root.current_id && current?.id === root.current_id && !root.error && !root.busy &&
+          <button onClick={() => attach({ kind: 'code', id: root.id, root_id: root.id, title: rootName })}>
+            <i aria-hidden="true">attach_file</i>引用代码到对话</button>}
         <button onClick={() => void update('refresh')}>重新扫描</button>
         <button onClick={() => { if (confirm('停止监听和发送此目录的代码。已保存的快照与报告仍保留在本机。')) void update('revoke') }}>撤销授权</button></header>
       {root.error && <p className="error">{root.error}</p>}
@@ -214,9 +221,13 @@ export function CodePanel({ project, refresh, onReport }: PanelProps) {
       <option value="">历史报告 · {root.reports.length}</option>
       {root.reports.map(r => <option key={r.id} value={r.id}>{localTime(r.created)} · {modes[r.args.mode]} · {states[r.state]}</option>)}
     </select>}
-    {report?.state === 'done' && report.active && !!root?.active &&
+    {report?.state === 'done' && report.active && !!root?.active && <footer>
+      <button onClick={() => attach({ kind: 'report', id: report.id, root_id: report.root_id,
+        title: rootName + ' · ' + modes[report.args.mode] + ' · ' + report.id.slice(0, 8) })}>
+        <i aria-hidden="true">attach_file</i>引用报告到对话</button>
       <button onClick={() => onReport({ root_id: report.root_id, report_id: report.id })}>
-        <i aria-hidden="true">auto_awesome</i>用此报告新建 Agent 任务</button>}
+        <i aria-hidden="true">auto_awesome</i>用此报告新建 Agent 任务</button>
+    </footer>}
     {report && <ImpactReport key={report.id} report={report}
       draft={text => onReport({ root_id: report.root_id, report_id: report.id }, text)} refresh={reload} />}
   </section>

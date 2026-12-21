@@ -3,7 +3,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Header, Query
 
-from . import agent_store as store, case_search
+from . import agent_store as store, case_search, project_library
 from .agent_service import AgentService
 from .agent_artifacts import Decision
 from .storage import one
@@ -34,6 +34,15 @@ def router(service: AgentService):
         with ws.transaction() as db:
             one(db, "SELECT id FROM projects WHERE id=?", project)
             return store.summaries(db, project)
+
+    @api.get("/projects/{project}/resources")
+    def resources(project: str, kind: project_library.Kind,
+                  q: Annotated[str, Query(max_length=300)] = "",
+                  offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,
+                  limit: Annotated[int, Query(ge=1, le=100)] = 30,
+                  visibility: Annotated[project_library.Visibility, Query(alias="filter")] = "all"):
+        with ws.transaction() as db:
+            return project_library.page(db, project, kind, q, offset, limit, visibility)
 
     @api.get("/projects/{project}/case-search")
     def cases(project: str, q: Annotated[str, Query(min_length=1, max_length=300)]):
