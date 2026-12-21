@@ -43,6 +43,42 @@ def _checkpoint(db, cycle):
     return False
 
 
+def _prepare(service, cycle, case, requires):
+    """Plan once per case version. Re-resolve controls, never re-plan an approved regression."""
+    from . import cycle_planning
+    node = (new_id(), "analyst", "用例理解 · " + case["number"])
+    with service.ws.transaction(write=True) as db:
+        if _current(db, cycle)["status"] != "running":
+            return None
+        _start(db, cycle, node, requires, "逐条核对操作、测试数据和预期结果")
+
+    def notify(text):
+        with service.ws.transaction(write=True) as db:
+            event(db, cycle, *node, "progress", text)
+
+    run_id = cycle["runs"][-1]["id"]
+    if case.get("plan_error") and case.get("_plan_run") == run_id:
+        # A pause may land between interpretation and the first browser step.
+        # Resuming the same run must not retry a potentially billed request.
+        steps, source, reason = [], "unresolved", case["plan_error"]
+    else:
+        steps, source, reason = cycle_planning.prepare(service.ws, cycle, case, notify)
+    with service.ws.transaction(write=True) as db:
+        current = _current(db, cycle)
+        saved = next(c for c in current["cases"] if c["case_id"] == case["case_id"])
+        if not saved["steps"]:
+            saved.update(steps=steps, plan_source=source, plan_error=reason, _plan_run=run_id)
+        if steps:
+            checks = sum(step["action"].startswith("expect_") for step in steps)
+            mode = "沿用已核对计划" if case["steps"] else ("模型辅助理解" if source == "model" else "本机理解")
+            event(db, cycle, *node, "activity.completed",
+                  f"{mode} · {len(steps) - checks} 个操作 · {checks} 项断言。执行时重新识别页面控件。")
+        else:
+            event(db, cycle, *node, "activity.blocked", reason)
+        store.save(db, current, bump=False)
+    return saved, [node[0]]
+
+
 def _case(service, cycle, case, requires):
     if service.stop.is_set():
         return None
@@ -50,11 +86,18 @@ def _case(service, cycle, case, requires):
     browser = cycle_ui.browser_case(case)
     if browser and not cycle.get("browser_authorized"):
         raise Conflict("缺少浏览器操作授权。")
+    if case.get("auto_ui"):
+        prepared = _prepare(service, cycle, case, requires)
+        if not prepared or service.stop.is_set():
+            return None
+        case, requires = prepared
     node = ((new_id(), "browser", "浏览器 · " + case["number"]) if browser else
             (new_id(), "executor", "执行 · " + case["number"]))
     with service.ws.transaction(write=True) as db:
         if db.execute("SELECT status FROM test_cycles WHERE id=?", (cycle["id"],)).fetchone()[0] != "running":
             return None
+        # The approved version may have changed while the planner was running.
+        changed = store.stale(db, cycle) if case.get("auto_ui") else ""
         _start(db, cycle, node, requires, case["content"]["title"])
         data = dict(**case["content"], id=cid, number=case["number"], point=case["point"],
                     state="confirmed", version=case["revision"])
@@ -62,6 +105,8 @@ def _case(service, cycle, case, requires):
         script = dict(id=cid, title=data["title"], language="gherkin", version=data["version"],
                       before="", after=case_output._feature(data))
         description = "场景说明 · 按已授权浏览器步骤执行" if browser else "场景说明 · 实际按已授权接口步骤执行"
+        if case.get("auto_ui"):
+            description = "场景说明 · 依据已确认用例逐步识别控件并验证预期"
         event(db, cycle, *node, "script.updated", description, script)
 
     def frame(meta, jpeg):
@@ -78,8 +123,12 @@ def _case(service, cycle, case, requires):
 
     if service.stop.is_set():
         raise InterruptedError("cycle stopped")
-    if browser:
+    if changed or (case.get("auto_ui") and not case["steps"]):
+        result = dict(case_id=cid, status="unverified", summary=changed or case["plan_error"], steps=[], duration_ms=0)
+    elif browser:
         from . import cycle_ui_runner
+        if case.get("auto_ui"):
+            case = {**case, "entry_path": cycle["entry_path"]}
         result = cycle_ui_runner.execute(cycle["origin"], case, progress, allow_writes=cycle["allow_writes"],
                                          frame=frame, stopping=service.stop.is_set)
     else:
@@ -126,11 +175,23 @@ def _verify(service, cycle, check_build, requires, label):
             raise Conflict("运行被中断，请核对执行记录。")
         if cycle["stale_reason"]:
             raise Conflict(cycle["stale_reason"])
-        check_build(cycle)
+        detected = check_build(cycle)
+        if detected and cycle.get("_bind_build"):
+            # The first probe is outside SQLite. Bind its result to this run
+            # before any UI case starts; all subsequent probes must agree.
+            with service.ws.transaction(write=True) as db:
+                current = _current(db, cycle)
+                for item in (current, cycle):
+                    item.update(build=detected, _bind_build=False)
+                    item["runs"][-1]["build"] = detected
+                store.record(current, "已绑定环境构建 · " + detected, run_id=current["runs"][-1]["id"])
+                store.save(db, current, bump=False)
     except Conflict as exc:
         error = str(exc)
     with service.ws.transaction(write=True) as db:
         text = "已验证环境构建" if cycle["build_path"] else "采用人工声明的构建，未配置探测"
+        if cycle.get("build_source") == "unknown":
+            text = "未配置版本探测，本次构建标识仅用于区分运行。"
         event(db, cycle, *node, "activity.blocked" if error else "activity.completed", error or text)
     return node[0], error
 

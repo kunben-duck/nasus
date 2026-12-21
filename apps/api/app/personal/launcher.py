@@ -66,6 +66,20 @@ def portal() -> Path:
     return Path(__file__).resolve().parents[4] / "output" / "personal" / "portal"
 
 
+def _browser_cache():
+    # When frozen, Playwright otherwise selects a private .local-browsers
+    # directory inside the bundle. This package ships only its driver.
+    if not getattr(sys, "frozen", False) or "PLAYWRIGHT_BROWSERS_PATH" in os.environ:
+        return
+    if sys.platform == "win32":
+        cache = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    elif sys.platform == "darwin":
+        cache = Path.home() / "Library" / "Caches"
+    else:
+        return
+    os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(cache / "ms-playwright")
+
+
 def run_tray(url, workspace, icon_file, server):
     import pystray
     from PIL import Image
@@ -110,6 +124,7 @@ def main():
     parser.add_argument("--no-tray", action="store_true")
     parser.add_argument("--port", type=int, default=17658)
     args = parser.parse_args()
+    _browser_cache()
     home = args.data_dir.resolve()
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
     marker = home / "running.port"

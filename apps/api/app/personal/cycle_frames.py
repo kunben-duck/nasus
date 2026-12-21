@@ -13,7 +13,7 @@ MAX_NODE = 64 * MAX_IMAGE
 MAX_CYCLE = 256 * MAX_IMAGE
 MAX_WORKSPACE = 1024 * MAX_IMAGE
 MAX_FRAMES = 900
-MAX_STEPS = 24
+MAX_STEPS = 48
 
 # Keep the usage counters small and separate from the BLOBs. The event cursor
 # never carries image data, and the SSE reader never has to join either table.

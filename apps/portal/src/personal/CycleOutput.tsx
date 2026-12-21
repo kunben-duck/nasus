@@ -45,7 +45,7 @@ function CycleWatch({ cycle, mode, target, onClose }: Props & { mode?: Mode; onC
   if (!mode) return <CycleBrowser key={latest} compact events={events} runId={latest} connection={connection} />
   return <Suspense fallback={<small>正在打开周期节点记录…</small>}>
     <NodeMonitor events={events} currentTurn={latest} cycleRuns={cycle.runs}
-      cycleBrowser={supportsBrowser(cycle.cases) ? { initial: mode === 'browser', target } : undefined}
+      cycleBrowser={supportsBrowser(cycle) ? { initial: mode === 'browser', target } : undefined}
       connection={connection} canStart={false} onClose={onClose} />
   </Suspense>
 }
@@ -55,7 +55,7 @@ export function CycleOutput({ cycle, target }: Props) {
   const [dismissed, dismiss] = useState<BrowserTarget>()
   const latest = cycle.runs.at(-1)
   const active = cycle.status === 'queued' || cycle.status === 'running'
-  const browser = supportsBrowser(cycle.cases)
+  const browser = supportsBrowser(cycle)
   const focus = target !== dismissed ? target : undefined
   const mode = focus ? 'browser' : opened
   return <>

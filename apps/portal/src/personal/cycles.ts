@@ -21,20 +21,29 @@ export const uiLabels = {
   open: '打开页面', click: '点击', fill: '填写', select: '选择', check: '勾选', uncheck: '取消勾选',
   expect_visible: '检查元素可见', expect_text: '检查包含文本', expect_value: '检查控件值', expect_url: '检查页面路径',
 } as const
+export const browserLabels = {
+  ...uiLabels, expect_hidden: '检查元素隐藏', expect_checked: '检查已勾选', expect_unchecked: '检查未勾选',
+  expect_enabled: '检查控件可用', expect_disabled: '检查控件不可用',
+} as const
 export type UIStep = {
-  method: 'UI'; action: keyof typeof uiLabels; path?: string; selector?: string; value?: string
+  method: 'UI'; action: keyof typeof browserLabels; path?: string; selector?: string; value?: string
+  auto?: boolean; source_step?: number
 }
 export type Step = HttpStep | UIStep
-export type Binding = Pick<Candidate, 'case_id' | 'revision' | 'design_revision'> & { steps: Step[] }
+export type CaseRef = Pick<Candidate, 'case_id' | 'revision' | 'design_revision'>
+export type Binding = CaseRef & { steps: Step[] }
+type TestCase = Candidate & Binding & {
+  auto_ui?: boolean; plan_error?: string; plan_source?: '' | 'local' | 'model' | 'unresolved'
+}
 
-export function supportsBrowser(cases: Binding[]) {
-  return cases.some(item => item.steps.some(step => step.method === 'UI'))
+export function supportsBrowser(cycle: Pick<Cycle, 'auto_ui' | 'cases'>) {
+  return !!cycle.auto_ui || cycle.cases.some(item => item.auto_ui || item.steps.some(step => step.method === 'UI'))
 }
 
 export function uiStepText(step: UIStep) {
   const value = ['fill', 'select', 'expect_text', 'expect_value'].includes(step.action)
     ? ' · ' + JSON.stringify(step.value ?? '') : ''
-  return uiLabels[step.action] + ' ' + (step.path || step.selector) + value
+  return browserLabels[step.action] + ' ' + (step.path || step.selector || '页面') + value
 }
 
 export type Start = {
@@ -47,11 +56,11 @@ export type Action = {
   revision: number; action: 'pause' | 'resume' | 'retry' | 'regress' | 'file' | 'assign'
     | 'fixed' | 'sign' | 'return' | 'supplement'
   issue_id?: string; owner?: string; note?: string; build?: string; name?: string
-  report_id?: string; cases?: Binding[]; browser_authorized?: boolean
+  report_id?: string; cases?: Binding[]; browser_authorized?: boolean; auto_cases?: CaseRef[]
 }
 
 export type Evidence = {
-  index: number; method: string; action?: UIStep['action']; path: string; expected: string; actual: string
+  index: number; method: string; action?: UIStep['action']; source_step?: number; path: string; expected: string; actual: string
   status: 'passed' | 'failed' | 'unverified'; duration_ms: number
 }
 export type Result = {
@@ -72,8 +81,9 @@ export type Issue = {
   history: { at: string; build: string; text: string; run_id: string; kind?: string }[]
 }
 export type Cycle = CycleSummary & {
+  auto_ui?: boolean; entry_path?: string; model_planning?: boolean; build_source?: 'manual' | 'probe' | 'unknown'
   origin: string; build_path: string; build_field: string; auto_regress: boolean; auto_bug: boolean
-  allow_writes: boolean; browser_authorized?: boolean; parallel_review: boolean; cases: (Candidate & Binding)[]
+  allow_writes: boolean; browser_authorized?: boolean; parallel_review: boolean; cases: TestCase[]
   runs: Run[]; issues: Issue[]; history: { at: string; text: string; run_id?: string; report_id?: string }[]
   signature: null | { name: string; note: string; at: string; build: string; run_id: string; report_id: string }
   stale_reason: string; watch_message: string

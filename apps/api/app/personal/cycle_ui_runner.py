@@ -245,7 +245,15 @@ async def _drive(page, origin, step, target, scope, live):
     """Sample during waits as well as at boundaries. Do not re-issue the action."""
     from playwright.async_api import Error
     scope.check()
-    job = asyncio.create_task(_perform(page, origin, step, target))
+    automatic = isinstance(step, cycle_ui.Intent)
+    unclear = ("无法确认唯一的页面目标，请核对用例描述和页面状态。" if automatic else
+               "无法确认唯一的断言目标，请核对选择器。")
+    if automatic:
+        from . import cycle_targets
+        action = cycle_targets.perform(page, origin, step.model_dump(), target)
+    else:
+        action = _perform(page, origin, step, target)
+    job = asyncio.create_task(action)
     try:
         async with asyncio.timeout(ACTION_SECONDS + 1):
             while not job.done():
@@ -259,15 +267,17 @@ async def _drive(page, origin, step, target, scope, live):
         return "passed", "检查通过。" if step.action.startswith("expect_") else "操作已完成。"
     except AssertionError:
         if not step.action.startswith("expect_"):
-            return "unverified", "无法确认唯一的断言目标，请核对选择器。"
+            return "unverified", unclear
         if step.action in ("expect_text", "expect_value"):
             try:
                 if await target.count() != 1:
-                    raise _Unavailable("无法确认唯一的断言目标，请核对选择器。")
+                    raise _Unavailable(unclear)
             except Error:
                 raise _Unavailable("断言目标已失效。") from None
         return "failed", "页面结果与预期不符。"
     except (Error, TimeoutError, httpx.InvalidURL):
+        if automatic:
+            return "unverified", "页面加载或操作未完成，请核对用例描述和当前画面。"
         return "unverified", "页面加载、控件定位或操作未完成，请核对页面与选择器。"
     finally:
         if not job.done():
@@ -276,7 +286,8 @@ async def _drive(page, origin, step, target, scope, live):
 
 
 def _evidence(step, index, status, actual, begin):
-    return dict(index=index, method="UI", path=cycle_ui.logical_path(step.model_dump()),
+    source = {"source_step": step.source_step} if isinstance(step, cycle_ui.Intent) else {}
+    return dict(index=index, method="UI", path=cycle_ui.logical_path(step.model_dump()), **source,
                 action=step.action, expected=cycle_ui.LABELS[step.action], actual=actual,
                 status=status, duration_ms=round((monotonic()-begin) * 1000))
 
@@ -284,6 +295,27 @@ def _evidence(step, index, status, actual, begin):
 def _meta(step, index, phase, result="info", assertion=""):
     return dict(step=index, phase=phase, result=result, assertion=assertion,
                 action=cycle_ui.LABELS[step.action] + " · " + cycle_ui.logical_path(step.model_dump()))
+
+
+async def _discover(page, step, scope, snapshot):
+    from playwright.async_api import Error
+    from . import cycle_targets
+    scope.check()
+    task = asyncio.create_task(cycle_targets.resolve(page, step.model_dump()))
+    try:
+        async with asyncio.timeout(ACTION_SECONDS):
+            while not task.done():
+                await asyncio.wait([task], timeout=LIVE_INTERVAL)
+                scope.check()
+                if not task.done():
+                    await snapshot("live")
+            return await task
+    except (TimeoutError, Error):
+        raise _Unavailable("暂时无法识别页面上的唯一目标。") from None
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def _run(origin, steps, allow_writes, progress, frame, stopping):
@@ -310,13 +342,17 @@ async def _run(origin, steps, allow_writes, progress, frame, stopping):
             begin = monotonic()
             if stopping():
                 raise InterruptedError("cycle stopped")
-            target = page.locator("css=" + step.selector) if step.selector else None
+            target = None
 
             async def snapshot(phase):
                 frame(_meta(step, index, phase), await _capture(page, target, scope))
 
-            await snapshot("before")
             try:
+                if isinstance(step, cycle_ui.Intent):
+                    target = await _discover(page, step, scope, snapshot)
+                elif step.selector:
+                    target = page.locator("css=" + step.selector)
+                await snapshot("before")
                 status, actual = await _drive(page, origin, step, target, scope, lambda: snapshot("live"))
                 image = await _capture(page, target, scope)
                 if scope.writing:
@@ -324,7 +360,8 @@ async def _run(origin, steps, allow_writes, progress, frame, stopping):
                     image = await _capture(page, target, scope)
                 scope.check()
             except _Unavailable as exc:
-                status, actual, image = "unverified", str(exc), None
+                status, actual = "unverified", str(exc)
+                image = None if scope.problem else await _capture(page, target, scope)
             frame(_meta(step, index, "after", status, actual), image)
             evidence.append(_evidence(step, index, status, actual, begin))
             progress(evidence[-1].copy())
@@ -341,7 +378,10 @@ def execute(origin: str, case: dict, progress: Callable[[dict], None], *, allow_
         origin = cycle_runner.validate_origin(origin)
         if not case["case_id"] or not isinstance(allow_writes, bool):
             raise ValueError
-        steps = cycle_ui.validate_plan(case["steps"])
+        if case.get("auto_ui"):
+            steps = cycle_ui.check_coverage(case["steps"], case["content"], case["entry_path"])
+        else:
+            steps = cycle_ui.validate_plan(case["steps"])
     except (TypeError, KeyError, ValueError):
         raise Conflict("浏览器测试计划无效，请核对环境和步骤。") from None
     if stopping():

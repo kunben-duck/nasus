@@ -34,10 +34,13 @@ COMMIT;
 PlanStep = Annotated[cycle_runner.Step | cycle_ui.UiStep, Field(discriminator="method")]
 
 
-class Binding(Contract):
+class CaseRef(Contract):
     case_id: str = Field(min_length=1, max_length=100)
     revision: int = Field(ge=1)
     design_revision: int = Field(ge=1)
+
+
+class Binding(CaseRef):
     steps: list[PlanStep] = Field(min_length=1, max_length=24)
 
     @field_validator("steps")
@@ -75,6 +78,23 @@ class Start(Contract):
         return value.strip()
 
 
+class AutoStart(Contract):
+    url: str = Field(min_length=1, max_length=2048)
+    authorized: bool
+    browser_authorized: bool
+    cases: list[CaseRef] = Field(min_length=1, max_length=50)
+    title: str = Field(default="", max_length=120)
+    environment: str = Field(default="", max_length=80)
+    build: str = Field(default="", max_length=120)
+    build_path: str = Field(default="", max_length=500)
+    build_field: str = Field(default="build", max_length=120)
+    auto_regress: bool = False
+    allow_writes: bool = False
+    auto_bug: bool = False
+    model_planning: bool = False
+    parallel_review: bool = False
+
+
 class Action(Contract):
     revision: int = Field(ge=1)
     action: Literal["pause", "resume", "retry", "regress", "file", "assign", "fixed",
@@ -87,6 +107,7 @@ class Action(Contract):
     report_id: str = Field(default="", max_length=100)
     browser_authorized: bool = False
     cases: list[Binding] = Field(default_factory=list, max_length=50)
+    auto_cases: list[CaseRef] = Field(default_factory=list, max_length=50)
 
 
 def now():
@@ -98,6 +119,8 @@ def fingerprint(project, identifier, command):
     fields = command.model_dump()
     if not fields["browser_authorized"]:
         del fields["browser_authorized"]
+    if not fields.get("auto_cases"):
+        fields.pop("auto_cases", None)
     payload = json.dumps([project, identifier, fields], sort_keys=True, allow_nan=False)
     return hashlib.sha256(payload.encode()).hexdigest()
 
@@ -175,6 +198,12 @@ def bind(db, cycle, items, *, browser_authorized=False):
         c = available.get(item.case_id)
         if not c or (item.revision, item.design_revision) != (c["revision"], c["design_revision"]):
             raise Conflict("只能执行当前项目中已确认且版本匹配的用例，请刷新。")
+        if cycle.get("auto_ui"):
+            if not browser_authorized or isinstance(item, Binding):
+                raise Conflict("自主测试需授权浏览器操作和本机画面记录。")
+            cases.append({**c, "auto_ui": True, "steps": [], "plan_error": "", "plan_source": ""})
+            cycle["browser_authorized"] = True
+            continue
         if item.steps[0].method == "UI":
             if not browser_authorized:
                 raise Conflict("请先核对并授权浏览器操作和本机截图记录。")
@@ -206,8 +235,12 @@ def new(db, project, command):
         raise Conflict("请先核对执行范围并授权测试。")
     if command.auto_regress and not command.build_path:
         raise Conflict("自动回归需要提供构建查询路径。")
+    automatic = isinstance(command, AutoStart)
     try:
-        origin = cycle_runner.validate_origin(command.origin)
+        if automatic:
+            origin, entry = cycle_ui.entry_url(command.url)
+        else:
+            origin = cycle_runner.validate_origin(command.origin)
         if command.build_path:
             cycle_runner.validate_path(command.build_path)
             cycle_runner.validate_field(command.build_field)
@@ -216,17 +249,26 @@ def new(db, project, command):
     except ValueError:
         raise Conflict("请核对测试环境地址、构建查询路径和版本字段。") from None
     model_id = None
-    if command.parallel_review:
+    if command.parallel_review or (automatic and command.model_planning):
         model_id = one(db, """SELECT coalesce(analyst,(SELECT id FROM models WHERE active=1))
                               FROM agent_settings""")[0]
         if not model_id:
-            raise Conflict("启用并行复核需要配置分析模型。也可以关闭复核，直接执行。")
-    cycle = command.model_dump(exclude={"cases", "origin"})
-    cycle.update(id=new_id(), project_id=project, revision=0, created_at=now(), origin=origin,
+            raise Conflict("用例理解或并行复核需要配置分析模型。可关闭模型选项后直接执行。")
+    cycle = command.model_dump(exclude={"cases", "origin", "url"})
+    identifier = new_id()
+    if automatic:
+        host = origin.split("://", 1)[1]
+        cycle.update(auto_ui=True, entry_path=entry,
+                     title=command.title.strip() or ("自主 UI 测试 · " + host)[:120],
+                     environment=command.environment.strip() or host[:80],
+                     build=command.build.strip() or "未标记-" + identifier[:8],
+                     build_source="probe" if command.build_path else ("manual" if command.build.strip() else "unknown"),
+                     _bind_build=bool(command.build_path and not command.build.strip()))
+    cycle.update(id=identifier, project_id=project, revision=0, created_at=now(), origin=origin,
                  browser_authorized=False,
                  issues=[], runs=[], cases=[], signature=None, history=[], stale_reason="", _model=model_id)
     bind(db, cycle, command.cases, browser_authorized=command.browser_authorized)
-    queue(cycle, "initial", command.build, "已授权初测")
+    queue(cycle, "initial", cycle["build"], "已授权自主 UI 测试" if automatic else "已授权初测")
     if cycle["browser_authorized"]:
         record(cycle, "已授权独立浏览器操作与本机画面记录 · " + ("允许同源写入" if cycle["allow_writes"] else "只读请求"))
     return cycle
@@ -265,6 +307,8 @@ def act(db, cycle, command):
     check_action(db, cycle, command)
     kind, note, state = command.action, command.note.strip(), cycle["status"]
     run = cycle["runs"][-1]
+    if command.auto_cases and (not cycle.get("auto_ui") or kind != "supplement"):
+        raise Conflict("仅自主测试补测可追加已确认用例。")
     if kind == "pause" and state in ("queued", "running", "waiting_fix"):
         cycle.update(status="paused", _paused_from=state)
         record(cycle, "已暂停，已发出的请求会保留结果")
@@ -278,6 +322,8 @@ def act(db, cycle, command):
         build = command.build.strip()
         if not build or any(r["build"] == build for r in cycle["runs"]):
             raise Conflict("请填写未经本周期测试的新构建。")
+        if cycle.get("auto_ui"):
+            cycle.update(_bind_build=False, build_source="probe" if cycle["build_path"] else "manual")
         queue(cycle, "regression", build, note or "人工发起新构建回归")
     elif kind in ("file", "assign", "fixed") and state in ("awaiting_issue", "waiting_fix", "blocked"):
         cycle_quality.issue_action(cycle, command.model_dump(), now())
@@ -294,7 +340,10 @@ def act(db, cycle, command):
             cycle["status"] = "returned"
             record(cycle, "退回补测 · " + note, **refs)
     elif kind == "supplement" and state == "returned" and note:
-        bind(db, cycle, command.cases, browser_authorized=command.browser_authorized)
+        if cycle.get("auto_ui") and (command.cases or not command.browser_authorized):
+            raise Conflict("自主补测仅接受已确认用例，请核对并授权浏览器操作。")
+        bind(db, cycle, command.auto_cases if cycle.get("auto_ui") else command.cases,
+             browser_authorized=command.browser_authorized)
         queue(cycle, "supplement", cycle["build"], "补测 · " + note)
     else:
         raise Conflict("当前周期状态不支持此操作，请刷新并核对操作说明。")

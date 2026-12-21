@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from typing import Literal, Self
+from urllib.parse import urlsplit
 
 from pydantic import Field, model_validator
 
@@ -13,6 +14,8 @@ LABELS = {
     "open": "打开页面", "click": "点击", "fill": "填写", "select": "选择",
     "check": "勾选", "uncheck": "取消勾选", "expect_visible": "检查元素可见",
     "expect_text": "检查包含文本", "expect_value": "检查控件值", "expect_url": "检查页面路径",
+    "expect_hidden": "检查元素隐藏", "expect_enabled": "检查控件可用", "expect_disabled": "检查控件禁用",
+    "expect_checked": "检查已勾选", "expect_unchecked": "检查未勾选",
 }
 _VALUES = {"fill", "select", "expect_value", "expect_text"}
 _PATHS = {"open", "expect_url"}
@@ -62,9 +65,70 @@ def validate_plan(steps: list[dict]) -> list[UiStep]:
 def logical_path(step: dict) -> str:
     """Only the target of an operation is retained in the event and report."""
     if step["action"] in _PATHS:
-        return step["path"].split("?", 1)[0]
-    return step["selector"]
+        route, _, fragment = step["path"].partition("#")
+        return route.split("?", 1)[0] + ("#" + fragment.split("?", 1)[0] if fragment else "")
+    return step["selector"] or "页面"
 
 
 def browser_case(case: dict) -> bool:
-    return case["steps"][0]["method"] == "UI"
+    return bool(case.get("auto_ui") or (case["steps"] and case["steps"][0]["method"] == "UI"))
+
+
+def entry_url(url: str) -> tuple[str, str]:
+    """Keep a full application entry path (including hash routing) separate from its origin."""
+    url = url.strip()
+    if not url or any(ch.isspace() or ord(ch) < 32 or ch == "\\" for ch in url):
+        raise ValueError
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.netloc or "@" in parts.netloc:
+        raise ValueError
+    netloc = parts.netloc
+    if parts.hostname == "localhost" and parts.port:
+        netloc = f"127.0.0.1:{parts.port}"
+    origin = cycle_runner.validate_origin(f"{parts.scheme}://{netloc}")
+    path = cycle_runner.validate_path((parts.path or "/") + ("?" + parts.query if parts.query else ""))
+    if parts.fragment:
+        # Hash routers run inside the page. Retain only a local route, never credentials.
+        cycle_runner.validate_path(parts.fragment)
+        path += "#" + parts.fragment
+    return origin, path
+
+
+class Intent(Contract):
+    """Internal actions have semantic names and cannot be submitted as manual steps."""
+    method: Literal["UI"]
+    action: str
+    auto: Literal[True]
+    source_step: int = Field(ge=0, le=16)
+    selector: str = Field(max_length=300)
+    value: str = Field(max_length=500)
+    path: str = Field(max_length=2048)
+
+
+def check_coverage(steps: list[dict], content: dict, entry: str) -> list[Intent]:
+    """Every source step must end in observed evidence; opening the URL alone proves nothing."""
+    if not 2 <= len(steps) <= 48:
+        raise ValueError("自动操作需要 2 至 48 步。")
+    plan = [Intent.model_validate(step) for step in steps]
+    first = plan[0]
+    if first.action != "open" or first.path != entry or first.source_step != 0:
+        raise ValueError("未从被测系统入口开始。")
+    last, checked = 0, True
+    for step in plan:
+        if step.action not in LABELS:
+            raise ValueError("不支持该操作。")
+        if step.action in _PATHS:
+            path, _, route = step.path.partition("#")
+            cycle_runner.validate_path(path)
+            if route:
+                cycle_runner.validate_path(route)
+        if step is first:
+            continue
+        if step.source_step == last + 1 and checked:
+            last, checked = step.source_step, False
+        if not last or step.source_step != last or (checked and not step.action.startswith("expect_")):
+            raise ValueError("操作或断言未按用例顺序完整覆盖。")
+        checked = step.action.startswith("expect_")
+    if last != len(content["steps"]) or not checked:
+        raise ValueError("存在未验证的用例步骤。")
+    return plan

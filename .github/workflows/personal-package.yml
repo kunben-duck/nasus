@@ -2,6 +2,9 @@ name: Nasus Personal offline package checks
 
 on:
   workflow_dispatch:
+  push:
+    branches: [1201/nasus-personal]
+    paths: [scripts/verify-personal-ui.mjs]
 
 permissions:
   contents: read
@@ -11,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: ${{ fromJSON(github.event_name == 'push' && '["windows-latest"]' || '["macos-latest","windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -29,18 +32,33 @@ jobs:
       - run: python -m pip check
       - run: npm --prefix apps/portal ci
       - run: npm run lint:portal
+        if: github.event_name == 'workflow_dispatch'
       - name: Check personal application
+        if: github.event_name == 'workflow_dispatch'
         env:
           NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}
         run: npm run verify:personal
+      - run: npm run build:personal
+        if: github.event_name == 'push'
+      - name: Test Windows source startup and autonomous UI execution
+        if: runner.os == 'Windows'
+        env:
+          NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          node scripts/personal.mjs start --help
+          node scripts/verify-personal-ui.mjs --source
       - name: Build desktop package
         env:
           NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}
-        run: npm run package:personal
+        run: node scripts/personal.mjs package
+      - name: Test Windows executable startup and autonomous UI execution
+        if: runner.os == 'Windows'
+        run: node scripts/verify-personal-ui.mjs --packaged
       - name: Exercise packaged workspace, Excel and history lookup
+        if: github.event_name == 'workflow_dispatch'
         run: npm run verify:personal-package
       - name: Preserve verified Windows package for manual acceptance
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
           name: nasus-personal-windows-${{ github.sha }}

@@ -85,13 +85,17 @@ export function CycleBrowser({ events, runId, focus, replay, onSelect, compact, 
     const index = current ? problems.indexOf(current) : -1
     if (problems.length) seek(problems[(index + 1) % problems.length])
   }
+  // The first planning node may still be streaming before a browser is started.
+  const planning = !track && !pin && events.findLast(e => e.run_id === runId && e.role === 'analyst')
   const stage = <div className="cbStage">
     {current?.image
       ? <Screenshot key={track?.id} held={held} path={current.image} action={current.action} />
       : <div className="cbNoImage">
           <i aria-hidden="true">web</i>
           <strong>{current ? current.note || '该帧未保存截图' : held ? '该步骤暂无浏览器画面'
-            : track?.status === '进行中' || compact ? '等待浏览器画面' : '本次运行暂无浏览器画面'}</strong>
+            : planning ? planning.label
+            : track?.status === '进行中' || (compact && !track) ? '等待浏览器画面' : '本次运行暂无浏览器画面'}</strong>
+          {planning && <small>{planning.text}</small>}
           {!current && track?.summary && <small>{track.summary}</small>}
         </div>}
   </div>

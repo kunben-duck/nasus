@@ -29,6 +29,7 @@ def _result(case, result):
         if plan["method"] == "UI":
             # A click, timeout or navigation error alone never proves a product defect.
             matches = (actual.get("action") == plan["action"] and actual["path"] == cycle_ui.logical_path(plan)
+                       and (not case.get("auto_ui") or actual.get("source_step") == plan["source_step"])
                        and (actual["status"] != "failed" or plan["action"].startswith("expect_")))
         else:
             matches = plan["path"].split("?", 1)[0] == actual["path"].split("?", 1)[0]
@@ -51,7 +52,7 @@ def _evaluate(cycle, run):
     counts = Counter(scope)
     results = {}
     blockers = []
-    if any(c["steps"] and cycle_ui.browser_case(c) for c in cases.values()) and not cycle.get("browser_authorized"):
+    if any(cycle_ui.browser_case(c) for c in cases.values()) and not cycle.get("browser_authorized"):
         blockers.append("缺少浏览器操作授权")
     if counts != Counter(current):
         blockers.append("用例快照与本轮授权范围不一致")
@@ -72,6 +73,11 @@ def _evaluate(cycle, run):
             status, summary, row = "unverified", "用例或执行结果重复，无法确定唯一证据", None
         else:
             status, summary = _result(case, row)
+            if case.get("auto_ui") and status != "unverified":
+                try:
+                    cycle_ui.check_coverage(case["steps"], case["content"], cycle["entry_path"])
+                except (ValueError, KeyError, TypeError):
+                    status, summary = "unverified", "操作和断言未完整覆盖已确认用例"
         assessed.append((case, row, status, summary))
     if not assessed:
         blockers.append("未纳入已确认用例")
@@ -201,6 +207,8 @@ def _evidence(assessed, priority):
             if plan["method"] == "UI":
                 operation = cycle_ui.LABELS[plan["action"]]
                 request = f"浏览器 · {operation} {cycle_ui.logical_path(plan)}"
+                if plan.get("source_step"):
+                    request = f"原步骤 {plan['source_step']} · {request}"
                 fallback = operation
             else:
                 request = f"{plan['method']} {plan['path'].split('?', 1)[0]}"
@@ -228,13 +236,16 @@ def make_report(cycle, run):
         blockers.append(f"{len(unresolved)} 条缺陷未关闭")
     eligible = not blockers and passed == total and total > 0
     report_id = "RPT-" + run["id"]
+    basis = "执行器核对构建标识" if cycle.get("build_path") else "人工指定构建标识"
+    if cycle.get("build_source") == "unknown":
+        basis = "未提供环境版本，仅按本次运行标识记录，未核验部署构建"
     rate = f"{passed / total:.1%}" if total else "—"
     lines = [
         "# " + _md(cycle["title"]) + " · 测试报告", "",
         f"- 报告编号 {_md(report_id)}",
         f"- 测试周期 {_md(cycle['id'])} · 环境 {_md(cycle['environment'])} · 构建 {_md(run['build'])}",
         f"- {_RUNS[run['kind']]} · 运行编号 {_md(run['id'])} · {_md(run['started_at'])} 至 {_md(run['finished_at'])}",
-        f"- 构建依据 {'执行器核对构建标识' if cycle.get('build_path') else '人工指定构建标识'}",
+        f"- 构建依据 {basis}",
         f"- 授权范围 {total} 条 · 通过 {passed} · 失败 {failed} · 未验证 {unverified} · 通过率 {rate}",
         "", "## 准出评估", "",
         "满足客观检查条件，仍需人工签署。" if eligible else "准出受阻。",

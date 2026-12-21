@@ -16,6 +16,8 @@ WATCH_SECONDS = 30
 def check_build(cycle):
     if cycle["build_path"]:
         actual = cycle_runner.read_build(cycle["origin"], cycle["build_path"], cycle["build_field"])
+        if cycle.get("_bind_build"):
+            return actual
         if actual != cycle["build"]:
             raise Conflict("环境构建与本轮授权版本不一致，不能沿用本轮结论。请核对构建或发起新构建回归。")
 

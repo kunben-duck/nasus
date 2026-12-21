@@ -10,6 +10,8 @@ def validation_message(exc):
     # Locate the invalid step without echoing user-provided paths or JSON.
     for error in exc.errors():
         loc = error.get("loc", ())
+        if loc[:2] == ("body", "url"):
+            return "请填写完整的 HTTP 或 HTTPS 被测系统地址，最长 2048 个字符。"
         if loc[:2] == ("body", "cases") and len(loc) >= 3 and isinstance(loc[2], int):
             subject = f"第 {loc[2] + 1} 条用例"
             if len(loc) > 4 and loc[3] == "steps" and isinstance(loc[4], int):
@@ -37,6 +39,10 @@ def router(service):
 
     @api.post("")
     def create(project_id: str, command: store.Start, key: Key):
+        return service.dispatch(project_id, command, key)
+
+    @api.post("/auto")
+    def auto_start(project_id: str, command: store.AutoStart, key: Key):
         return service.dispatch(project_id, command, key)
 
     @api.get("/{identifier}")

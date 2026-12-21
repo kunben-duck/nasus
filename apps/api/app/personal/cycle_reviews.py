@@ -34,7 +34,7 @@ def _summary(cycle, run):
     records = []
     for i, case in enumerate(cycle["cases"], 1):
         current = results.get(case["case_id"], {})
-        mode = "browser" if case["steps"] and case["steps"][0].get("method") == "UI" else "http"
+        mode = "browser" if case.get("auto_ui") or (case["steps"] and case["steps"][0].get("method") == "UI") else "http"
         records.append(dict(index=i, mode=mode, priority=case["case_id"] in run.get("priority", []),
                             planned=len(case["steps"]), status=status(current),
                             assertions=[status(s) for s in current.get("steps", [])]))

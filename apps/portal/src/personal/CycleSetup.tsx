@@ -4,6 +4,7 @@ import {
   cyclePath, uiLabels, uiStepText,
   type Binding, type Candidate, type Cycle, type HttpStep, type Start, type UIStep,
 } from './cycles'
+import { blankTarget, buildOptions, checkPath, checkSecrets, type Target } from './cycleConfig'
 import './cycle-setup.css'
 
 type Draft = { item: Candidate; ui: boolean; steps: InputStep[]; browser: UIStep[] }
@@ -20,24 +21,6 @@ function newDraft(item: Candidate): Draft {
   ] }
 }
 const nameOf = (item: Candidate) => item.number + ' · ' + item.content.title
-
-// The service validates requests too. Catch common credential mistakes before local export.
-function checkSecrets(value: string) {
-  if (/bearer\s+|(?:sk-|ghp_|github_pat_)[\w-]{6,}|-----BEGIN .*PRIVATE KEY|(?:password|token|authorization|api[_ -]?key|secret|密码|密钥)["']?\s*[:=：]|https?:\/\/[^/\s]+@/i.test(value)) {
-    throw new Error('请移除测试步骤中的凭据。')
-  }
-}
-
-function checkPath(path: string) {
-  if (!path.startsWith('/') || path.startsWith('//') || /[\s#\\]/.test(path) ||
-    /\/\.{1,2}(?:\/|\?|$)/.test(path) || path.length > 2048) {
-    throw new Error('请填写以单个 / 开头的路径，不能包含域名、空白、片段或相对目录。')
-  }
-  let decoded: string
-  try { decoded = decodeURIComponent(path) }
-  catch { throw new Error('请检查路径中的百分号编码。') }
-  checkSecrets(decoded)
-}
 
 function jsonValue(value: string, label: string) {
   try {
@@ -244,7 +227,7 @@ function BrowserEditor({ rows, change }: { rows: UIStep[]; change: (steps: UISte
   }
   const full = rows.length >= 24
   const last = rows.at(-1)?.action.startsWith('expect_')
-  const actions = Object.keys(uiLabels) as UIStep['action'][]
+  const actions = Object.keys(uiLabels) as (keyof typeof uiLabels)[]
   return <div className="csBrowserEditor">
     <p>每条用例使用独立的 Chromium 环境。先打开页面，再操作元素，最后用断言核对结果。</p>
     <small>CSS 选择器请指向唯一元素，如 <code>#save</code> 或 <code>[data-test="result"]</code>。请使用隔离测试数据，不要输入凭据。</small>
@@ -416,13 +399,9 @@ function BindCases({ candidates, drafts, change, cycle }: {
   </section>
 }
 
-type Target = Pick<Start, 'title' | 'environment' | 'build' | 'origin' | 'auto_bug' | 'auto_regress' | 'parallel_review'>
-  & { build_path: string; build_field: string }
-
 function checkTarget(data: Target): Target {
   const origin = data.origin.trim().replace(/\/$/, '')
   const title = data.title.trim(), build = data.build.trim(), environment = data.environment.trim()
-  const build_path = data.build_path.trim(), build_field = data.build_field.trim()
   if (!title || !environment || !build) throw new Error('请填写周期名称、环境和当前构建版本。')
   if (!/^https?:\/\/[^/?#@\\\s]+$/i.test(origin) || !URL.canParse(origin)) {
     throw new Error('目标地址仅包含 HTTP 或 HTTPS 协议、主机及可选端口，请把路径填在请求步骤里。')
@@ -431,18 +410,13 @@ function checkTarget(data: Target): Target {
   if (host === 'localhost' || (host === '127.0.0.1' && !/127\.0\.0\.1:\d+$/.test(origin))) {
     throw new Error('本机服务请使用 127.0.0.1 并指定端口。')
   }
-  if (build_path) {
-    checkPath(build_path)
-    checkSecrets(build_field + '=')
-    if (!build_field) throw new Error('请指定返回构建版本的 JSON 字段。')
-  }
-  if (data.auto_regress && !build_path) throw new Error('自动回归需要填写构建检查路径。')
-  return { ...data, title, environment, build, origin, build_path, build_field }
+  return { ...data, title, environment, build, origin, ...buildOptions(data) }
 }
 
-function Environment({ target, set }: { target: Target; set: (target: Target) => void }) {
-  return <section className="csBlock">
-    <h3>测试环境</h3>
+export function EnvironmentFields({ target, set, automatic }: {
+  target: Target; set: (target: Target) => void; automatic?: boolean
+}) {
+  return <>
     <div className="csLine">
       <label className="csGrow">周期名称<input value={target.title} maxLength={120} placeholder="文章发布验收"
         onChange={e => set({ ...target, title: e.target.value })} /></label>
@@ -451,24 +425,26 @@ function Environment({ target, set }: { target: Target; set: (target: Target) =>
       <label className="csGrow">当前构建版本<input value={target.build} maxLength={120} placeholder="b141"
         onChange={e => set({ ...target, build: e.target.value })} /></label>
     </div>
-    <label>目标地址<input value={target.origin} maxLength={500} placeholder="https://qa.example.org"
+    {!automatic && <><label>目标地址<input value={target.origin} maxLength={500} placeholder="https://qa.example.org"
       onChange={e => set({ ...target, origin: e.target.value })} /></label>
-    <small>仅填写协议、主机和端口。不要在地址、路径、请求体或预期值中填写密钥。</small>
+    <small>仅填写协议、主机和端口。不要在地址、路径、请求体或预期值中填写密钥。</small></>}
     <div className="csLine">
-      <label className="csGrow">构建检查路径 · 可选<input value={target.build_path} maxLength={500} placeholder="/version"
+      <label className="csGrow">构建检查路径{!automatic && ' · 可选'}<input value={target.build_path} maxLength={500} placeholder="/version"
         onChange={e => set({ ...target, build_path: e.target.value, auto_regress: !!e.target.value.trim() && target.auto_regress })} /></label>
       <label className="csGrow">构建版本字段<input value={target.build_field} maxLength={120}
         disabled={!target.build_path.trim()} onChange={e => set({ ...target, build_field: e.target.value })} /></label>
     </div>
-    <small>{target.build_path.trim() ? '执行前后读取该接口的 JSON 字段，核对实际构建版本。' : '不填时以手动填写的构建版本为准，自动回归不可用。'}</small>
+    <small>{automatic
+      ? '仅填构建检查路径时自动读取当前版本。版本与路径均留空时，nasus 生成未核实的构建标识。'
+      : target.build_path.trim() ? '执行前后读取该接口的 JSON 字段，核对实际构建版本。' : '不填时以手动填写的构建版本为准，自动回归不可用。'}</small>
     <label className="csCheck"><input type="checkbox" checked={target.auto_regress} disabled={!target.build_path.trim()}
       onChange={e => set({ ...target, auto_regress: e.target.checked })} />
       等待修复时轮询构建版本，发现新版本后自动回归</label>
-    <label className="csCheck"><input type="checkbox" checked={target.auto_bug} onChange={e => set({ ...target, auto_bug: e.target.checked })} />
-      断言失败时在本项目自动创建本地缺陷单</label>
+    {!automatic && <label className="csCheck"><input type="checkbox" checked={target.auto_bug} onChange={e => set({ ...target, auto_bug: e.target.checked })} />
+      断言失败时在本项目自动创建本地缺陷单</label>}
     <label className="csCheck"><input type="checkbox" checked={target.parallel_review} onChange={e => set({ ...target, parallel_review: e.target.checked })} />
       启用并行复核（失败归因与回归覆盖）。每轮向分析模型发送两次匿名执行摘要，可能产生费用。</label>
-  </section>
+  </>
 }
 
 function VerifyPlan({ target, plan, cycle, submit, edit, busy }: {
@@ -531,8 +507,7 @@ function Setup(props: Create | Supplement) {
   const [candidates, loaded] = useState<Candidate[]>()
   const [failure, failed] = useState('')
   const [reload, retry] = useState(0)
-  const [target, set] = useState<Target>(cycle ?? { title: '', environment: '', origin: '', build: '', build_path: '',
-    build_field: 'build', auto_regress: false, auto_bug: false, parallel_review: false })
+  const [target, set] = useState<Target>(cycle ?? blankTarget)
   const [note, explain] = useState('')
   const [drafts, change] = useState<Draft[]>([])
   const [plan, review] = useState<Binding[]>()
@@ -592,7 +567,7 @@ function Setup(props: Create | Supplement) {
         <label>补测说明<textarea rows={2} value={note} maxLength={1000} placeholder="说明本次补充的场景或重新验证的原因"
           onChange={e => explain(e.target.value)} /></label>
         <small>可直接重跑原用例，或追加已确认的用例。保留已有环境、构建和权限。</small>
-      </section> : <Environment target={target} set={set} />}
+      </section> : <section className="csBlock"><h3>测试环境</h3><EnvironmentFields target={target} set={set} /></section>}
       {failure && <div role="alert" className="csWarn">{failure}
         <button type="button" onClick={() => { failed(''); retry(reload + 1) }}>重新读取用例</button></div>}
       {candidates ? <BindCases candidates={candidates} drafts={drafts} change={change} cycle={cycle} />

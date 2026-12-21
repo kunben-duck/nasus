@@ -72,3 +72,10 @@
   .csTools { gap:2px }
   .csPlan { padding:4px 10px }
 }
+.csBlock details.csScope { border-block:1px solid var(--line); padding:12px 0 }
+.csScope .csLine { margin-top:8px }
+.csScope .csPlan label.csCheck { margin:0 }
+.csScope .csPlan details { margin:4px 0 0 25px; padding:0 }
+.csScope .csPlan summary { font-size:12px }
+.csScope .csPlan .csCheck small { margin-left:auto; white-space:nowrap }
+.csPrivacy + .csTools { margin-top:16px }
