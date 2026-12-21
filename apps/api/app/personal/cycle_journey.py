@@ -1,7 +1,7 @@
 """Cycle-scoped exploration evidence. A route is a hint, never a business assertion."""
 from __future__ import annotations
 
-from . import cycle_events, cycle_store as store, cycle_ui, node_output
+from . import cycle_events, cycle_memory, cycle_store as store, cycle_ui, node_output
 from .storage import new_id
 
 _TASKS = {
@@ -10,21 +10,16 @@ _TASKS = {
     "vision": ("analyst", "布局辅助选路"),
     "verify": ("reviewer", "业务结果验证"),
     "recover": ("analyst", "路径调整"),
+    "memory": ("analyst", "应用记忆"),
+    "replan": ("generator", "动态规划"),
+    "layout": ("analyst", "视觉定位"),
+    "checkpoint": ("reviewer", "步骤核验"),
 }
 _GROUP = {"match": "observe", "navigate": "plan", "stop": "recover"}
 
 
 def _text(value, limit=180):
     return node_output.Recorder("", None).safe(" ".join(value.split()))[:limit]
-
-
-def route_memory(cycle, case_id):
-    for old in reversed(cycle["runs"][:-1]):
-        for result in old["results"]:
-            if (result["case_id"] == case_id and result["status"] == "passed"
-                    and old.get("report") and not old.get("error")):
-                return result.get("route", [])
-    return []
 
 
 class Journey:
@@ -36,12 +31,28 @@ class Journey:
         self.records = []
         self.step = 1
         self.target = "被测入口"
-        self.memory = route_memory(cycle, self.case_id)
+        with ws.transaction() as db:
+            self._prior = cycle_memory.recall(db, cycle, case)
+        self._observations = {}
+        self.memory = self.hints(min(self._prior, default=0))
+
+    def hints(self, index):
+        return self._prior[index][1] if index in self._prior else []
+
+    def previous_role(self, index):
+        return self._prior[index][0] if index in self._prior else ""
+
+    def remember(self, index, route, role):
+        if item := cycle_memory.observation(route, role):
+            self._observations[str(index)] = item
 
     def focus(self, step, index):
         self.step = index
         # No URLs, values or page text. Keep identifiers scoped to their case.
         self.target = _text(" ".join([cycle_ui.LABELS[step.action], step.selector]), 64)
+        if index == 1 and self._prior:
+            self.send("memory", "已找到同一项目和入口的上轮成功记录，仅用于路径排序和控件变化对照，仍按当前页面逐步验证。",
+                      count=len(self._prior))
 
     def _current(self, db):
         current = store.get(db, self.cycle["project_id"], self.cycle["id"])
@@ -99,4 +110,8 @@ class Journey:
                 kind = "failed"
             last = next(row for row in reversed(self.records) if _GROUP.get(row["phase"], row["phase"]) == group)
             self._append(db, group, "activity." + kind, last["text"])
+        # Staged with the case until all workers finish. publish() discards this
+        # transient field and only retains hints from a verified report.
+        if result["status"] == "passed" and self._observations:
+            result["_observations"] = self._observations
         result.update(exploration=self.records, route=[_text(name, 48) for name in route])

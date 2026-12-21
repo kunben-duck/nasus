@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { readOutput } from './api'
-import { browserSelection, browserTracks, exploreLabels, type BrowserFocus, type BrowserFrame } from './browserTracks'
+import { browserSelection, browserTracks, exploreLabels, isAdjustment, type BrowserFocus, type BrowserFrame } from './browserTracks'
 import type { OutputEvent } from './nodeOutput'
 import './cycle-browser.css'
 
@@ -56,18 +56,18 @@ export function CycleBrowser({ events, runId, focus, replay, onSelect, compact, 
   const tracks = useMemo(() => browserTracks(events, runId), [events, runId])
   const [pin, setPin] = useState<BrowserFocus | undefined>(focus)
   const [showSteps, setSteps] = useState(false)
-  const { track, current } = browserSelection(tracks, pin)
+  const { track, current, cursor: decisionCursor } = browserSelection(tracks, pin)
   const held = !!pin && !('node' in pin)
   const frames = track?.frames ?? []
   const offset = current ? frames.indexOf(current) : -1
   const steps = track ? [...track.steps.values()] : []
   const decisions = track?.decisions ?? []
   const showPath = !!decisions.length && !showSteps
-  const cursor = pin && 'decision' in pin ? pin.decision : held ? current?.seq ?? 0 : Infinity
+  const cursor = decisionCursor ?? (held ? current?.seq ?? 0 : Infinity)
   const prefix = decisions.filter(d => d.seq <= cursor)
   const latest = prefix.at(-1)
-  const trail = prefix.filter(d => d.phase === 'recover' || (d.phase === 'navigate' && d.label))
-    .map(d => d.phase === 'recover' ? '调整' : d.label)
+  const trail = prefix.filter(d => d.phase === 'navigate' && d.label).map(d => d.label)
+  const adjustments = decisions.filter(isAdjustment)
   const all = tracks.flatMap(t => [...t.steps.values()])
   const active = tracks.filter(t => t.status === '进行中')
   const rail = useRef<HTMLDivElement>(null)
@@ -88,6 +88,12 @@ export function CycleBrowser({ events, runId, focus, replay, onSelect, compact, 
   }, [track?.id, current?.step, showPath, latest?.seq])
 
   function seek(frame: BrowserFrame) { setPin({ seq: frame.seq }) }
+  function locateAdjustment() {
+    const next = adjustments.find(d => d.seq > cursor) ?? adjustments[0]
+    if (!next) return
+    setSteps(false)
+    setPin({ decision: next.seq })
+  }
   function locate(result: 'failed' | 'unverified') {
     const problems = all.filter(f => f.result === result)
     const index = current ? problems.indexOf(current) : -1
@@ -104,7 +110,7 @@ export function CycleBrowser({ events, runId, focus, replay, onSelect, compact, 
             : planning ? planning.label
             : track?.status === '进行中' || (compact && !track) ? '等待浏览器画面' : '本次运行暂无浏览器画面'}</strong>
           {planning && <small>{planning.text}</small>}
-          {!current && track?.summary && <small>{track.summary}</small>}
+          {!held && !current && track?.summary && <small>{track.summary}</small>}
         </div>}
   </div>
   const picker = <div className="cbPick">
@@ -123,11 +129,11 @@ export function CycleBrowser({ events, runId, focus, replay, onSelect, compact, 
     {current.assertion && <p>{current.assertion}</p>}
     <small>{phases[current.phase]} · {time(current.time)} · 第 {current.index} 帧</small>
   </div>
-  const progress = latest && <div className="cbProgress" aria-label="探索进度">
+  const progress = latest && <div className="cbProgress" aria-label="探索进度" data-phase={latest.phase}>
     <strong>{exploreLabels[latest.phase]}</strong>
-    {latest.target && <span>当前目标 · {latest.target}</span>}
-    {!!trail.length && <small>尝试路径 · {trail.join(' → ')}</small>}
-    {compact && <small>{latest.text}</small>}
+    <span>步骤 {latest.step}{latest.target && ' · ' + latest.target}</span>
+    <small>{latest.text}</small>
+    {!!trail.length && <small>尝试过的入口 · {trail.join(' / ')}</small>}
   </div>
 
   if (compact) return <section className="cbInline" aria-label="浏览器实时画面">
@@ -142,6 +148,8 @@ export function CycleBrowser({ events, runId, focus, replay, onSelect, compact, 
   return <section className="cbViewer" aria-label="浏览器操作过程">
     <div className="cbToolbar">
       {picker}
+      {!!adjustments.length && <button type="button" onClick={locateAdjustment}
+        title="逐项查看调整原因及当时画面">定位调整 · {adjustments.length}</button>}
       <button type="button" disabled={!all.some(f => f.result === 'failed')} onClick={() => locate('failed')}>定位失败</button>
       {all.some(f => f.result === 'unverified') && <button type="button" onClick={() => locate('unverified')}>定位未验证</button>}
       <button type="button" aria-pressed={!held} onClick={() => setPin(track ? { node: track.id } : undefined)}>
@@ -157,7 +165,7 @@ export function CycleBrowser({ events, runId, focus, replay, onSelect, compact, 
         </button>
         <input aria-label="选择浏览器画面" type="range" min={1} max={Math.max(1, frames.length)}
           value={Math.max(1, offset + 1)} disabled={frames.length < 2} onChange={e => seek(frames[Number(e.target.value) - 1])} />
-        <button type="button" aria-label="下一帧" disabled={offset < 0 || offset + 1 >= frames.length}
+        <button type="button" aria-label="下一帧" disabled={offset + 1 >= frames.length}
           onClick={() => seek(frames[offset + 1])}><i aria-hidden="true">chevron_right</i></button>
         <small>{offset + 1} / {frames.length} 帧</small>
       </div>
@@ -179,7 +187,8 @@ export function CycleBrowser({ events, runId, focus, replay, onSelect, compact, 
           data-phase={d.phase} onClick={() => setPin({ decision: d.seq })}>
           <span>{exploreLabels[d.phase]}{d.label && !d.text.includes(d.label) && ' · ' + d.label}</span>
           <small>{d.text}</small>
-          <small>步骤 {d.step} · {time(d.time)}{d.count !== undefined && ' · ' + d.count + ' 项候选'}</small>
+          <small>步骤 {d.step} · {time(d.time)}{d.count !== undefined && ' · ' + d.count +
+            (d.phase === 'memory' ? ' 项历史提示' : ' 项候选')}</small>
         </button>)}
       </div> : <div className="cbSteps" ref={rail} aria-label="浏览器操作步骤">
         {steps.map(frame => <button key={frame.step} type="button" aria-pressed={frame.step === current?.step}

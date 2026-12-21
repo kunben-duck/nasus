@@ -1,7 +1,8 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const { fromDefaults, changeAddress, requestFor } = require('../../apps/portal/src/personal/delegation.ts')
-const { browserSelection, browserTracks, readExploration } = require('../../apps/portal/src/personal/browserTracks.ts')
+const { browserSelection, browserTracks, readExploration, explorationEvent, isAdjustment, exploreLabels } =
+  require('../../apps/portal/src/personal/browserTracks.ts')
 
 test('full tests default to exploration, and layout sharing is scoped to an explicit choice', () => {
   const design = { id: 'd1', revision: 1, project_id: 'p1' }
@@ -78,4 +79,49 @@ test('discard malformed, duplicate or unrelated events and retain only presentat
   assert.deepEqual(readExploration({ ...JSON.parse(trace.detail), text: '规划入口', count: -1 }), {
     step: 2, target: '查询', label: '配送', phase: 'plan', text: '规划入口',
   })
+})
+
+test('browser analysts, planners and reviewers share a replay cursor, never raw page data', () => {
+  const events = [
+    row(1, 'a', 'activity.started'), row(2, 'a', 'case.updated'),
+    decision(3, 'a', 'memory', { value: 'sensitive' }),
+    frame(4, 'a', 1), decision(5, 'a', 'layout'),
+    { ...decision(6, 'a', 'replan'), activity_id: 'planner', role: 'generator', text: '输入框已改成下拉框' },
+    frame(7, 'a', 2), { ...decision(8, 'a', 'checkpoint'), activity_id: 'reviewer', role: 'reviewer' },
+  ]
+  const [track] = browserTracks(events, 'r1')
+  assert.deepEqual(track.decisions.map(d => exploreLabels[d.phase]), ['应用记忆', '视觉定位', '动态规划', '步骤核验'])
+  assert.deepEqual(track.decisions.filter(isAdjustment).map(d => d.text), ['输入框已改成下拉框'])
+  assert.equal(track.decisions.at(-1).node, 'reviewer')
+  assert.equal(explorationEvent(events[5]).step.text, '输入框已改成下拉框')
+  assert(!JSON.stringify(explorationEvent(events[2])).includes('sensitive'))
+  assert.equal(explorationEvent(events[0]), undefined)
+  assert.equal(explorationEvent({ ...events[2], parent_activity_id: 'other' }), undefined)
+  assert.equal(explorationEvent({ ...events[2], detail: 'invalid' }), undefined)
+  assert.equal(browserSelection([track], { decision: 6 }).current.seq, 4)
+})
+
+test('recorded step decisions seek only the matching run and final activity after login renewal', () => {
+  const events = [
+    row(1, 'a', 'activity.started'), row(2, 'a', 'case.updated'),
+    frame(3, 'a', 1), decision(4, 'a', 'layout'), row(5, 'a', 'activity.blocked'),
+    row(6, 'b', 'activity.started'), row(7, 'b', 'case.updated', { item_id: 'case-a' }),
+    frame(8, 'b', 1), decision(9, 'b', 'layout', { case_id: 'case-a' }),
+    frame(10, 'b', 2), decision(11, 'b', 'replan', { case_id: 'case-a' }), frame(12, 'b', 3),
+  ]
+  const focus = { runId: 'r1', activityId: 'b', caseId: 'case-a', step: 2, record: { index: 0, phase: 'layout' } }
+  for (const size of [5, 8]) {
+    const pending = browserSelection(browserTracks(events.slice(0, size), 'r1'), focus)
+    assert.equal(pending.current, undefined)
+    assert.equal(pending.cursor, 0)
+  }
+  const tracks = browserTracks(events, 'r1')
+  const found = browserSelection(tracks, focus)
+  assert.equal(found.current.seq, 8)
+  assert.equal(found.cursor, 9)
+  assert.equal(browserSelection(tracks, { ...focus, runId: 'r2' }).track, undefined)
+  assert.equal(browserSelection(tracks, { ...focus, step: 3 }).current, undefined)
+  assert.equal(browserSelection(tracks, { ...focus, record: { index: 1, phase: 'layout' } }).current, undefined)
+  assert.equal(browserSelection(tracks, { ...focus, record: { index: 1, phase: 'replan' } }).current.seq, 10)
+  assert.equal(browserSelection(tracks, { ...focus, record: undefined }).current.seq, 12)
 })

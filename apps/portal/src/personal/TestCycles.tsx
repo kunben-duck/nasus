@@ -7,7 +7,7 @@ import { DelegateSetup, type DelegateProps } from './DelegateSetup'
 import { DelegateProgress, DelegateSupplement } from './DelegateProgress'
 import { CycleLogin } from './LoginPanel'
 import { position, stages } from './delegation'
-import { exploreLabels, readExploration, type BrowserTarget } from './browserTracks'
+import { exploreLabels, isAdjustment, readExploration, type BrowserTarget } from './browserTracks'
 import {
   cycleLabels, cyclePath, issueLabels, resultLabels, runLabels, supportsBrowser, browserLabels, uiStepText,
   type Action, type Cycle,
@@ -97,6 +97,50 @@ function ProjectCycles({ projectId, project, onAsk, route, navigate, enabled, ..
   return <CycleList projectId={projectId} project={project} open={navigate} start={create} enabled={enabled} />
 }
 
+function ApplicationMemory({ projectId, project }: { projectId: string; project: string }) {
+  const [count, setCount] = useState<number>()
+  const [busy, setBusy] = useState(false)
+  const [error, warn] = useState('')
+  const [confirming, confirm] = useState(false)
+  async function update(clear = false) {
+    if (busy) return
+    setBusy(true)
+    confirm(false)
+    warn('')
+    try {
+      const path = cyclePath(projectId) + '/memory'
+      const data = await api<{ count: number }>(clear ? path + '/clear' : path, clear ? {} : undefined)
+      if (!Number.isSafeInteger(data.count) || data.count < 0) throw new Error('应用记忆数量无效。')
+      setCount(data.count)
+    } catch (e) {
+      setCount(undefined)
+      warn((clear ? '清除结果尚未确认，请重新读取。' : '') + errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return <details className="cyMemory" onToggle={e => {
+    if (e.currentTarget.open) void update()
+    else confirm(false)
+  }}>
+    <summary>应用记忆 · 管理本项目的路径和控件提示</summary>
+    <div className="cyOverview">
+      <div className="cyLine">
+        <strong role="status">{busy ? '正在更新…' : count === undefined ? '应用记忆' : '本机可用记忆 · ' + count + ' 条'}</strong>
+        <button type="button" className="cyLink cyPush" disabled={busy} onClick={() => void update()}>重新读取</button>
+        {!confirming && <button type="button" disabled={busy || !count} onClick={() => confirm(true)}>清除应用记忆</button>}
+      </div>
+      <p>仅在本项目的入口和业务目标匹配时，nasus 才参考过往成功路径与控件结构。记忆不含表单值，每次执行都会重新核对当前页面。</p>
+      {error && <p role="alert" className="cyWarn">{error}</p>}
+      {confirming && <div className="cyLine">
+        <span>清除「{project}」的全部应用记忆？历史报告、回放和正在执行的用例不受影响。</span>
+        <button type="button" className="cyLink" onClick={() => confirm(false)}>取消</button>
+        <button type="button" className="cyWarn" onClick={() => void update(true)}>确认清除</button>
+      </div>}
+    </div>
+  </details>
+}
+
 function CycleList({ projectId, project, open, start, enabled }: {
   enabled: boolean
   projectId: string; project: string; open: (id: string) => void; start: (mode: 'manual' | 'auto') => void
@@ -119,6 +163,7 @@ function CycleList({ projectId, project, open, start, enabled }: {
         <i aria-hidden="true">play_arrow</i>交给 nasus 全程测试</button>
     </header>
     {error && <p className="cyError" role="alert">{error}</p>}
+    <ApplicationMemory projectId={projectId} project={project} />
     <div className="cyTabs" role="group" aria-label="按周期状态筛选">
       {['全部', '执行中', '待处理', '已准出'].map(f =>
         <button key={f} aria-pressed={filter === f} onClick={() => select(f)}>{f}</button>)}
@@ -367,22 +412,33 @@ function RunSummary({ run, total }: { run: Run; total: number }) {
   </>
 }
 
-function RecordedPath({ result, replay }: { result: Result; replay: (step: number) => void }) {
-  const events = result.exploration?.map(readExploration).filter(row => row !== undefined)
-  if (!events?.length) return null
+function RecordedPath({ result, replay }: { result: Result; replay: (step: number, record: BrowserTarget['record']) => void }) {
+  const events = (result.exploration ?? []).map(readExploration).filter(row => row !== undefined)
+  const [expanded, expand] = useState(false)
+  if (!events.length) return null
   const route = result.route?.filter(label => typeof label === 'string' && label).join(' → ')
+  const adjustments = events.filter(isAdjustment)
+  function locate(index: number) {
+    const entry = events[index]
+    replay(entry.step, { index, phase: entry.phase })
+  }
   return <div className="cyEvidence cyPath">
     <div className="cyLine">
       <strong>{route ? '实际路径 · ' + route : '页面探索'}</strong>
-      <button className="cyLink cyPush" type="button" onClick={() => replay(events[0].step)}>回放探索路径</button>
+      <button className="cyLink cyPush" type="button" onClick={() => replay(events[0].step, undefined)}>回放探索路径</button>
     </div>
-    <details>
+    {!!adjustments.length && <button className="cyLink" type="button"
+      onClick={() => locate(events.indexOf(adjustments[0]))}>查看调整原因 · {adjustments.length} 条</button>}
+    <details onToggle={e => expand(e.currentTarget.open)}>
       <summary>探索记录 · {events.length} 条</summary>
-      <ol>{events.map((entry, index) => <li key={index}>
-        <strong>{exploreLabels[entry.phase]}{entry.label && !entry.text.includes(entry.label) && ' · ' + entry.label}</strong>
-        <small>步骤 {entry.step}{entry.target && ' · ' + entry.target}</small>
+      {expanded && <ol>{events.map((entry, index) => <li key={index}>
+        <div className="cyLine">
+          <strong>{exploreLabels[entry.phase]}{entry.label && !entry.text.includes(entry.label) && ' · ' + entry.label}</strong>
+          <small>步骤 {entry.step}{entry.target && ' · ' + entry.target}</small>
+          <button type="button" className="cyLink cyPush" onClick={() => locate(index)}>定位决策</button>
+        </div>
         <p>{entry.text}</p>
-      </li>)}</ol>
+      </li>)}</ol>}
     </details>
   </div>
 }
@@ -401,7 +457,9 @@ function Results({ cycle, run, focus, inspect }: {
           <small>{run.priority.includes(row.case_id) ? '优先回归 · ' : ''}{row.duration_ms} ms</small>
         </summary>
         <p>{row.summary}</p>
-        <RecordedPath result={row} replay={step => inspect({ runId: run.id, caseId: row.case_id, step })} />
+        <RecordedPath result={row} replay={(step, record) => inspect({
+          runId: run.id, caseId: row.case_id, activityId: run.activities?.[row.case_id], step, record,
+        })} />
         {row.status === 'unverified' && <p className="cyHint">{item?.auto_ui && !row.steps.length
           ? '请在测试范围中查看执行计划，核对用例中的操作与预期结果。' : '证据不足，请核对环境和构建后再验证。'}</p>}
         {row.steps.map(step => <div key={step.index} className="cyEvidence">
@@ -412,7 +470,8 @@ function Results({ cycle, run, focus, inspect }: {
             {step.actual_action && step.actual_action !== step.action &&
               <small>适配页面 · 改为{browserLabels[step.actual_action]}</small>}
             {step.method === 'UI' && <button className="cyLink" type="button"
-              onClick={() => inspect({ runId: run.id, caseId: row.case_id, step: step.index })}>查看画面</button>}
+              onClick={() => inspect({ runId: run.id, caseId: row.case_id,
+                activityId: run.activities?.[row.case_id], step: step.index })}>查看画面</button>}
             <small className="cyPush">{step.duration_ms} ms</small>
             <span className="cyBadge" data-state={step.status}>{resultLabels[step.status]}</span>
           </div>
@@ -436,7 +495,7 @@ function Plan({ cycle }: { cycle: Cycle }) {
         : cycle.auto_ui ? '未通过接口核实构建版本' : '构建标识由人工指定'}</p>
       {cycle.delegation && <p>全程测试 · 本次需求 v{cycle.delegation.design_revision} · nasus 自动纳入 {cycle.delegation.generated} 条 · 复用 {cycle.delegation.reused} 条</p>}
       {cycle.auto_ui && supportsBrowser(cycle) && <p>浏览器步骤 · {cycle.model_planning ? '允许分析模型辅助理解用例' : '仅在本地解析用例'} · 回归时沿用已生成步骤并重新识别页面元素</p>}
-      {cycle.explore && <p>自主探索 · 执行时根据页面规划同源入口，实际路径见各轮执行结果。
+      {cycle.explore && <p>自主探索 · 按当前页面规划路径，保留原始操作与预期。各轮执行证据中可查看定位依据和调整原因。
         {cycle.visual_assist && '已允许分析模型根据控件布局辅助选路，含回归，可能计费。'}</p>}
       {supportsBrowser(cycle) && <p>本机隔离浏览器 · 已授权操作与画面记录</p>}
       <p>{cycle.allow_writes ? '已授权计划中的写入步骤' : '仅允许只读请求'} · {cycle.parallel_review ? '已授权并行评审' : '未启用并行评审'}</p>
@@ -453,7 +512,8 @@ function Plan({ cycle }: { cycle: Cycle }) {
       {item.content.precondition && <p>前置条件 · {item.content.precondition}</p>}
       <ol>{item.content.steps.map((step, i) => <li key={i}>{step.action} → {step.expected}</li>)}</ol>
       <h3>{item.auto_ui ? '自主执行步骤' : '已授权的执行步骤'}
-        {item.plan_source === 'goal' ? ' · 业务目标' : item.plan_source === 'model' ? ' · 模型辅助'
+        {item.plan_source === 'workflow' ? ' · 多步骤业务流程'
+          : item.plan_source === 'goal' ? ' · 业务目标' : item.plan_source === 'model' ? ' · 模型辅助'
           : item.plan_source === 'local' ? ' · 本地解析' : ''}</h3>
       {item.auto_ui && !item.steps.length && (item.plan_error
         ? <p className="cyWarn">{item.plan_error}</p> : <p>等待 nasus 根据用例生成操作与检查步骤。</p>)}

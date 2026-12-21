@@ -10,6 +10,7 @@ import { join, resolve } from 'node:path'
 import { setTimeout as pause } from 'node:timers/promises'
 import { verifyLogin } from './verify-personal-login.mjs'
 import { verifyExplore, verifyExplorationNodes } from './verify-personal-explore.mjs'
+import { verifyWorkflow } from './verify-personal-workflow.mjs'
 
 const mode = process.argv[2]
 assert.ok(['--source', '--packaged'].includes(mode), 'Specify --source or --packaged')
@@ -280,7 +281,11 @@ try {
     if (handoff) await launch(isolated, false, api => verifyHandoff(api, record))
   }
   if (withLogin) await verifyLogin({ launch, handoff, page, importRequirement, verifyGate, sign, explore: withExplore })
-  if (withExplore) await verifyExplore({ launch, handoff, importRequirement, verifyFrame, sign })
+  if (withExplore) {
+    const checks = { launch, handoff, importRequirement, verifyFrame, sign }
+    await verifyExplore(checks)
+    await verifyWorkflow(checks)
+  }
 } finally {
   target.close()
   target.closeAllConnections()

@@ -44,6 +44,11 @@
 .cyOverview { background:var(--panel) }
 .cyLoginInfo { margin:8px 0; font-size:13px }
 .cyLoginInfo summary { color:var(--blue) }
+.cyMemory { margin:0 0 16px; font-size:13px }
+.cyMemory summary { color:var(--blue); width:fit-content }
+.cyMemory .cyOverview { padding:10px 14px; margin:8px 0 }
+.cyMemory p { margin:3px 0 }
+.cyMemory button.cyWarn { margin:0; background:var(--cyAlert) }
 .cyLogin { min-width:0; padding:10px 14px; border-radius:12px; margin:10px 0; background:var(--panel); border:1px solid var(--line); font-size:13px }
 .cyLogin strong[data-state=ready] { color:var(--cyGood) }
 .cyLogin strong[data-state=expired],.cyReauth legend { color:var(--cyWaiting) }
@@ -77,7 +82,7 @@
 .cyPath summary { color:var(--blue); margin-top:6px }
 .cyPath ol { padding-left:24px; max-height:320px; overflow:auto; font-size:13px }
 .cyPath li { padding:5px; border-bottom:1px solid var(--line) }
-.cyPath li small { margin-left:10px }
+.cyPath li .cyLink { padding:3px 6px }
 .cyPath li p { color:var(--muted); margin:3px 0 }
 .cyEvidence code { overflow-wrap:anywhere; min-width:0 }
 .cyEvidence dl { margin:6px 0 0; display:grid; grid-template-columns:auto minmax(0,1fr); gap:4px 14px }

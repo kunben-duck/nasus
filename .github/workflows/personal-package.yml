@@ -9,6 +9,8 @@ on:
       - scripts/verify-personal-ui.mjs
       - scripts/verify-personal-login.mjs
       - scripts/verify-personal-explore.mjs
+      - scripts/verify-personal-workflow.mjs
+      - apps/api/personal_tests/test_cycle_*.py
       - scripts/verify_personal_delegate.py
       - scripts/verify_personal_portal.py
       - scripts/personal.spec
@@ -52,7 +54,26 @@ jobs:
         run: npm run verify:personal
       - run: npm run build:personal
         if: github.event_name == 'push'
-      - name: Test Windows startup, browser exploration, login, regression and signoff
+      - name: Verify Windows decisions, form layouts, application memory and release gates
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          $chrome = Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'
+          if (-not (Test-Path $chrome)) {
+            $chrome = Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'
+          }
+          if (-not (Test-Path $chrome)) { throw "Missing Chromium browser" }
+          $env:NASUS_PERSONAL_CHROMIUM = $chrome
+          python -m unittest -v `
+            apps.api.personal_tests.test_cycle_decisions apps.api.personal_tests.test_cycle_workflow `
+            apps.api.personal_tests.test_cycle_layout apps.api.personal_tests.test_cycle_memory `
+            apps.api.personal_tests.test_cycle_navigation apps.api.personal_tests.test_cycle_perception `
+            apps.api.personal_tests.test_cycle_explore apps.api.personal_tests.test_cycle_explore_visual `
+            apps.api.personal_tests.test_cycle_service apps.api.personal_tests.test_cycle_auto `
+            apps.api.personal_tests.test_cycle_runner apps.api.personal_tests.test_delegate_http
+      - name: Test Windows startup, P7 workflows, login, regression and signoff
         if: runner.os == 'Windows'
         env:
           NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}
@@ -63,7 +84,7 @@ jobs:
         env:
           NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}
         run: node scripts/personal.mjs package
-      - name: Test Windows executable startup, login renewal, new browser paths and signoff
+      - name: Test Windows executable startup, login renewal, P7 workflows and signoff
         if: runner.os == 'Windows'
         env:
           NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}

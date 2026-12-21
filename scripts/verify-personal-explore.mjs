@@ -51,7 +51,7 @@ function site() {
   return fixture
 }
 
-async function monitor(api, path) {
+export async function monitor(api, path) {
   const cycle = await api(path)
   const runId = cycle.runs.at(-1).id
   const stream = await api('cycles/' + cycle.id + '/output/stream')

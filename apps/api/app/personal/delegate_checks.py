@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from . import case_quality, cycle_goal, cycle_planning, cycle_ui, delegate_http, delegate_store
+from . import case_quality, cycle_goal, cycle_planning, cycle_ui, cycle_workflow, delegate_http, delegate_store
 from .design import Case
 from .storage import Conflict
 
@@ -143,6 +143,11 @@ def compile_case(ws, cycle, row, notify):
         return dict(auto_ui=False, steps=steps, plan_source="local")
     if cycle.get("explore"):
         try:
+            stages = cycle_workflow.plan(content, cycle["entry_path"], cycle["allow_writes"],
+                                         source=source, requirement=requirement)
+            if stages:
+                notify(f"已核对 {len(content['steps'])} 个业务阶段的原始操作、写入授权和逐步预期。每个阶段核验后再继续。")
+                return dict(auto_ui=True, steps=stages, plan_source="workflow")
             steps = cycle_goal.plan(content, source, requirement, cycle["entry_path"])
         except ValueError as exc:
             raise NeedsInput(str(exc)[:200]) from None
@@ -162,6 +167,8 @@ def compile_case(ws, cycle, row, notify):
 def validate_batch(cycle, rows):
     coverage(cycle["delegation"]["criteria"], rows)
     try:
+        if cycle.get("explore"):
+            cycle_workflow.check_scope(delegate_store.requirement(cycle), rows)
         case_quality.check_batch([Case.model_validate(r["content"]) for r in rows])
     except ValueError as exc:
         raise NeedsInput(str(exc)[:180]) from None

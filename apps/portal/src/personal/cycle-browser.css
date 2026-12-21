@@ -62,7 +62,9 @@
 .cbProgress small { display:block; font-size:13px; margin-top:3px }
 .cbPath button { border-left:3px solid var(--line) }
 .cbPath button[aria-pressed=true] { border-left-color:var(--blue) }
-.cbPath button[data-phase=recover],.cbPath button[data-phase=stop] { border-left-color:var(--cbWait) }
+.cbPath button:is([data-phase=recover],[data-phase=replan],[data-phase=stop]) { border-left-color:var(--cbWait) }
+.cbProgress:is([data-phase=recover],[data-phase=replan],[data-phase=stop]) strong { color:var(--cbWait); background:var(--fill) }
+.cbPath button:is([data-phase=memory],[data-phase=layout],[data-phase=checkpoint]) { border-left-color:var(--cbOk) }
 .cbSteps { position:relative; min-height:0; overflow:auto; padding:8px; scrollbar-width:thin; overscroll-behavior:contain }
 .cbSteps button {
   display:block; width:100%; padding:10px; margin-bottom:3px; white-space:normal;

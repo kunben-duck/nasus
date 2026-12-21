@@ -199,6 +199,9 @@ class Workspace:
             if version < 10:
                 from .cycle_frames import SCHEMA as frames_schema
                 db.executescript("BEGIN IMMEDIATE;" + frames_schema + "PRAGMA user_version=10; COMMIT;")
+            # Disposable, additive cache. A v10 workspace remains readable by P6.
+            from . import cycle_memory
+            db.executescript(cycle_memory.SCHEMA)
             db.execute("""CREATE INDEX IF NOT EXISTS cases_by_number ON cases(
                        lower(coalesce(nullif(number,''),'TC-'||substr(id,1,12))))""")
         finally:

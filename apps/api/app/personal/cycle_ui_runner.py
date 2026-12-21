@@ -21,7 +21,7 @@ ACTION_SECONDS = 8.0
 LIVE_INTERVAL = 0.35
 _MAX_RESOURCE = 8 * 1024 * 1024
 _READ = {"GET", "HEAD", "OPTIONS"}
-_MASK = "input,textarea,select,[contenteditable],[data-nasus-mask],iframe"
+_MASK = "input,textarea,select,[contenteditable],[role=combobox],[role=listbox],[role=option],[data-nasus-mask],iframe"
 # Inspect the exact element to be acted on, including controls wrapped by a label.
 # Neither selectors nor values are interpolated into script.
 _SENSITIVE = r"""element => {
@@ -51,7 +51,7 @@ class _Traffic:
         self.stopping = stopping
         self.problem = ""
         self.closing = False
-        self.explore = self.finding_route = False
+        self.explore = self.finding_route = self.in_place = False
 
     async def start(self, stack):
         secure = self.url.scheme == "https"
@@ -117,6 +117,8 @@ class _Traffic:
     def validate(self, req, url):
         if not self.permitted(url):
             raise _Unavailable("页面请求超出授权的测试环境，已阻止访问。")
+        if self.in_place and req.resource_type == "document":
+            raise _Unavailable("展开局部区域时尝试离开当前页面，已阻止跳转。")
         if self.finding_route and req.method not in _READ:
             raise _Unavailable("探索入口时页面尝试写入，已阻止请求并停止选路。")
         if req.method not in self.methods:
@@ -260,7 +262,7 @@ async def _perform(page, origin, step, target):
         raise _Unavailable("浏览器操作不受支持。")
 
 
-async def _drive(page, origin, step, target, scope, live):
+async def _drive(page, origin, step, target, scope, live, *, combobox=False):
     """Sample during waits as well as at boundaries. Do not re-issue the action."""
     from playwright.async_api import Error
     scope.check()
@@ -268,7 +270,10 @@ async def _drive(page, origin, step, target, scope, live):
     automatic = isinstance(step, cycle_ui.Intent)
     unclear = ("无法确认唯一的页面目标，请核对用例描述和页面状态。" if automatic else
                "无法确认唯一的断言目标，请核对选择器。")
-    if automatic:
+    if combobox and automatic and step.action == "select":
+        from . import cycle_perception
+        action = cycle_perception.choose_option(page, target, step.value, scope)
+    elif automatic:
         from . import cycle_targets
         action = cycle_targets.perform(page, origin, step.model_dump(), target)
     else:
@@ -387,7 +392,9 @@ async def _run_steps(page, scope, origin, steps, progress, frame, explorer=None)
             if explorer:
                 target = await explorer.bind(page, scope, origin, step, target)
             operation = step.model_copy(update={"action": "select"}) if explorer and explorer.adjusted else step
-            status, actual = await _drive(page, origin, operation, target, scope, lambda: snapshot("live"))
+            custom = bool(explorer and explorer.bound and explorer.bound.role == "combobox")
+            status, actual = await _drive(page, origin, operation, target, scope, lambda: snapshot("live"),
+                                          combobox=custom)
             if explorer and explorer.adjusted:
                 actual = "按业务条件选择下拉项。" + actual
             image = await _capture(page, target, scope)
@@ -417,7 +424,9 @@ def _validate_case(origin, case, allow_writes):
         if not case["case_id"] or not isinstance(allow_writes, bool):
             raise ValueError
         if case.get("auto_ui"):
+            from . import cycle_workflow
             steps = cycle_ui.check_coverage(case["steps"], case["content"], case["entry_path"])
+            cycle_workflow.verify_frozen(case, allow_writes)
         else:
             steps = cycle_ui.validate_plan(case["steps"])
     except (TypeError, KeyError, ValueError):

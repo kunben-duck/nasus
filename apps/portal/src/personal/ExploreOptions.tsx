@@ -12,7 +12,7 @@ export function ExploreOptions({ options, change }: Props) {
       自主探索页面
     </label>
     <small>{options.explore
-      ? 'nasus 会以只读方式探索同源菜单，找不到目标时尝试换路，再按原预期验证。'
+      ? 'nasus 会只读探索同源菜单，参考本项目的应用记忆，按当前页面布局重新定位控件。多步流程逐步核验，提交、审批等写入需单独授权。'
       : '仅按已生成的步骤执行，不主动探索菜单。'}</small>
     {options.explore && <>
       <label className="csCheck">

@@ -1,7 +1,7 @@
 """Project-scoped commands and immutable test evidence."""
 from fastapi import APIRouter, Response
 
-from . import cycle_login, cycle_quality, cycle_store as store
+from . import cycle_login, cycle_memory, cycle_quality, cycle_store as store
 from .agent_api import Key
 from .storage import Conflict, one
 
@@ -60,6 +60,16 @@ def router(service):
     @api.post("/delegate")
     def delegate(project_id: str, command: store.Delegate, key: Key):
         return service.dispatch(project_id, command, key)
+
+    @api.get("/memory")
+    def memory(project_id: str):
+        with service.ws.transaction() as db:
+            return cycle_memory.stats(db, project_id)
+
+    @api.post("/memory/clear")
+    def clear_memory(project_id: str, key: Key):
+        with service.ws.transaction(write=True) as db:
+            return cycle_memory.clear(db, project_id, key)
 
     @api.get("/{identifier}")
     def detail(project_id: str, identifier: str):

@@ -297,6 +297,9 @@ def execute(service, cycle, check_build):
         report_node = (new_id(), "report", "测试报告与准出评估")
         _start(db, current, report_node, [defects[0], *reviewers], "按全部已授权用例汇总")
         report = latest["report"] = cycle_quality.make_report(current, latest)
+        if current.get("explore"):
+            from . import cycle_memory
+            cycle_memory.publish(db, current, latest)
         summary = (f"通过 {report['passed']}/{report['total']} · 失败 {report['failed']}"
                    f" · 未验证 {report['unverified']}")
         event(db, current, *report_node, "report.created", summary, {"id": report["id"]})

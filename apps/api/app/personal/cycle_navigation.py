@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 MAX_NAVIGATIONS = 10
 MAX_DEPTH = 5
 MAX_RESETS = 2
+MAX_DISCLOSURES = 2
 _ROLES = {"link", "button", "tab", "menuitem", "summary"}
 
 # Perception has already checked visibility, origins, form semantics and roles.
@@ -45,6 +46,8 @@ _TOPICS = (
     ("库存", "仓储", "inventory", "stock"), ("客户", "customer", "customers"),
     ("商品", "产品", "product", "products"), ("运费", "freight"),
     ("城市", "city", "cities"), ("报表", "report", "reports"),
+    ("工单", "报修", "ticket", "tickets"), ("合同", "contract", "contracts"),
+    ("报销", "费用", "expense", "expenses"),
 )
 
 
@@ -86,8 +89,9 @@ class _Hop:
 class Navigator:
     """One case, one path. Never navigate a URL, infer a business action or change an assertion."""
 
-    def __init__(self, brief: str, *, memory: list[str]):
+    def __init__(self, brief: str, *, memory: list[str], in_place: bool = False):
         self._brief = _norm(brief)
+        self._in_place = in_place
         self._memory = [_norm(name) for name in memory[:MAX_DEPTH]]
         self._exclusions = [s for s in re.split(r"[。，,;；.!！？?]", self._brief) if _PROHIBITED.search(s)]
         self._trail: list[_Hop] = []
@@ -105,6 +109,7 @@ class Navigator:
         return [hop.name for hop in self._trail]
 
     def _rank(self, scene, step):
+        from . import cycle_memory
         labels = [_norm(c.name) for c in scene.controls]
         duplicates = Counter(labels)
         context = self._brief + " " + _norm(step.get("selector", ""))
@@ -112,8 +117,6 @@ class Navigator:
         topics = _topics(tokens)
         query = bool(_QUERY.search(context))
         prefix = [_norm(name) for name in self.path]
-        favorite = (self._memory[len(prefix)] if self._memory[:len(prefix)] == prefix and
-                    len(self._memory) > len(prefix) else "")
         ranked = []
         for item, name in zip(scene.controls, labels):
             if (not item.nav or item.role not in _ROLES or item.disabled or item.expanded is True
@@ -127,19 +130,27 @@ class Navigator:
             shared = len(tokens & parts)
             related = bool(topics & _topics(parts))
             exact = bool(parts and name in context)
-            if not (exact or shared or related or _HUB.fullmatch(name)):
+            # After any business action, disallow links and generic hubs even
+            # when they appeared in a previous successful run. Only an inactive
+            # disclosure associated with this business goal can be opened.
+            if self._in_place and (not item.disclosure or item.role not in {"tab", "summary", "button"}):
+                continue
+            if not (exact or shared or related or (not self._in_place and _HUB.fullmatch(name))):
                 continue
             score = shared * 10 + 15 * exact + 5 * related + 3 * (query and bool(_QUERY.search(name)))
-            if name == favorite:
+            if cycle_memory.matches(self._memory, [*prefix, name]):
                 score += 1000
             ranked.append((score, item))
         # Stable DOM order is a tiebreak only for distinct, read-only menu destinations.
         return [item for _, item in sorted(ranked, key=lambda pair: -pair[0])]
 
     def plan(self, scene: Scene, step: dict) -> Decision:
+        from . import cycle_memory
         self._offered, self._return = (), None
         if step["action"] not in {"fill", "select", "click", "check", "uncheck"}:
             return Decision("stop", None, (), "不为满足断言切换业务页面。")
+        if self._in_place and self._attempts >= MAX_DISCLOSURES:
+            return Decision("stop", None, (), "当前步骤的局部展开次数已用完，保留已完成操作。")
         if self._attempts >= MAX_NAVIGATIONS:
             return Decision("stop", None, (), "已达到本用例的导航次数上限。")
         self._scene = scene.fingerprint
@@ -166,15 +177,19 @@ class Navigator:
                                   and (*prefix, _norm(c.name)) not in self._routes)[:8]
             if self._offered:
                 chosen = self._offered[0]
-                if self._resets or any(source == self._scene for source, _ in self._tried):
+                if self._in_place:
+                    reason = "未找到下一项目标，尝试展开当前页面内与业务相关的区域，保留已完成操作。"
+                elif self._resets or any(source == self._scene for source, _ in self._tried):
                     reason = "原路径未找到目标，改走当前页面的其他入口。"
-                elif self._memory[:len(prefix) + 1] == [*prefix, _norm(chosen.name)]:
+                elif cycle_memory.matches(self._memory, [*prefix, _norm(chosen.name)]):
                     reason = "上轮成功的入口仍可见，已按当前页面重新核对。"
                 else:
                     reason = "根据业务目标和可见菜单选择下一步。"
                 return Decision("navigate", chosen, self._offered, reason)
         # Reopen only the authorized entry and replay only the prefix that
         # leads to an untried sibling. Never use browser history or arbitrary URLs.
+        if self._in_place:
+            return Decision("stop", None, (), "没有可安全展开的相关区域，未离开当前页面或重放业务操作。")
         if len(self._resets) < MAX_RESETS:
             for depth in range(len(self._trail) - 1, -1, -1):
                 hop = self._trail[depth]

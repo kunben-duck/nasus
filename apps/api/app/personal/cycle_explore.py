@@ -8,13 +8,15 @@ from time import monotonic
 
 from . import cycle_navigation, cycle_perception as view, cycle_ui_runner as runner
 
-# Extra navigation is allowed only before the first reviewed business operation.
+# Cross-page exploration ends with the first action. Within a business flow,
+# only expand a related panel, never go back, refresh or resubmit a step.
 # The browser lifetime, network rules, login handoff and frame store are shared
 # with ordinary cases. No arbitrary selector or URL is accepted from a model.
 ROUTE_SECONDS = 45
 OBSERVE_GRACE = 0.55
 MAX_REBINDS = 2
 MAX_SCROLLS = 3
+MAX_LOCAL_MOVES = 4
 VISION_SECONDS = 12
 _VISION_SLOTS = BoundedSemaphore(3)
 
@@ -60,7 +62,10 @@ async def _assist(log, brief, choices, scope):
 class Explorer:
     def __init__(self, journey, case):
         self.log = journey
-        self.goal = case.get("plan_source") == "goal"
+        self.goal = case.get("plan_source") in {"goal", "workflow"}
+        self.steps = case["steps"]
+        self.local_moves = 0
+        self.source = 0
         self.entry = case["entry_path"]
         self.brief = case.get("basis") or " ".join([case["point"], case["content"]["title"],
                                                      *(s["action"] for s in case["content"]["steps"])])
@@ -73,8 +78,6 @@ class Explorer:
         self.remaining = ROUTE_SECONDS
         self.moves = 0
         self.scrolls = 0
-        self.results = [s["value"] for s in case["steps"]
-                        if self.goal and s["action"] == "expect_text" and not s["selector"]]
         self.already_visible = set()
 
     async def _choose(self, decision, scope):
@@ -89,16 +92,16 @@ class Explorer:
                     return next((c for c in choices if c.ref == ref), decision.control)
         return decision.control
 
-    async def _observe(self, page, scope, origin):
+    async def _observe(self, page, scope, origin, selector):
         scope.check()
         await scope.check_page(page)
-        scene = await view.observe(page, origin)
+        scene = await view.observe(page, origin, selector=selector)
         scope.check()
         return scene
 
     async def _scroll(self, page, scope, step, frame):
         """A long dashboard may have another row of visible entry points below the fold."""
-        if self.scrolls >= MAX_SCROLLS or self.business_started:
+        if self.scrolls >= MAX_SCROLLS:
             return False
         self.log.check()
         scope.check()
@@ -132,10 +135,10 @@ class Explorer:
 
     async def _wait_for_target(self, page, scope, origin, data):
         # Let menus and client-rendered forms settle before deciding this is a
-        # dead end. After starting business actions only wait for that target.
-        end = monotonic() + (2.8 if self.business_started else OBSERVE_GRACE)
+        # dead end. Give a newly mounted view time to display the next field.
+        end = monotonic() + (1.5 if self.business_started else OBSERVE_GRACE)
         while True:
-            scene = await self._observe(page, scope, origin)
+            scene = await self._observe(page, scope, origin, data["selector"])
             try:
                 control = self._match(scene, data)
             except runner._Unavailable:
@@ -149,6 +152,8 @@ class Explorer:
 
     async def _move(self, page, origin, scope, step, frame, scene, decision, selected):
         reset = decision.kind == "reset"
+        if self.business_started and (reset or not selected.disclosure or self.local_moves >= MAX_LOCAL_MOVES):
+            raise runner._Unavailable("后续步骤只允许有限次展开当前页面，保留已完成的操作。")
         label = "返回被测入口" if reset else "探索入口 · " + selected.name
         target = None
 
@@ -163,7 +168,7 @@ class Explorer:
             except runner._Unavailable:
                 return False
         await shot()
-        current = await self._observe(page, scope, origin)
+        current = await self._observe(page, scope, origin, step.selector)
         if current.fingerprint != scene.fingerprint:
             return False
         self.log.check()
@@ -179,15 +184,20 @@ class Explorer:
             self.navigator.taken(scene, selected)
             self.log.send("navigate", "尝试可见入口 · " + selected.name, label=selected.name)
             move = step.model_copy(update=dict(action="click", path="", selector=selected.name, value=""))
-        # Only menu clicks and reopening the original entry are possible here.
         # Once dispatched, a timeout never causes a second click.
-        self.moves += 1
+        prior_url = page.url
+        if self.business_started:
+            self.local_moves += 1
+        else:
+            self.moves += 1
         status, _ = await runner._drive(page, origin, move, target, scope, shot)
         scope.check()
         if status != "passed":
             raise runner._Unavailable("未确认入口操作的结果，已停止探索。")
         target = None
         await scope.settle(shot)
+        if self.business_started and page.url != prior_url:
+            raise runner._Unavailable("展开后页面地址已变化，未在新页面执行业务操作。")
         await shot()
         return True
 
@@ -205,15 +215,16 @@ class Explorer:
                 except runner._Unavailable:
                     if changes >= MAX_REBINDS:
                         raise
-            elif self.business_started:
-                raise runner._Unavailable("未找到下一项业务控件，已保留先前的操作，不自动重放。")
             else:
                 decision = self.navigator.plan(scene, data)
                 if decision.kind != "navigate" and await self._scroll(page, scope, step, frame):
                     continue
-                if decision.kind == "stop" or self.moves >= 12:
-                    raise runner._Unavailable(decision.reason if decision.kind == "stop" else "已达到探索步数上限。")
-                self.log.send("plan", decision.reason, count=len(decision.candidates))
+                if decision.kind == "stop":
+                    raise runner._Unavailable(decision.reason)
+                if not self.business_started and self.moves >= cycle_navigation.MAX_NAVIGATIONS + cycle_navigation.MAX_RESETS:
+                    raise runner._Unavailable("已达到探索步数上限。")
+                phase = "replan" if self.business_started or decision.kind == "reset" else "plan"
+                self.log.send(phase, decision.reason, count=len(decision.candidates))
                 selected = await self._choose(decision, scope)
                 if await self._move(page, origin, scope, step, frame, scene, decision, selected):
                     continue
@@ -235,9 +246,23 @@ class Explorer:
             # Never change pages, retry the business operation, or seek another
             # element merely to turn a failed expectation into a pass.
             return await runner._discover(page, step, scope, snapshot)
+        if self.source != step.source_step:
+            self.source = step.source_step
+            self.already_visible.clear()
+        if self.business_started:
+            self.navigator = cycle_navigation.Navigator(
+                self.brief, memory=self.log.hints(index), in_place=True)
+            self.log.send("plan", f"按当前页面重新定位第 {index} 步，保留前序结果。")
+        # Finding a target and opening a panel are read-only, including when
+        # the user has approved writes for the actual business action.
+        scope.finding_route = True
+        scope.in_place = self.business_started
         start = monotonic()
         try:
-            async with asyncio.timeout(max(.1, self.remaining) if not self.business_started else runner.ACTION_SECONDS):
+            budget = min(self.remaining, runner.ACTION_SECONDS + VISION_SECONDS) if self.business_started else self.remaining
+            if budget <= 0:
+                raise runner._Unavailable("已达到用例探索时间上限。")
+            async with asyncio.timeout(budget):
                 return await self._search(page, scope, origin, step, frame)
         except (TimeoutError, Error):
             raise runner._Unavailable("探索或控件定位超时，未重发操作。") from None
@@ -254,7 +279,7 @@ class Explorer:
         data = step.model_dump()
         for attempt in range(MAX_REBINDS + 1):
             try:
-                current = await self._observe(page, scope, origin)
+                current = await self._observe(page, scope, origin, step.selector)
                 matched = self._match(current, data)
                 if matched is None:
                     raise runner._Unavailable("页面更新后未找到原业务控件。")
@@ -267,25 +292,42 @@ class Explorer:
                 await asyncio.sleep(.2)
         if self.bound.name != matched.name:
             self.log.send("recover", "原控件已更新，按相同业务含义重新定位。")
-        if self.results and step.action == "click":
+        if self.goal and step.action == "click":
             from . import cycle_targets
             from playwright.async_api import Error
             try:
                 # Keep only a boolean per approved expected value. A static
                 # status already on the landing page cannot prove a new query.
-                for value in self.results:
+                self.already_visible.clear()
+                for assertion in self.steps[self.log.step:]:
+                    if not assertion["action"].startswith("expect_") or assertion["source_step"] != self.source:
+                        break
+                    if assertion["action"] != "expect_text" or assertion.get("selector"):
+                        continue
+                    value = assertion["value"]
                     if await page.locator("body").evaluate(cycle_targets._RENDERED_TEXT, value, timeout=800):
                         self.already_visible.add(value)
             except Error:
                 raise runner._Unavailable("操作前页面正在更新，无法核对原有结果。") from None
-        self.adjusted = step.action == "fill" and matched.role == "select"
+        reason = view.visual_reason(matched)
+        if reason:
+            self.log.send("layout", reason)
+        self.bound = matched
+        self.adjusted = step.action == "fill" and matched.role in {"select", "combobox"}
+        previous = self.log.previous_role(self.log.step)
+        if self.adjusted:
+            self.log.send("replan", "输入项已匹配为下拉控件，按原始业务值选择唯一同名选项。")
+        elif previous and previous != matched.role:
+            self.log.send("replan", "控件类型与上次不同，按当前可见控件重新确认操作。")
+        self.log.remember(self.log.step, self.navigator.path, matched.role)
         note = "按相同条件选择下拉选项" if self.adjusted else "已确认唯一控件"
         self.log.send("match", note + " · " + matched.name, label=matched.name)
         if not self.business_started:
             self.route = self.navigator.path
             self.business_started = True
         # Restore the configured write policy only for actual reviewed actions.
-        scope.finding_route = False
+        self.log.check()
+        scope.finding_route = scope.in_place = False
         return target
 
     def outcome(self, step, status, actual):
@@ -296,6 +338,9 @@ class Explorer:
             self.log.send("stop", actual)
         elif step.action.startswith("expect_"):
             self.log.send("verify", "按用例原预期验证通过。" if status == "passed" else "实际结果与原预期不符。")
+            if status == "passed" and (self.log.step == len(self.steps)
+                    or self.steps[self.log.step]["source_step"] != step.source_step):
+                self.log.send("checkpoint", f"原用例第 {step.source_step} 步的全部预期已在本轮核验。")
         return status, actual
 
     def finish(self, db, result):

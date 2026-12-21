@@ -1,11 +1,15 @@
 import type { OutputEvent } from './nodeOutput'
 
-export type BrowserTarget = { runId: string; caseId: string; step: number }
+export type BrowserTarget = {
+  runId: string; caseId: string; step: number; activityId?: string
+  record?: { index: number; phase: Exploration['phase'] }
+}
 export type BrowserFocus = BrowserTarget | { seq: number } | { node: string } | { decision: number }
 
 export const exploreLabels = {
   observe: '观察', plan: '规划', navigate: '尝试入口', recover: '调整', match: '定位',
   verify: '验证', vision: '布局辅助', stop: '停止探索',
+  memory: '应用记忆', replan: '动态规划', layout: '视觉定位', checkpoint: '步骤核验',
 }
 export type Exploration = {
   step: number; phase: keyof typeof exploreLabels; target: string; label: string; text: string; count?: number
@@ -18,9 +22,13 @@ export type BrowserFrame = {
   action: string; assertion: string; time: string; image?: string; note: string
 }
 export type BrowserTrack = {
-  id: string; taskId: string; caseId: string; label: string; status: string; summary: string
+  id: string; taskId: string; runId: string; caseId: string; label: string; status: string; summary: string
   decisions: Decision[]
   frames: BrowserFrame[]; steps: Map<number, BrowserFrame>
+}
+
+export function isAdjustment(entry: Exploration) {
+  return entry.phase === 'recover' || entry.phase === 'replan'
 }
 
 export function readExploration(data: Exploration): Exploration | undefined {
@@ -34,17 +42,26 @@ export function readExploration(data: Exploration): Exploration | undefined {
   }
 }
 
-function attachDecision(event: OutputEvent, tracks: Map<string, BrowserTrack>) {
+// Use the same presentation fields in the node log and browser replay. Never
+// display or forward raw page data attached to an unknown decision.
+export function explorationEvent(event: OutputEvent) {
+  if (event.kind !== 'browser.explore') return
   let data
   try { data = JSON.parse(event.detail) } catch { return }
-  const track = tracks.get(data?.id)
-  if (!track || track.taskId !== event.task_id || (event.activity_id !== track.id && event.parent_activity_id !== track.id) ||
-    typeof data.case_id !== 'string' || !data.case_id || (track.caseId && track.caseId !== data.case_id) ||
-    event.seq <= (track.decisions.at(-1)?.seq ?? 0)) return
+  if (typeof data?.id !== 'string' || !data.id || (event.activity_id !== data.id && event.parent_activity_id !== data.id) ||
+    typeof data.case_id !== 'string' || !data.case_id) return
   const step = readExploration({ ...data, text: event.text })
-  if (!step) return
-  track.caseId = data.case_id
-  track.decisions.push({ ...step, node: event.activity_id, seq: event.seq, time: event.created_at })
+  if (step) return { id: data.id as string, caseId: data.case_id as string, step }
+}
+
+function attachDecision(event: OutputEvent, tracks: Map<string, BrowserTrack>) {
+  const data = explorationEvent(event)
+  if (!data) return
+  const track = tracks.get(data.id)
+  if (!track || track.taskId !== event.task_id || (track.caseId && track.caseId !== data.caseId) ||
+      event.seq <= (track.decisions.at(-1)?.seq ?? 0)) return
+  track.caseId = data.caseId
+  track.decisions.push({ ...data.step, node: event.activity_id, seq: event.seq, time: event.created_at })
 }
 
 const statuses: Record<string, string> = {
@@ -82,7 +99,7 @@ export function browserTracks(events: OutputEvent[], runId: string) {
     if (e.role !== 'browser' || tracks.has(e.parent_activity_id ?? '')) continue
     let track = tracks.get(e.activity_id)
     if (!track) {
-      track = { id: e.activity_id, taskId: e.task_id, label: e.label, caseId: '', status: '进行中', summary: '',
+      track = { id: e.activity_id, taskId: e.task_id, runId, label: e.label, caseId: '', status: '进行中', summary: '',
         frames: [], steps: new Map(), decisions: [] }
       tracks.set(track.id, track)
     }
@@ -106,14 +123,24 @@ export function browserTracks(events: OutputEvent[], runId: string) {
 export function browserSelection(tracks: BrowserTrack[], focus?: BrowserFocus) {
   if (focus && 'decision' in focus) {
     const track = tracks.find(t => t.decisions.some(d => d.seq === focus.decision))
-    return { track, current: track?.frames.findLast(f => f.seq <= focus.decision) }
+    return { track, current: track?.frames.findLast(f => f.seq <= focus.decision), cursor: focus.decision }
   }
   if (focus && 'seq' in focus) {
     const track = tracks.find(t => t.frames.some(f => f.seq === focus.seq))
     return { track, current: track?.frames.find(f => f.seq === focus.seq) }
   }
   if (focus && 'caseId' in focus) {
-    const track = tracks.findLast(t => t.caseId === focus.caseId)
+    // A login interruption may yield several attempts for a single case.
+    // Wait for the activity referenced by this result, even during catch-up.
+    const track = tracks.findLast(t => t.runId === focus.runId && t.caseId === focus.caseId &&
+      (!focus.activityId || t.id === focus.activityId))
+    if (focus.record) {
+      const decision = track?.decisions[focus.record.index]
+      if (!decision || decision.step !== focus.step || decision.phase !== focus.record.phase) {
+        return { track, current: undefined, cursor: 0 }
+      }
+      return { track, current: track?.frames.findLast(f => f.seq <= decision.seq), cursor: decision.seq }
+    }
     return { track, current: track?.steps.get(focus.step) }
   }
   const track = focus ? tracks.find(t => t.id === focus.node)

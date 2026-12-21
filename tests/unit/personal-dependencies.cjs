@@ -6,12 +6,17 @@ const portal = require('node:module').createRequire(path.join(root, 'package.jso
 const { createElement } = portal('react')
 const { renderToStaticMarkup } = portal('react-dom/server')
 
-test('dependency view shows actual concurrency, prerequisites and only the replay prefix', async t => {
+async function renderer(t) {
   const server = await portal('vite').createServer({
-    root, configFile: false, server: { middlewareMode: true, hmr: false, watch: null },
+    root, configFile: false, server: { middlewareMode: true, hmr: false, ws: false, watch: null },
     optimizeDeps: { noDiscovery: true },
   })
   t.after(() => server.close())
+  return server
+}
+
+test('dependency view shows actual concurrency, prerequisites and only the replay prefix', async t => {
+  const server = await renderer(t)
   const { DependencyGraph } = await server.ssrLoadModule('/src/personal/DependencyGraph.tsx')
   const rows = []
   function add(id, kind, text = '', detail = {}) {
@@ -48,4 +53,59 @@ test('dependency view shows actual concurrency, prerequisites and only the repla
   assert.doesNotMatch(completed, /已阻塞/)
   assert.equal(completed.match(/>并行</g).length, 2)
   assert.doesNotMatch(render(2), /并行|合并失败|汇合|已保存/)
+})
+
+test('browser replay presents each planner decision with its reason and without future evidence', async t => {
+  const server = await renderer(t)
+  // api.ts reads this meta tag on import. Server rendering must never fetch a frame.
+  global.document = { querySelector() { return { content: 'offline' } } }
+  t.after(() => { delete global.document })
+  const { CycleBrowser } = await server.ssrLoadModule('/src/personal/CycleBrowser.tsx')
+  const base = { task_id: 'c', run_id: 'r', activity_id: 'ui', label: '工单', role: 'browser',
+    created_at: '2026-12-21T12:00:00Z' }
+  const events = [{ ...base, seq: 1, kind: 'activity.started' }]
+  function add(phase, text, role, step) {
+    events.push({ ...base, seq: events.length + 1, role, parent_activity_id: 'ui', activity_id: role,
+      kind: 'browser.explore', text, detail: JSON.stringify({ id: 'ui', step, case_id: 'case',
+        phase, target: '标题', count: 2, field_value: 'private-value' }) })
+  }
+  add('memory', '仅用作历史参考', 'analyst', 1)
+  add('layout', '弹窗内唯一可用控件', 'analyst', 2)
+  add('replan', '输入框已改成下拉框', 'generator', 2)
+  add('checkpoint', '工单已提交', 'reviewer', 3)
+  function render(end, props) {
+    return renderToStaticMarkup(createElement(CycleBrowser, { events: events.slice(0, end), runId: 'r', ...props }))
+  }
+  const replay = render(4, { replay: true })
+  assert.match(replay, /应用记忆/)
+  assert.match(replay, /2 项历史提示/)
+  assert.match(replay, /视觉定位/)
+  assert.match(replay, /定位调整 · 1/)
+  assert.match(replay, /动态规划/)
+  assert.match(replay, /输入框已改成下拉框/)
+  assert.doesNotMatch(replay, /工单已提交|private-value/)
+  assert.match(render(5, { compact: true }), /步骤核验/)
+  assert.match(render(5, { compact: true, focus: { decision: 3 } }), /弹窗内唯一可用控件/)
+})
+
+test('cycle list scopes memory management to the active project, and exploration explains consent', async t => {
+  const server = await renderer(t)
+  global.document = { querySelector() { return { content: 'offline' } } }
+  t.after(() => { delete global.document })
+  const { Cycles } = await server.ssrLoadModule('/src/personal/TestCycles.tsx')
+  const { ExploreOptions } = await server.ssrLoadModule('/src/personal/ExploreOptions.tsx')
+  function list(projectId) {
+    return renderToStaticMarkup(createElement(Cycles, { projectId, project: '工单', enabled: true, route: '' }))
+  }
+  assert.doesNotMatch(list(), /应用记忆/)
+  const project = list('p1')
+  assert.match(project, /应用记忆 · 管理本项目/)
+  assert.match(project, /disabled=""[^>]*>清除应用记忆/)
+  assert.doesNotMatch(project, /确认清除/)
+  function settings(explore) {
+    return renderToStaticMarkup(createElement(ExploreOptions, { options: { explore, visual_assist: false } }))
+  }
+  assert.match(settings(true), /写入需单独授权/)
+  assert.match(settings(true), /允许分析模型辅助选路/)
+  assert.doesNotMatch(settings(false), /允许分析模型辅助选路/)
 })

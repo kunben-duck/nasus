@@ -38,7 +38,7 @@ export type CaseRef = Pick<Candidate, 'case_id' | 'revision' | 'design_revision'
 export type Binding = CaseRef & { steps: Step[] }
 type TestCase = Candidate & Binding & {
   reused?: boolean; basis?: string
-  auto_ui?: boolean; plan_error?: string; plan_source?: '' | 'local' | 'model' | 'goal' | 'unresolved'
+  auto_ui?: boolean; plan_error?: string; plan_source?: '' | 'local' | 'model' | 'goal' | 'workflow' | 'unresolved'
 }
 
 export function supportsBrowser(cycle: Pick<Cycle, 'auto_ui' | 'cases' | 'delegation'>) {
@@ -79,6 +79,7 @@ export type Report = {
   blockers: string[]; markdown: string
 }
 export type Run = {
+  activities?: Record<string, string>
   id: string; build: string; kind: 'initial' | 'regression' | 'retry' | 'supplement'
   started_at: string; finished_at: string; case_ids?: string[]; results: Result[]; report: Report | null
   error: string; notes: string[]; priority: string[]; reason: string

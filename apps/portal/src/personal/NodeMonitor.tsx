@@ -4,14 +4,14 @@ import { activityRole, cycleRoles, type OutputEvent } from './nodeOutput'
 import { resultLabels, runLabels, type Run as CycleRun } from './cycles'
 import { BrowserPreview } from './BrowserPreview'
 import { CycleBrowser } from './CycleBrowser'
-import type { BrowserFocus, BrowserTarget } from './browserTracks'
+import { explorationEvent, exploreLabels, type BrowserFocus, type BrowserTarget, type Exploration } from './browserTracks'
 import { CaseArtifacts } from './CaseArtifacts'
 import { DependencyGraph } from './DependencyGraph'
 import './node-monitor.css'
 
 const views = { output: '节点输出', graph: '依赖图', cases: '用例表', scripts: '脚本差异', browser: '浏览器' } as const
 type View = keyof typeof views
-type Show = (view: View, frameSeq?: number) => void
+type Show = (view: View, focus?: BrowserFocus) => void
 const artifacts: Record<string, View> = {
   'case.updated': 'cases', 'script.updated': 'scripts', 'browser.frame': 'browser', 'activity.dependencies': 'graph',
 }
@@ -22,7 +22,9 @@ type Props = {
   cycleRuns?: Pick<CycleRun, 'id' | 'kind' | 'build'>[]
 }
 type Run = { key: string; turn: number; attempt: number; events: OutputEvent[] }
-type Entry = Pick<OutputEvent, 'seq' | 'created_at' | 'kind' | 'text' | 'detail'> & { updates: number; problem?: boolean }
+type Entry = Pick<OutputEvent, 'seq' | 'created_at' | 'kind' | 'text' | 'detail'> & {
+  updates: number; problem?: boolean; decision?: Exploration
+}
 type Activity = { id: string; number: number; first: OutputEvent; entries: Entry[]; status: string }
 type Reading = { top: number; seen: number }
 const categories = ['全部', '正文', '工具', '产物', '异常']
@@ -128,7 +130,11 @@ function activitiesAt(events: OutputEvent[], count: number) {
       if (e.kind === 'output.completed' && !e.text && !e.detail) continue
       entry = { seq: e.seq, kind: e.kind, text: e.text, created_at: e.created_at, detail: e.detail, updates: 1 }
       if (e.kind === 'execution.step') Object.assign(entry, stepEvidence(e.detail))
-      if (e.kind === 'browser.explore') entry.detail = ''
+      if (e.kind === 'browser.explore') {
+        entry.detail = ''
+        entry.decision = explorationEvent(e)?.step
+        entry.problem = entry.decision?.phase === 'stop'
+      }
       node.entries.push(entry)
       if (e.kind === 'output.delta') items.set(e.item_id, entry)
     } else {
@@ -193,13 +199,16 @@ function OutputLog({ node, filter, history, memory, replay, show }: {
       {rows.map(row => <div className="nmEntry" data-type={row.problem ? '异常' : category(row.kind)} key={row.seq}>
         <div className="nmCaption">
           <time dateTime={row.created_at}>{clock(row.created_at)}</time>
-          <strong>{row.kind === 'output.delta' && node.status !== '进行中'
+          <strong>{row.decision ? exploreLabels[row.decision.phase] + ' · 步骤 ' + row.decision.step
+            : row.kind === 'output.delta' && node.status !== '进行中'
             ? '未完成正文' : names[row.kind] ?? category(row.kind)}</strong>
         </div>
         {!!row.text && <div className="nmBody" data-writing={!replay && row.kind === 'output.delta'
           && node.status === '进行中'}>{row.text}</div>}
+        {row.decision && <button className="nmJump" type="button" onClick={() =>
+          show('browser', { decision: row.seq })}>查看决策与画面</button>}
         {artifacts[row.kind] && <button className="nmJump" type="button" onClick={() =>
-          show(artifacts[row.kind], row.kind === 'browser.frame' ? row.seq : undefined)}>
+          show(artifacts[row.kind], row.kind === 'browser.frame' ? { seq: row.seq } : undefined)}>
           查看{views[artifacts[row.kind]]}</button>}
         {!!row.detail && !artifacts[row.kind] && (node.first.role !== 'browser' || row.kind === 'execution.step') && <details onToggle={event => {
           if (event.currentTarget.open && box.current) pause(box.current.scrollTop)
@@ -318,8 +327,8 @@ function RunView({ run, latest, followLatest, freeze, canStart, cycle }: {
   const [localView, setLocalView] = useState<View>('output')
   const { view, show: switchView } = cycle ?? { view: localView, show: setLocalView }
   const [focus, focusOn] = useState<BrowserFocus | undefined>(cycle?.target)
-  function show(next: View, frameSeq?: number) {
-    if (next === 'browser') focusOn(frameSeq ? { seq: frameSeq } : undefined)
+  function show(next: View, nextFocus?: BrowserFocus) {
+    if (next === 'browser') focusOn(nextFocus)
     switchView(next)
   }
   const [selected, select] = useState<string>()

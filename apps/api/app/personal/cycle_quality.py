@@ -45,16 +45,26 @@ def _result(case, result):
 
 def _explored(case, row):
     """Each reviewed action needs a corresponding decision, independent of navigation clicks."""
+    # Older P6 evidence has no checkpoints. Only plans compiled as workflows
+    # require a reviewer checkpoint between a completed stage and the next action.
+    workflow = case.get("plan_source") == "workflow"
+    required = {"match", "verify", "checkpoint"} if workflow else {"match", "verify"}
     observed = [(entry.get("step"), entry.get("phase")) for entry in row.get("exploration", [])
-                if entry.get("phase") in ("match", "verify")]
+                if entry.get("phase") in required]
     expected = []
     for step in row["steps"]:
         action = step["action"]
         if step.get("actual_action", action) != action and not (
-                case.get("plan_source") == "goal" and action == "fill" and step["actual_action"] == "select"):
+                case.get("plan_source") in ("goal", "workflow")
+                and action == "fill" and step["actual_action"] == "select"):
             return False
         if action != "open":
-            expected.append((step["index"], "verify" if action.startswith("expect_") else "match"))
+            index = step["index"]
+            assertion = action.startswith("expect_")
+            expected.append((index, "verify" if assertion else "match"))
+            if (workflow and assertion and step["status"] == "passed" and
+                    (index == len(case["steps"]) or case["steps"][index]["source_step"] != step["source_step"])):
+                expected.append((index, "checkpoint"))
     return bool(expected) and observed == expected
 
 
@@ -96,6 +106,12 @@ def _evaluate(cycle, run):
             if case.get("auto_ui") and status != "unverified":
                 try:
                     cycle_ui.check_coverage(case["steps"], case["content"], cycle["entry_path"])
+                    if case.get("plan_source") == "workflow":
+                        from . import cycle_workflow
+                        if not cycle.get("explore"):
+                            raise ValueError
+                        cycle_workflow.verify_frozen({**case, "entry_path": cycle["entry_path"]},
+                                                     cycle.get("allow_writes"))
                 except (ValueError, KeyError, TypeError):
                     status, summary = "unverified", "操作和断言未完整覆盖已确认用例"
                 if cycle.get("explore") and not _explored(case, row):
@@ -257,7 +273,15 @@ def _routes(assessed):
         path = (row or {}).get("route", [])
         lines.append(_row(case["number"], " → ".join(choices) or "—",
                           " → ".join(path) or ("直接定位" if matches else "—"), " → ".join(matches) or "—",
-                          sum(e["phase"] == "recover" for e in entries)))
+                          sum(e["phase"] in ("recover", "replan") for e in entries)))
+    phases = {"layout": "视觉定位", "replan": "动态规划", "recover": "调整路径",
+              "checkpoint": "步骤核验", "memory": "应用记忆", "stop": "停止"}
+    decisions = [_row(case["number"], step["step"], phases[step["phase"]], step["text"])
+                 for case, row, _, _ in assessed for step in (row or {}).get("exploration", [])
+                 if step["phase"] in phases]
+    if decisions:
+        lines.extend(["", "### 浏览器决策与步骤核验", "", "| 用例 | 步骤 | 节点 | 依据与处理 |",
+                      "| --- | --- | --- | --- |", *decisions])
     return lines
 
 

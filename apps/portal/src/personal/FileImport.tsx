@@ -94,7 +94,7 @@ export function FileImport({ project, mode, close, onText, onSaved, onDelegate }
       {doc?.warnings.map(w => <p key={w} className="error">{w}</p>)}
       <label>需求正文 · {text.length} / 16000
         <textarea aria-label="需求正文" placeholder={mode === 'requirement' && onDelegate
-          ? '写下业务目标、测试数据和预期结果。例如，查询上海的配送范围，页面显示“可配送”。'
+          ? '写下业务目标、数据和各阶段预期。用分号连接同一流程中的多个阶段。\n点击“新增工单”，在标题输入框输入“设备检修”，点击“提交”，页面显示“待审批”；点击“审批通过”，页面显示“已通过”。'
           : '在这里输入或粘贴需求正文'} rows={10} value={text} disabled={busy}
           onChange={e => {
             receipt.current = crypto.randomUUID()
