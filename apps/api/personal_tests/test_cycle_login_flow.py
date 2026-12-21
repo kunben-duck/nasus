@@ -1,4 +1,6 @@
 """Offline P5 login handoffs, preserving cycle evidence and the manual release gate."""
+import asyncio
+from contextlib import asynccontextmanager
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -9,6 +11,34 @@ from apps.api.personal_tests import test_delegate_flow as fixture
 ORIGIN = "http://127.0.0.1:8181"
 WRITE = ('POST /orders {"city":"上海"}', "HTTP 201")
 READ = ("GET /delivery", "HTTP 200，available = true")
+
+
+class DriverStartup(unittest.IsolatedAsyncioTestCase):
+    async def test_immediate_forget_during_driver_startup_closes_driver_without_loading_site(self):
+        started, proceed = asyncio.Event(), asyncio.Event()
+        released = []
+
+        @asynccontextmanager
+        async def starting():
+            started.set()
+            await proceed.wait()
+            try:
+                yield object()
+            finally:
+                released.append(True)
+
+        window = cycle_login._Window(ORIGIN)
+        with patch("playwright.async_api.async_playwright", starting), patch.object(cycle_login, "_launch") as launch:
+            window.opener = asyncio.create_task(window.open("/qa"))
+            await asyncio.wait_for(started.wait(), timeout=5)
+            closing = asyncio.create_task(window.expire())
+            await asyncio.sleep(0)
+            self.assertEqual(window.state, "expired")
+            proceed.set()
+            await asyncio.wait_for(asyncio.gather(closing, window.expire()), timeout=5)
+            launch.assert_not_called()
+            self.assertEqual(released, [True])
+            self.assertTrue(window.closed.is_set())
 
 
 class LoginWindows(unittest.TestCase):

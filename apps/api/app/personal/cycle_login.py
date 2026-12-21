@@ -78,34 +78,53 @@ class _Window:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     page: object = None
     opener: asyncio.Task | None = None
+    driver_ready: bool = False
+    closed: asyncio.Event = field(default_factory=asyncio.Event)
 
     def view(self):
         return dict(state=self.state, login_id=self.identifier, message=self.message)
 
     async def expire(self, message=_EXPIRED):
         if self.state == "expired":
+            if self.opener is not asyncio.current_task():
+                await self.closed.wait()
             return
         self.state, self.message = "expired", message
-        if self.opener and self.opener is not asyncio.current_task() and not self.opener.done():
-            self.opener.cancel()
-            await asyncio.gather(self.opener, return_exceptions=True)
-        with suppress(Exception):
-            await self.stack.aclose()
-        self.page = None
+        try:
+            if self.opener and self.opener is not asyncio.current_task() and not self.opener.done():
+                # Do not cancel Playwright's __aenter__ between spawning the
+                # driver and registering its cleanup on the exit stack.
+                if self.driver_ready:
+                    self.opener.cancel()
+                await asyncio.gather(self.opener, return_exceptions=True)
+            with suppress(Exception):
+                await self.stack.aclose()
+        finally:
+            self.page = None
+            self.closed.set()
+
+    def _disconnected(self, _page):
+        if self.state != "expired":
+            asyncio.create_task(self.expire())
 
     async def open(self, path):
         error = _SETUP
         try:
             from playwright.async_api import async_playwright
+            if self.state == "expired":
+                return
             pw = await self.stack.enter_async_context(async_playwright())
+            self.driver_ready = True
+            if self.state == "expired":
+                return
             browser = await _launch(pw)
             self.stack.push_async_callback(browser.close)
             context = await browser.new_context(accept_downloads=False, service_workers="block",
                                                 viewport={"width": 1280, "height": 800})
             self.stack.push_async_callback(context.close)
             self.page = await context.new_page()
-            self.page.on("close", lambda _: asyncio.create_task(self.expire()))
-            self.page.on("crash", lambda _: asyncio.create_task(self.expire()))
+            self.page.on("close", self._disconnected)
+            self.page.on("crash", self._disconnected)
             error = "无法打开业务入口。请检查测试地址、公司网络及证书。"
             await self.page.goto(self.origin + path, wait_until="commit", timeout=30000)
             if self.state == "opening":
@@ -172,6 +191,11 @@ class LoginManager:
 
     async def _command(self, key, action, path, identifier):
         window = self._windows.get(key)
+        if window and action == "open" and window.state == "expired":
+            await window.closed.wait()
+            window = self._windows.get(key)
+        if self._closed:
+            raise Conflict("nasus 正在退出。")
         if action == "open" and (not window or window.state == "expired"):
             window = self._windows[key] = _Window(key[1])
             window.opener = asyncio.create_task(window.open(path))
@@ -179,8 +203,9 @@ class LoginManager:
             if not window or window.identifier != identifier:
                 raise Conflict("登录窗口已变更，请重新检查当前登录状态。")
             if action == "forget":
-                self._windows.pop(key)
                 await window.expire()
+                if self._windows.get(key) is window:
+                    self._windows.pop(key)
                 window = None
             else:
                 await window.confirm()
