@@ -15,7 +15,7 @@ import './tasks.css'
 import './workspace.css'
 
 const ModelSettings = lazy(() => import('./ModelSettings').then(m => ({ default: m.ModelSettings })))
-const Cycles = lazy(() => import('./Cycles').then(m => ({ default: m.Cycles })))
+const Cycles = lazy(() => import('./TestCycles').then(m => ({ default: m.Cycles })))
 const CodePanel = lazy(() => import('./CodePanel').then(m => ({ default: m.CodePanel })))
 const FileImport = lazy(() => import('./FileImport').then(m => ({ default: m.FileImport })))
 const empty: Workspace = { projects: [], models: [], designs: [], tasks: [], generator_id: null }

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -13,6 +13,17 @@ const mode = process.argv[2]
 assert.ok(['--source', '--packaged'].includes(mode), 'Specify --source or --packaged')
 const packaged = mode === '--packaged'
 const win = process.platform === 'win32'
+if (!packaged) {
+  // Extensionless imports resolve .ts before .tsx, even when only the
+  // differently cased name matches on a Windows checkout.
+  const modules = new Map()
+  for (const file of readdirSync('apps/portal/src/personal', { recursive: true })) {
+    if (!/\.tsx?$/i.test(file)) continue
+    const stem = file.toLowerCase().replace(/\.tsx?$/, '')
+    assert.ok(!modules.has(stem), `Ambiguous Windows import: ${modules.get(stem)} and ${file}`)
+    modules.set(stem, file)
+  }
+}
 const desktop = process.platform === 'darwin' ? 'Nasus Personal.app/Contents/MacOS/Nasus Personal'
   : 'Nasus Personal/Nasus Personal' + (win ? '.exe' : '')
 const exe = packaged
