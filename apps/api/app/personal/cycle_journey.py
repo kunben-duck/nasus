@@ -42,8 +42,14 @@ class Journey:
     def previous_role(self, index):
         return self._prior[index][0] if index in self._prior else ""
 
-    def remember(self, index, route, role):
+    def remember(self, index, route, role, *, scene=None, control=None):
         if item := cycle_memory.observation(route, role):
+            if scene is not None and control is not None:
+                page = cycle_memory.structure(scene, control)
+                prior = self._prior.get(index)
+                if prior and len(prior) == 3 and prior[2] != page:
+                    self.send("memory", "页面结构或控件区域与上轮不同，本步已按当前可见布局重新定位。")
+                item.append(page)
             self._observations[str(index)] = item
 
     def focus(self, step, index):

@@ -175,8 +175,11 @@ class BrowserLayout(unittest.IsolatedAsyncioTestCase):
                   <div role=listbox id=choices hidden>
                     <div role=option onclick="chosen++; this.setAttribute('aria-selected','true')">上海</div>
                   </div>
-                  <script>let chosen=0,wrong=0,opens=0</script>
+                  <script>window.chosen = 0; window.wrong = 0; window.opens = 0</script>
                 """)
+                # set_content keeps the window. Reset and verify all counters
+                # independently instead of redeclaring top-level let bindings.
+                self.assertEqual(await self.page.evaluate("[opens, chosen, wrong]"), [0, 0, 0])
                 if duplicate:
                     await self.page.locator("#choices").evaluate("el => el.innerHTML += el.innerHTML")
                 control, target = await self.target("select", "城市")

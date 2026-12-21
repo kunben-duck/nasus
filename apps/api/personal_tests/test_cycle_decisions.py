@@ -71,7 +71,7 @@ class Trace:
     def previous_role(self, index):
         return ""
 
-    def remember(self, index, route, role):
+    def remember(self, index, route, role, *, scene, control):
         self.controls[index] = (route, role)
 
     def send(self, phase, text, **details):
@@ -155,3 +155,29 @@ class Decisions(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.changed)
         with self.assertRaises(Conflict):
             runner._validate_case(self.url, self.case, False)
+
+    async def test_closing_dialog_cannot_redirect_submit_to_background(self):
+        _, steps = runner._validate_case(self.url, self.case, True)
+        submit = steps[3]
+        previous = view.Control("C1", "button", submit.selector, region="dialog")
+        self.explorer.bound = previous
+        self.events.focus(submit, 4)
+        with (patch.object(view, "observe", self.scene),
+              patch.object(view, "resolve", AsyncMock()),
+              self.assertRaisesRegex(runner._Unavailable, "同名控件")):
+            await self.explorer.bind(self.page, self.scope, self.url, submit, None)
+        self.assertEqual(self.dispatched, [])
+
+    async def test_value_assertions_keep_focused_region_and_do_not_navigate(self):
+        _, steps = runner._validate_case(self.url, self.case, True)
+        assertion = steps[2].model_copy(update={"action": "expect_value"})
+        self.explorer.last_control = ("标题", "dialog")
+        resolve = AsyncMock(return_value="field")
+        with (patch.object(view, "observe", self.scene), patch.object(view, "resolve", resolve)):
+            target = await self.explorer.locate(self.page, self.scope, self.url, assertion, 4, None, None)
+            self.assertEqual(target, "field")
+            self.assertEqual(resolve.await_args.args[2].region, "dialog")
+            self.explorer.last_control = ("标题", "row")
+            with self.assertRaisesRegex(runner._Unavailable, "同名控件"):
+                await self.explorer.locate(self.page, self.scope, self.url, assertion, 4, None, None)
+        self.assertFalse(self.events.events)

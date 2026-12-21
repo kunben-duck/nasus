@@ -177,9 +177,14 @@ class RunnerTests(unittest.TestCase):
 
     def test_bounded_trickle_and_dns_cannot_target_local_by_alias(self):
         start = time.monotonic()
-        with patch.object(runner, "STEP_SECONDS", 0.2):
-            self.assertEqual(self.execute(step("/trickle"))["status"], "unverified")
+        # Include client startup on Windows. The server writes every 20ms for
+        # 3s, so the absolute deadline must still interrupt an active stream.
+        with patch.object(runner, "STEP_SECONDS", 1.0):
+            result = self.execute(step("/trickle"))
         self.assertLess(time.monotonic() - start, 2)
+        self.assertEqual(result["status"], "unverified")
+        self.assertIn("超时", result["steps"][0]["actual"])
+        self.assertEqual([call[1] for call in self.server.calls], ["/trickle"])
         with patch.object(socket, "getaddrinfo", return_value=[
             (socket.AF_INET, socket.SOCK_STREAM, 6, "", self.server.server_address)]):
             with self.assertRaises(Conflict):

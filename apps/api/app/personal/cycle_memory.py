@@ -52,6 +52,16 @@ def matches(hints, prefix):
         for hint, name in zip(hints, prefix))
 
 
+def structure(scene, control):
+    """Associate a step with its anonymous page structure and active region.
+
+    Two controls from the same rendering share the same structure, independent
+    of DOM order, visible text, business values and screen coordinates.
+    """
+    shape = sorted((c.role, c.region, c.nav, c.disclosure) for c in scene.controls)
+    return [_digest(encode(shape)), control.region]
+
+
 def observation(route, role):
     # Only menu fingerprints and the matched role survive. No DOM, field values,
     # text, links, coordinates, page IDs, screenshots or executable operations.
@@ -64,10 +74,15 @@ def _valid(items):
         return False
     for key, item in items.items():
         if not (isinstance(key, str) and key.isdecimal() and 1 <= int(key) <= 48
-                and isinstance(item, list) and len(item) == 2 and isinstance(item[0], str)
+                and isinstance(item, list) and len(item) in (2, 3) and isinstance(item[0], str)
                 and item[0] in _ROLES and isinstance(item[1], list) and len(item[1]) <= 5
                 and all(isinstance(s, str) and _TOKEN.fullmatch(s) for s in item[1])):
             return False
+        if len(item) == 3:
+            page = item[2]
+            if not (isinstance(page, list) and len(page) == 2 and isinstance(page[0], str)
+                    and _TOKEN.fullmatch(page[0]) and page[1] in ("", "dialog", "row", "area")):
+                return False
     return True
 
 
@@ -76,7 +91,7 @@ def recall(db, cycle, case):
         return {}
     try:
         row = db.execute("""SELECT controls FROM browser_memory
-            WHERE project_id=? AND target=? AND recorded>? AND length(controls)<=20000""",
+            WHERE project_id=? AND target=? AND recorded>? AND length(controls)<=24000""",
             (cycle["project_id"], _scope(cycle, case), int(time()) - TTL)).fetchone()
         if row:
             items = json.loads(row[0])

@@ -162,6 +162,8 @@ async def _assertion(page, origin, step, target):
                 if action == "expect_value":
                     ok = await control.evaluate("""(field, value) => field.matches('select') ?
                         field.selectedOptions.length === 1 && field.selectedOptions[0].label === value :
+                        field.matches('[role=combobox]') ?
+                            ('value' in field && field.value === value) || field.innerText.trim() === value :
                         'value' in field ? field.value === value : field.innerText === value""", step["value"])
                 elif action in ("expect_checked", "expect_unchecked"):
                     ok = await control.is_checked() == (action == "expect_checked")

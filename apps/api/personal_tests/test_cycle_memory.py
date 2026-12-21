@@ -14,6 +14,7 @@ from apps.api.app.personal import cycle_api, cycle_events, cycle_memory as memor
 from apps.api.app.personal import cycle_store, cycle_ui_runner, storage
 from apps.api.app.personal.cycle_service import CycleService
 from apps.api.app.personal.cycle_journey import Journey
+from apps.api.app.personal.cycle_perception import Control, Scene
 from apps.api.app.personal.storage import Workspace, new_id, project_id
 from apps.api.personal_tests.test_cycle_auto import delivery_case
 from apps.api.personal_tests.test_cycle_navigation import CITY, DELIVERY, menu
@@ -75,6 +76,29 @@ class ApplicationMemory(unittest.TestCase):
         planner.taken(first, decision.control)
         self.assertEqual(planner.plan(menu("changed", "物流中心"), CITY).control.name, "物流中心")
         self.assertEqual(planner.plan(menu("gone", "删除配送", "支付"), CITY).control, None)
+
+    def test_page_relationships_ignore_text_but_detect_a_new_dialog(self):
+        button = Control("1", "button", "提交")
+        field = Control("2", "textbox", "标题")
+        initial = Scene((button, field), ("工单详情",), "arbitrary")
+        renamed = Scene((Control("x", "textbox", "新标题"), button), ("其他部门",), "different")
+        popup = Control("x", "textbox", "新标题", region="dialog")
+        self.assertEqual(memory.structure(initial, field), memory.structure(renamed, button))
+        journey = Journey(self.ws, self.cycle, self.case, "initial")
+        journey.remember(2, [], field.role, scene=initial, control=field)
+        with self.ws.transaction(write=True) as db:
+            result = dict(case_id="c", status="passed")
+            journey.finish(db, result, [])
+            memory.publish(db, self.cycle, {**self.run, "results": [result]})
+        saved = self.read()
+        self.assertEqual(saved[2][2], memory.structure(initial, field))
+        self.assertNotIn("标题", str(saved))
+        next_run = Journey(self.ws, self.cycle, self.case, "next")
+        with patch.object(next_run, "send") as event:
+            next_run.remember(2, [], field.role, scene=renamed, control=field)
+            event.assert_not_called()
+            next_run.remember(2, [], popup.role, scene=Scene((popup,), (), "new"), control=popup)
+            self.assertEqual(event.call_args.args[0], "memory")
 
     def test_scope_and_current_authorization_are_mandatory(self):
         self.publish()

@@ -32,7 +32,7 @@ def _parts(text):
 
 
 def _sentence(raw):
-    return cycle_goal._ACTOR.sub("", cycle_goal._HEADING.sub("", raw.strip(" \t\r\n。. ")))
+    return cycle_goal._ACTOR.sub("", cycle_goal._HEADING.sub("", raw.strip(" \t\r\n。.")))
 
 
 def check_scope(requirement, rows):
@@ -60,6 +60,10 @@ def writes(steps):
     for step in steps:
         if step["action"] == "click":
             label = unicodedata.normalize("NFKC", step["selector"])
+            # A named read-only view is not the corresponding business action.
+            prefix, verb, view = label.partition("审批")
+            if verb and view in ("列表", "概览", "看板") and not _WRITE.search(prefix):
+                continue
             if _WRITE.search(label) or _WRITE.search("".join(label.split())):
                 return True
     return False
@@ -163,6 +167,7 @@ def verify_frozen(case, allow_writes):
     if case.get("plan_source") != "workflow":
         check_writes(case["steps"], allow_writes)
         return
-    expected = plan(case["content"], case["entry_path"], allow_writes)
+    basis = case.get("basis") or None
+    expected = plan(case["content"], case["entry_path"], allow_writes, source=basis, requirement=basis)
     if not expected or expected != case["steps"]:
         raise ValueError("业务步骤与已复核的原始用例不一致，请重新核对。")

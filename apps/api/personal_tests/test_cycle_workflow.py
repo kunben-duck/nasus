@@ -63,6 +63,8 @@ class Workflows(unittest.TestCase):
         self.assertEqual([s["action"] for s in steps], [
             "open", "fill", "click", "expect_text", "click", "expect_text", "expect_disabled"])
         self.assertFalse(cycle_workflow.writes(steps))
+        view = case(("查看审批列表", "页面显示“待处理”"))
+        self.assertEqual(compile_case(view, writes=False)[0]["steps"][1]["selector"], "审批列表")
 
     def test_generated_content_cannot_reorder_change_or_omit_any_stage(self):
         source = original(FORM)
@@ -145,6 +147,12 @@ class Workflows(unittest.TestCase):
         frozen = dict(compile_case(FORM)[0], content=FORM, entry_path=ENTRY)
         with patch.object(cycle_planning, "_from_model", side_effect=AssertionError("Unexpected model")):
             cycle_workflow.verify_frozen(frozen, True)
+            changed = deepcopy(frozen)
+            changed["basis"] = original(FORM)
+            changed["steps"][2]["value"] = "设备采购"
+            changed["content"]["steps"][0]["action"] = FORM["steps"][0]["action"].replace("设备检修", "设备采购")
+            with self.assertRaises(ValueError):
+                cycle_workflow.verify_frozen(changed, True)
             with self.assertRaises(cycle_workflow.MissingPermission):
                 cycle_workflow.verify_frozen(frozen, False)
             for index, change in [(0, dict(path="/unrelated")), (1, dict(selector="编辑工单")),

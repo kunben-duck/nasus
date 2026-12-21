@@ -71,6 +71,7 @@ class Explorer:
                                                      *(s["action"] for s in case["content"]["steps"])])
         self.navigator = cycle_navigation.Navigator(self.brief, memory=journey.memory)
         self.bound = None
+        self.last_control = None
         self.business_started = False
         self.route = []
         self.visual_checked = False
@@ -245,6 +246,21 @@ class Explorer:
         if step.action.startswith("expect_"):
             # Never change pages, retry the business operation, or seek another
             # element merely to turn a failed expectation into a pass.
+            if step.action in {"expect_value", "expect_checked", "expect_unchecked",
+                               "expect_enabled", "expect_disabled"}:
+                # A global label lookup can select a different field behind a
+                # dialog. Re-observe the requested scope, without opening it.
+                scene = await self._observe(page, scope, origin, step.selector)
+                matched = view.match(scene, step.model_dump())
+                scoped = view.split_selector(step.selector)[0]
+                prior = self.last_control
+                if prior and prior[0] == step.selector and prior[1] and (
+                        not matched or matched.region != prior[1]):
+                    raise runner._Unavailable("原操作区域已变化，无法使用其他区域的同名控件证明结果。")
+                if matched:
+                    return await view.resolve(page, origin, matched)
+                if scoped or any(item.region == "dialog" for item in scene.controls):
+                    raise runner._Unavailable("未找到指定区域中的断言控件。")
             return await runner._discover(page, step, scope, snapshot)
         if self.source != step.source_step:
             self.source = step.source_step
@@ -290,6 +306,8 @@ class Explorer:
                     raise
                 self.log.send("recover", "控件在操作前发生变化，重新核对当前可见目标。")
                 await asyncio.sleep(.2)
+        if self.bound.region != matched.region:
+            raise runner._Unavailable("操作前弹窗或控件所在区域发生变化，未改用其他区域的同名控件。")
         if self.bound.name != matched.name:
             self.log.send("recover", "原控件已更新，按相同业务含义重新定位。")
         if self.goal and step.action == "click":
@@ -313,13 +331,14 @@ class Explorer:
         if reason:
             self.log.send("layout", reason)
         self.bound = matched
+        self.last_control = (step.selector, matched.region)
         self.adjusted = step.action == "fill" and matched.role in {"select", "combobox"}
         previous = self.log.previous_role(self.log.step)
         if self.adjusted:
             self.log.send("replan", "输入项已匹配为下拉控件，按原始业务值选择唯一同名选项。")
         elif previous and previous != matched.role:
             self.log.send("replan", "控件类型与上次不同，按当前可见控件重新确认操作。")
-        self.log.remember(self.log.step, self.navigator.path, matched.role)
+        self.log.remember(self.log.step, self.navigator.path, matched.role, scene=current, control=matched)
         note = "按相同条件选择下拉选项" if self.adjusted else "已确认唯一控件"
         self.log.send("match", note + " · " + matched.name, label=matched.name)
         if not self.business_started:
