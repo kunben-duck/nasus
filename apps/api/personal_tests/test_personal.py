@@ -32,6 +32,11 @@ def reply(body):
     return provider.Reply(json.dumps(body), {"total_tokens": 10}, "external")
 
 
+def sse_chunk(delta, finish=None):
+    chunk = {"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+    return "data: " + json.dumps(chunk, ensure_ascii=False) + "\r\n\r\n"
+
+
 class ModelApiTests(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -101,6 +106,59 @@ class ModelApiTests(unittest.TestCase):
         self.dns.assert_not_called()
         self.send.assert_not_called()
         self.save.assert_not_called()
+
+    def test_unexpected_gateway_page_returns_safe_diagnosis_without_saving(self):
+        self.send.return_value = httpx.Response(200, text="<html>test-secret</html>")
+        result = self.client.post("/local/v1/models", json=self.model)
+        self.assertEqual(result.status_code, 502)
+        self.assertIn("HTTP 200", result.json()["message"])
+        self.assertIn("HTML", result.json()["message"])
+        self.assertNotIn("test-secret", result.text)
+        self.send.assert_called_once()
+        self.save.assert_not_called()
+        self.assertEqual(self.workspace.overview()["models"], [])
+
+    def test_add_http_model_when_gateway_streams_despite_stream_false(self):
+        self.dns.return_value = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.1.2.3", 80))]
+        model = self.model | {"url": "http://gateway.invalid/v1", "allow_http": True}
+        raw = (": ping\r\n\r\n" + sse_chunk({"role": "assistant"})
+               + sse_chunk({"content": '{"note":"中文","ok":tr'})
+               + sse_chunk({"content": "ue}"}) + sse_chunk({}, "stop") + "data: [DONE]\r\n\r\n").encode()
+        split = raw.index("中".encode()) + 1
+        self.send.return_value = httpx.Response(
+            200, headers={"Content-Type": "text/event-stream; charset=utf-8"}, content=iter([raw[:split], raw[split:]]))
+        result = self.client.post("/local/v1/models", json=model)
+        self.assertEqual(result.status_code, 201)
+        self.send.assert_called_once()
+        self.assertIs(json.loads(self.send.call_args.args[0].content)["stream"], False)
+        self.save.assert_called_once_with(result.json()["id"], "test-secret")
+        saved = Workspace(self.home).overview()["models"]
+        self.assertEqual([item["id"] for item in saved], [result.json()["id"]])
+        self.assertNotIn("test-secret", result.text + str(saved))
+
+    def test_invalid_sse_never_saves_or_retries_even_after_receiving_valid_content(self):
+        valid = sse_chunk({"content": '{"ok":true}'})
+        done = sse_chunk({}, "stop") + "data: [DONE]\n\n"
+        for label, stream in (
+            ("malformed", valid + "data: private-marker\n\n" + done),
+            ("error", valid + 'event: error\ndata: {"error":{"message":"private-marker"}}\n\n' + done),
+            ("early EOF", valid),
+            ("content filter", valid + sse_chunk({}, "content_filter") + "data: [DONE]\n\n"),
+            ("length", valid + sse_chunk({}, "length") + "data: [DONE]\n\n"),
+            ("wrong ok type", sse_chunk({"content": '{"ok":"true"}'}) + done),
+        ):
+            with self.subTest(label=label):
+                self.send.reset_mock()
+                self.send.return_value = httpx.Response(200, headers={"Content-Type": "text/event-stream"}, text=stream)
+                result = self.client.post("/local/v1/models", json=self.model)
+                self.assertEqual(result.status_code, 502)
+                if label == "wrong ok type":
+                    self.assertIn("模型没有按要求返回 JSON", result.json()["message"])
+                self.assertNotIn("private-marker", result.text)
+                self.assertNotIn("test-secret", result.text)
+                self.send.assert_called_once()
+                self.save.assert_not_called()
+                self.assertEqual(self.workspace.overview()["models"], [])
 
 
 class PersonalTests(unittest.TestCase):

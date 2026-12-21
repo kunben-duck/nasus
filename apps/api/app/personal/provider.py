@@ -8,6 +8,7 @@ import ssl
 from concurrent.futures import Future
 from contextlib import closing
 from dataclasses import dataclass
+from itertools import chain
 from threading import Lock
 from urllib.parse import urlsplit
 
@@ -15,7 +16,11 @@ import httpx
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 
+from . import chat_stream
 from .design import Contract, SYSTEM
+
+READ_TIMEOUT_SECONDS = 120
+SSE_FIELDS = (b"data:", b"event:", b":", b"id:", b"retry:")
 
 
 def _unusable_address(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -180,8 +185,8 @@ def _prepare(url: httpx.URL, key: str, body: dict) -> httpx.Request:
             raise ModelError("模型域名解析到了本机回环、链路本地或特殊用途地址，请检查 DNS。")
         # Pin this connection to a validated address without changing Host or TLS identity.
         request = httpx.Request(
-            "POST", url, json=body, headers={"Authorization": "Bearer " + key},
-            extensions={"timeout": httpx.Timeout(120, connect=12).as_dict()},
+            "POST", url, json=body, headers={"Authorization": "Bearer " + key, "Accept": "application/json"},
+            extensions={"timeout": httpx.Timeout(READ_TIMEOUT_SECONDS, connect=12).as_dict()},
         )
         if url.scheme == "https":
             request.extensions["sni_hostname"] = host
@@ -193,25 +198,83 @@ def _prepare(url: httpx.URL, key: str, body: dict) -> httpx.Request:
         raise ModelError("请检查模型地址、密钥和请求格式。") from None
 
 
+def _unknown(reason: str) -> ModelError:
+    return ModelError(f"{reason}结果未知，可能已计费。不会自动重发。", unknown=True)
+
+
+def _read_completion(response: httpx.Response):
+    # Sniff the wire format. Gateways can return SSE even with stream=false and
+    # application/json, or label a normal JSON response as text/event-stream.
+    media = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    chunks = iter(response.iter_bytes())
+    raw = bytearray()
+    for chunk in chunks:
+        raw.extend(chunk)
+        if len(raw) < 3 and b"\xef\xbb\xbf".startswith(raw):
+            continue
+        prefix = raw.removeprefix(b"\xef\xbb\xbf").lstrip()
+        if not prefix:
+            continue
+        if prefix.startswith(SSE_FIELDS):
+            try:
+                return chat_stream.collect(chain((bytes(raw),), chunks))
+            except chat_stream.GatewayError:
+                raise _unknown("网关在 HTTP 200 的 SSE 事件流中返回了错误。") from None
+            except chat_stream.IncompleteStream:
+                raise _unknown("HTTP 200 的 SSE 事件流提前结束，未收到完成标记。") from None
+            except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                raise _unknown("HTTP 200 的 SSE 响应格式异常，请检查 Chat Completions 事件。") from None
+        if not any(field.startswith(prefix) for field in SSE_FIELDS):
+            break
+    for chunk in chunks:
+        raw.extend(chunk)
+    try:
+        return json.loads(raw)
+    except (ValueError, RecursionError):
+        prefix = raw.lstrip()[:64].lower()
+        if not prefix:
+            reason = "HTTP 200 响应正文为空，请检查网关的上游响应。"
+        elif prefix.startswith((b"<!doctype html", b"<html")) or media == "text/html":
+            reason = "HTTP 200 返回了 HTML 页面，请核对 Chat Completions 接口路径和网关访问策略。"
+        elif media == "text/event-stream":
+            reason = "HTTP 200 的 SSE 响应缺少有效的 data 事件。"
+        else:
+            reason = "HTTP 200 响应正文无法解析为 JSON，请检查网关返回格式和内容是否完整。"
+        raise _unknown(reason) from None
+
+
 def post_chat(url: httpx.URL, key: str, body: dict):
     # Use the system trust store so desktop-managed enterprise CAs work too.
     import truststore
     request = _prepare(url, key, body)
     context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    stage = "等待模型响应头"
     try:
         # One exchange only. Do not redirect, retry or log the URL.
         with (httpx.HTTPTransport(verify=context, trust_env=False, retries=0) as transport,
               closing(transport.handle_request(request)) as response):
             if response.status_code != 200:
                 raise ModelError(f"模型请求失败（HTTP {response.status_code}），请检查地址、模型名、密钥和余额。")
-            response.read()
-            return response.json()
+            stage = "读取 HTTP 200 响应正文"
+            return _read_completion(response)
     except (httpx.ConnectError, httpx.ConnectTimeout):
         if url.scheme == "http":
             raise ModelError("无法连接 HTTP 模型，请检查网络、网关地址和端口。") from None
         raise ModelError("无法连接外部模型，请检查网络、URL 和证书。") from None
+    except httpx.ReadTimeout:
+        raise _unknown(f"{stage}超时（单次读取上限 {READ_TIMEOUT_SECONDS} 秒）。") from None
+    except httpx.WriteTimeout:
+        raise _unknown("向模型网关发送请求超时。") from None
+    except httpx.WriteError:
+        raise _unknown("向模型网关发送请求时连接中断。") from None
+    except httpx.DecodingError:
+        raise _unknown("无法解码模型响应，请检查网关的内容编码和压缩格式。") from None
+    except httpx.RemoteProtocolError:
+        raise _unknown(f"{stage}时连接提前关闭或 HTTP 协议异常。") from None
+    except httpx.ReadError:
+        raise _unknown(f"{stage}时连接中断。") from None
     except (httpx.HTTPError, OSError, ValueError):
-        raise ModelError("未收到有效响应，结果未知，可能已计费。不会自动重发。", unknown=True) from None
+        raise _unknown("模型请求传输异常。") from None
 
 
 def request(config: ModelConfig, key: str, instruction: str, data: dict, limit: int) -> Reply:
@@ -223,6 +286,7 @@ def request(config: ModelConfig, key: str, instruction: str, data: dict, limit: 
             {"role": "user", "content": json.dumps(data, ensure_ascii=False)},
         ],
         "max_tokens": limit,
+        "stream": False,
         "response_format": {"type": "json_object"},
     }
     if url.host == "api.deepseek.com":
@@ -230,8 +294,11 @@ def request(config: ModelConfig, key: str, instruction: str, data: dict, limit: 
     body = post_chat(url, key, payload)
     try:
         choice = body["choices"][0]
+        if choice.get("finish_reason") == "length":
+            raise ModelError(f"模型输出被截断，本次请求的输出上限为 {limit} 个 Token。")
         content = choice["message"]["content"]
-        if not isinstance(content, str) or not content.strip() or choice.get("finish_reason") == "length":
+        if (choice.get("finish_reason") not in (None, "stop") or choice["message"].get("tool_calls")
+                or not isinstance(content, str) or not content.strip()):
             raise ValueError
         usage = body.get("usage") or {}
         return Reply(content, {k: usage[k] for k in ("prompt_tokens", "completion_tokens", "total_tokens")

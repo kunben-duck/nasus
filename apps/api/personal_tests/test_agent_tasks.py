@@ -8,6 +8,7 @@ from apps.api.app.personal import agent_store as store
 from apps.api.app.personal.agent_budget import charge, reserve
 from apps.api.app.personal.agent_service import AgentService, recover
 from apps.api.app.personal.agent_signals import AgentPause
+from apps.api.app.personal.provider import ModelError
 from apps.api.app.personal.storage import Conflict, Workspace
 
 
@@ -108,6 +109,22 @@ class TaskTests(unittest.TestCase):
         self.action(unknown, "retry-key", "retry")
         self.assertEqual(self.detail(unknown)["budget"]["reserved_calls"], 1)
 
+    def test_unsettled_call_preserves_safe_diagnosis_without_requeue(self):
+        tid = self.create()
+
+        def fail(task):
+            with charge(self.ws, task, "controller", {"max_tokens": 50}):
+                raise ModelError("等待模型响应头超时。结果未知，可能已计费。不会自动重发。", unknown=True)
+
+        with patch.object(self.service, "_turn", side_effect=fail) as turn:
+            self.assertTrue(self.service.process_next())
+            self.assertFalse(self.service.process_next())
+            turn.assert_called_once()
+        detail = self.detail(tid)
+        self.assertEqual(detail["status"], "unknown")
+        self.assertIn("响应头超时", detail["error"])
+        self.assertEqual(detail["budget"]["reserved_calls"], 1)
+
     def test_old_budget_pause_stays_idle_until_resumed(self):
         tid = self.create()
         with self.ws.transaction(write=True) as db:
@@ -132,7 +149,7 @@ class TaskTests(unittest.TestCase):
             recover(db)
             db.execute("UPDATE agent_tasks SET attempt='next' WHERE id=?", (tid,))
         task = self.running(tid)
-        with charge(self.ws, task, "controller", body) as receipt:
+        with charge(self.ws, task, "controller", body | {"stream": False}) as receipt:
             self.assertEqual(receipt.replay["choices"][0]["message"]["content"], "saved")
         self.assertEqual(self.detail(tid)["budget"]["used_calls"], 1)
         self.service._complete(task, "failed", error="invalid response")

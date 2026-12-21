@@ -11,7 +11,7 @@ from unittest.mock import patch
 import httpx
 from langchain_core.tools import tool
 
-from apps.api.app.personal import agent_runtime, agent_tools, provider, storage
+from apps.api.app.personal import agent_model, agent_runtime, agent_tools, provider, storage
 from apps.api.app.personal.agent_signals import AgentPause
 
 
@@ -217,10 +217,56 @@ class RuntimeTests(unittest.TestCase):
         self.queue.extend([call("check_receipt"), lambda body: body["messages"][-1]["content"]])
         self.assertTrue(agent_runtime.probe(config, "test")["tools"])
         self.assertEqual(len(self.sent), 2)
-        for request, _, _ in self.sent:
+        for request, body, _ in self.sent:
+            self.assertIs(body["stream"], False)
+            self.assertEqual(request.headers["accept"], "application/json")
             self.assertEqual(str(request.url), "http://10.1.2.3/v1/chat/completions")
             self.assertEqual(request.headers["host"], "gateway.invalid")
             self.assertNotIn("sni_hostname", request.extensions)
+
+    def test_forced_sse_merges_indexed_tool_calls_and_settles_once(self):
+        def chunk(delta, reason=None):
+            return {"choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
+
+        usage = {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}
+        frames = [
+            chunk({"role": "assistant", "content": None, "tool_calls": [
+                {"index": 0, "type": "function", "id": "call-",
+                 "function": {"name": "project_", "arguments": "{"}},
+                {"index": 1, "type": "function", "id": "call-b",
+                 "function": {"name": "task", "arguments": '{"description":'}},
+            ]}),
+            chunk({"tool_calls": [
+                {"index": 1, "function": {"arguments": '"核查"}'}},
+                {"index": 0, "id": "a", "function": {"name": "summary", "arguments": "}"}},
+            ]}),
+            chunk({}, "tool_calls"),
+            {"model": "served-model", "choices": [], "usage": usage},
+        ]
+        data = "".join("data: " + json.dumps(frame) + "\n\n" for frame in frames)
+        self.queue.append(httpx.Response(200, headers={"Content-Type": "text/event-stream"},
+                                         text=data + "data: [DONE]\n\n"))
+        result = agent_model._complete(self.models["controller"], self.keys["controller"],
+                                       {"messages": []}, "controller", self.meter)
+        self.assertEqual([(t["id"], t["name"], t["args"]) for t in result.tool_calls], [
+            ("call-a", "project_summary", {}), ("call-b", "task", {"description": "核查"}),
+        ])
+        self.assertEqual(len(self.sent), 1)
+        self.assertIs(self.sent[0][1]["stream"], False)
+        self.assertEqual(self.settled, [("controller", usage, "served-model")])
+
+    def test_forced_sse_length_rejects_even_well_formed_tool_arguments(self):
+        delta = call("project_summary")
+        delta["tool_calls"][0]["index"] = 0
+        frame = {"choices": [{"index": 0, "delta": delta, "finish_reason": "length"}]}
+        self.queue.append(httpx.Response(200, headers={"Content-Type": "text/event-stream"},
+                                         text="data: " + json.dumps(frame) + "\n\ndata: [DONE]\n\n"))
+        with self.assertRaises(provider.ModelError) as error:
+            agent_model._complete(self.models["controller"], self.keys["controller"],
+                                  {"messages": []}, "controller", self.meter)
+        self.assertFalse(error.exception.unknown)
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(len(self.settled), 1)
 
     def test_network_restrictions_and_uncertain_result(self):
         self.dns.return_value.append((socket.AF_INET, 1, 6, "", ("127.0.0.1", 443)))

@@ -23,6 +23,9 @@ def check_current(db, task):
 def reserve(db, task, role, body):
     check_current(db, task)
     tid, turn = task["id"], task["turn_id"]
+    # Explicitly requesting a non-streamed reply must still match pre-upgrade receipts.
+    if body.get("stream") is False:
+        body = {k: v for k, v in body.items() if k != "stream"}
     payload = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     digest = hashlib.sha256(payload).hexdigest()
     # A crash can occur after recording the provider response but before saving the graph.

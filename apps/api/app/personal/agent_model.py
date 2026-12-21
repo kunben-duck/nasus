@@ -23,6 +23,7 @@ def _complete(config: ModelConfig, key: str, body: dict, role: str | None = None
               meter: Callable | None = None) -> AIMessage:
     url = config.chat_url()
     body["model"] = config.model
+    body["stream"] = False
     if url.host == "api.deepseek.com":
         body["thinking"] = {"type": "disabled"}
     with meter(role, body) if meter is not None else nullcontext() as settle:

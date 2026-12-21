@@ -168,7 +168,9 @@ class AgentService:
             if current["status"] == "stopped" and not unsettled:
                 return
             if unsettled:
-                status, error = "unknown", UNKNOWN
+                # Keep the safe reason from this call. A crash or interruption has no such detail.
+                if status != "unknown" or not error:
+                    status, error = "unknown", UNKNOWN
             elif current["status"] != "running":
                 return
             if status == "ready":
