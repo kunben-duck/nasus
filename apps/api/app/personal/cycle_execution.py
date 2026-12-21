@@ -1,0 +1,222 @@
+"""Execute a frozen plan in dependency order and publish each observation immediately."""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
+
+from . import case_output, cycle_events, cycle_quality, cycle_runner, cycle_store as store, node_output
+from .storage import Conflict, new_id
+
+
+def event(db, cycle, node, role, label, kind, text="", payload=None):
+    run_id = cycle["runs"][-1]["id"]
+    safe = node_output.Recorder("", None).safe
+    cycle_events.append(db, cycle["id"], run_id, activity_id=node,
+                        parent_activity_id=None if node == run_id else run_id,
+                        role=role, label=safe(label), kind=kind, text=safe(text),
+                        item_id=(payload or {}).get("id", ""),
+                        detail=node_output.safe_json(payload) if payload else "")
+
+
+def _start(db, cycle, node, requires, text):
+    event(db, cycle, *node, "activity.started", text)
+    if requires:
+        event(db, cycle, *node, "activity.dependencies", f"关联 {len(requires)} 项前置活动",
+              {"requires": requires})
+
+
+def _current(db, cycle):
+    return store.get(db, cycle["project_id"], cycle["id"])
+
+
+def _checkpoint(db, cycle):
+    # Pause only between complete cases. In-flight steps (including writes)
+    # always finish once, even if the pause command races the HTTP response.
+    current = _current(db, cycle)
+    if current["status"] != "paused":
+        return True
+    run_id = current["runs"][-1]["id"]
+    current["_active"] = False
+    event(db, current, run_id, "controller", "nasus", "activity.waiting", "已暂停，保留本轮已完成的结果")
+    store.save(db, current, bump=False)
+    return False
+
+
+def _case(service, cycle, case, requires):
+    if service.stop.is_set():
+        return None
+    cid = case["case_id"]
+    node = (new_id(), "executor", "执行 · " + case["number"])
+    with service.ws.transaction(write=True) as db:
+        if db.execute("SELECT status FROM test_cycles WHERE id=?", (cycle["id"],)).fetchone()[0] != "running":
+            return None
+        _start(db, cycle, node, requires, case["content"]["title"])
+        data = dict(**case["content"], id=cid, number=case["number"], point=case["point"],
+                    state="confirmed", version=case["revision"])
+        event(db, cycle, *node, "case.updated", "按已确认版本执行", data)
+        script = dict(id=cid, title=data["title"], language="gherkin", version=data["version"],
+                      before="", after=case_output._feature(data))
+        event(db, cycle, *node, "script.updated", "场景说明 · 实际按已授权接口步骤执行", script)
+
+    def progress(evidence):
+        with service.ws.transaction(write=True) as db:
+            event(db, cycle, *node, "execution.step", evidence["actual"], evidence)
+
+        if service.stop.is_set() and evidence["index"] < len(case["steps"]):
+            # Do not send later steps (particularly writes) after desktop exit.
+            raise InterruptedError("cycle stopped")
+
+    if service.stop.is_set():
+        raise InterruptedError("cycle stopped")
+    result = cycle_runner.execute(cycle["origin"], case, progress)
+    status = {"passed": "completed", "failed": "failed", "unverified": "unknown"}[result["status"]]
+    with service.ws.transaction(write=True) as db:
+        current = _current(db, cycle)
+        run = current["runs"][-1]
+        run["results"].append(result)
+        run.setdefault("activities", {})[cid] = node[0]
+        event(db, current, *node, "execution.result", result["summary"])
+        event(db, current, *node, "activity." + status, result["summary"])
+        store.save(db, current, bump=False)
+    return node[0]
+
+
+def _batches(cases, priority):
+    # Reproduce previous failures first. Never overlap a mutation with other cases.
+    for first in (True, False):
+        batch = []
+        for case in cases:
+            if (case["case_id"] in priority) != first:
+                continue
+            write = any(step["method"] != "GET" for step in case["steps"])
+            if batch and write:
+                yield batch
+                batch = []
+            batch.append(case)
+            if write or len(batch) == 3:
+                yield batch
+                batch = []
+        if batch:
+            yield batch
+
+
+def _verify(service, cycle, check_build, requires, label):
+    node = (new_id(), "executor", label)
+    with service.ws.transaction(write=True) as db:
+        _start(db, cycle, node, requires, "核对版本与授权范围")
+    error = ""
+    try:
+        if service.stop.is_set():
+            raise Conflict("运行被中断，请核对执行记录。")
+        if cycle["stale_reason"]:
+            raise Conflict(cycle["stale_reason"])
+        check_build(cycle)
+    except Conflict as exc:
+        error = str(exc)
+    with service.ws.transaction(write=True) as db:
+        text = "已验证环境构建" if cycle["build_path"] else "采用人工声明的构建，未配置探测"
+        event(db, cycle, *node, "activity.blocked" if error else "activity.completed", error or text)
+    return node[0], error
+
+
+def _review(service, cycle, run):
+    from . import cycle_reviews
+
+    nodes, lock = [], Lock()
+
+    def emit(**fields):
+        with service.ws.transaction(write=True) as db:
+            cycle_events.append(db, cycle["id"], run["id"], **fields)
+        if fields["kind"] == "activity.started":
+            with lock:
+                nodes.append(fields["activity_id"])
+
+    return cycle_reviews.review(service.ws, cycle, run, emit), nodes
+
+
+def execute(service, cycle, check_build):
+    run = cycle["runs"][-1]
+    check, error = _verify(service, cycle, check_build, [], "执行前检查")
+    requires = [check, *run.get("activities", {}).values()]
+    if not error:
+        completed = {r["case_id"] for r in run["results"]}
+        remaining = [case for case in cycle["cases"] if case["case_id"] not in completed]
+        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="cycle-case") as pool:
+            for batch in _batches(remaining, run["priority"]):
+                with service.ws.transaction(write=True) as db:
+                    if not _checkpoint(db, cycle):
+                        return
+                    reason = store.stale(db, cycle)
+                if service.stop.is_set() or reason:
+                    error = reason or "运行被中断，请先核对执行结果再手动重试。"
+                    break
+                jobs = [pool.submit(_case, service, cycle, case, requires) for case in batch]
+                done = [job.result() for job in jobs]
+                requires = [node for node in done if node] or requires
+                if None in done:
+                    # A brief pause may have been resumed while this batch was starting.
+                    with service.ws.transaction(write=True) as db:
+                        if not _checkpoint(db, cycle):
+                            return
+                        if service.stop.is_set():
+                            error = "本轮中断，请先核对执行结果。"
+                            break
+                        current = _current(db, cycle)
+                        current.update(status="queued", _active=False)
+                        store.save(db, current)
+                        return
+        if not error and cycle["build_path"]:
+            check, error = _verify(service, cycle, check_build, requires, "执行后检查")
+            requires = [check]
+
+    with service.ws.transaction(write=True) as db:
+        if not _checkpoint(db, cycle):
+            return
+        current = _current(db, cycle)
+        run = current["runs"][-1]
+        current["stale_reason"] = store.stale(db, current)
+        run.update(error=error, triage_id=new_id())
+        node = (run["triage_id"], "triage", "缺陷判定")
+        _start(db, current, node, requires, "核对本轮断言、未验证项和既有缺陷")
+        failures = sum(r["status"] == "failed" for r in run["results"])
+        event(db, current, *node, "activity.completed", error or f"本轮 {failures} 条断言失败，按用例和步骤核对")
+    notes, reviewers = [], []
+    if current["parallel_review"] and not error and not current["stale_reason"] and not service.stop.is_set():
+        notes, reviewers = _review(service, current, run)
+
+    # Publish the defect changes, report and gate atomically. Model output is
+    # explanatory text only. Re-read the baseline after long-running reviews.
+    with service.ws.transaction(write=True) as db:
+        current = _current(db, cycle)
+        latest = current["runs"][-1]
+        latest.update(notes=notes, error=error, finished_at=store.now(), triage_id=run["triage_id"])
+        current.update(stale_reason=store.stale(db, current), _active=False)
+        defects = (new_id(), "defects", "缺陷跟踪")
+        _start(db, current, defects, [node[0]], "按授权核对提单、重开和关闭条件")
+        cycle_quality.reconcile(current, latest, latest["finished_at"])
+        for issue in current["issues"]:
+            entry = issue["history"][-1]
+            if entry["run_id"] == latest["id"]:
+                event(db, current, *defects, "issue.updated", issue["id"] + " · " + entry["text"])
+        outstanding = sum(i["state"] != "closed" for i in current["issues"])
+        event(db, current, *defects, "activity.completed", f"当前周期有 {outstanding} 条缺陷未关闭")
+        report_node = (new_id(), "report", "测试报告与准出评估")
+        _start(db, current, report_node, [defects[0], *reviewers], "按全部已授权用例汇总")
+        report = latest["report"] = cycle_quality.make_report(current, latest)
+        summary = (f"通过 {report['passed']}/{report['total']} · 失败 {report['failed']}"
+                   f" · 未验证 {report['unverified']}")
+        event(db, current, *report_node, "report.created", summary, {"id": report["id"]})
+        event(db, current, *report_node, "activity.completed", "已归档本轮报告")
+        latest["gate_id"] = new_id()
+        gate = (latest["gate_id"], "gate", "人工准出")
+        _start(db, current, gate, [report_node[0]], "验证准出条件")
+        text = "等待人工审阅签署" if report["eligible"] else "、".join(report["blockers"])
+        event(db, current, *gate, "activity.waiting" if report["eligible"] else "activity.blocked", text)
+        event(db, current, latest["id"], "controller", "nasus", "activity.completed", summary + " · " + text)
+        status = store.outcome(current)
+        if current["status"] == "paused" and status == "waiting_fix":
+            current["_paused_from"] = status
+        else:
+            current["status"] = status
+        store.record(current, summary + " · " + text, run_id=latest["id"])
+        store.save(db, current)

@@ -1,0 +1,478 @@
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
+import { api, errorText, readOutput } from './api'
+import { CycleSetup, SupplementSetup } from './CycleSetup'
+import { CycleOutput } from './CycleOutput'
+import {
+  cycleLabels, cyclePath, issueLabels, resultLabels, runLabels, type Action, type Cycle,
+  type CycleStatus, type CycleSummary, type Issue, type Report, type Run,
+} from './cycles'
+import './cycles.css'
+
+const MarkdownRenderer = lazy(() => import('../shared/ui/MarkdownRenderer'))
+type Props = { projectId?: string; project: string; onAsk: (text: string) => void }
+type Command = Omit<Action, 'revision'>
+type Controls = { disabled: boolean; send: (body: Command) => Promise<boolean> }
+type Tab = 'results' | 'issues' | 'report' | 'plan' | 'history'
+const tabs: Record<Tab, string> = {
+  results: '执行证据', issues: '缺陷跟踪', report: '报告与准出', plan: '测试范围', history: '活动记录',
+}
+function active(status: CycleStatus) {
+  return status === 'queued' || status === 'running'
+}
+function time(raw: string) {
+  if (!raw) return '—'
+  const stamp = Date.parse(raw.replace(' ', 'T') + (/^[\d-]+[ T][\d:.]+$/.test(raw) ? 'Z' : ''))
+  return Number.isFinite(stamp) ? new Date(stamp).toLocaleString('zh-CN', { hour12: false }) : raw
+}
+function textOf(data: unknown) {
+  return typeof data === 'string' ? data : JSON.stringify(data)
+}
+
+// Poll after each response. Project/cycle changes and writes retire the old reader.
+function useReading<T extends Cycle | CycleSummary[]>(path: string) {
+  const [version, setVersion] = useState(0)
+  const [state, setState] = useState<{ version: number; value?: T; error?: string }>({ version: -1 })
+  useEffect(() => {
+    let disposed = false
+    let timer: number
+    async function read() {
+      let delay = 5000
+      try {
+        const value = await api<T>(path)
+        if (disposed) return
+        setState({ value, version })
+        if (!Array.isArray(value) && value.status === 'released') return
+        if (!Array.isArray(value) && active(value.status)) delay = 1300
+      } catch (e) {
+        if (disposed) return
+        setState(old => ({ ...old, version, error: errorText(e) }))
+      }
+      if (!document.hidden) timer = window.setTimeout(read, delay)
+    }
+    function visible() {
+      if (document.hidden) window.clearTimeout(timer)
+      else setVersion(v => v + 1)
+    }
+    document.addEventListener('visibilitychange', visible)
+    void read()
+    return () => {
+      disposed = true
+      window.clearTimeout(timer)
+      document.removeEventListener('visibilitychange', visible)
+    }
+  }, [path, version])
+  return { ...state, refresh: () => setVersion(v => v + 1), refreshing: state.version !== version }
+}
+
+export function Cycles({ projectId, project, onAsk }: Props) {
+  return <section className="cyPage" aria-label="测试周期">
+    {projectId ? <ProjectCycles key={projectId} projectId={projectId} project={project} onAsk={onAsk} />
+      : <div className="cyEmpty"><h1>测试周期</h1><p>请先选择或新建项目，确认用例后即可开始测试。</p></div>}
+  </section>
+}
+
+function ProjectCycles({ projectId, project, onAsk }: Required<Props>) {
+  const [current, open] = useState('')
+  const [creating, create] = useState(false)
+  if (creating) return <div className="cySetup"><CycleSetup projectId={projectId}
+    onDone={id => { open(id); create(false) }} onCancel={() => create(false)} /></div>
+  if (current) return <CyclePage id={current} projectId={projectId} onAsk={onAsk}
+    back={() => open('')} start={() => create(true)} />
+  return <CycleList projectId={projectId} project={project} open={open} start={() => create(true)} />
+}
+
+function CycleList({ projectId, project, open, start }: {
+  projectId: string; project: string; open: (id: string) => void; start: () => void
+}) {
+  const { value, error, refresh, refreshing } = useReading<CycleSummary[]>(cyclePath(projectId))
+  const [query, search] = useState('')
+  const [filter, select] = useState('全部')
+  const rows = (value ?? []).filter(item => {
+    const group = active(item.status) ? '执行中' : item.status === 'released' ? '已准出' : '待处理'
+    return (filter === '全部' || filter === group)
+      && [item.title, item.environment, item.build].join(' ').toLowerCase().includes(query.trim().toLowerCase())
+  })
+  return <>
+    <header className="cyHead">
+      <div><h1>测试周期</h1><small>{project} · {value?.length ?? 0} 个周期</small></div>
+      <button onClick={refresh} disabled={refreshing} aria-label="刷新测试周期"><i aria-hidden="true">refresh</i></button>
+      <button className="primary" onClick={start}><i aria-hidden="true">add</i>新建测试周期</button>
+    </header>
+    {error && <p className="cyError" role="alert">{error}</p>}
+    <div className="cyTabs" role="group" aria-label="按周期状态筛选">
+      {['全部', '执行中', '待处理', '已准出'].map(f =>
+        <button key={f} aria-pressed={filter === f} onClick={() => select(f)}>{f}</button>)}
+      <input type="search" aria-label="搜索测试周期" placeholder="搜索名称、环境或构建" value={query} onChange={e => search(e.target.value)} />
+    </div>
+    {!value && !error && <p role="status" className="cyEmpty">正在读取测试周期…</p>}
+    {value && !rows.length && <div className="cyEmpty">
+      {value.length ? '没有匹配的测试周期。' : <>
+        <i aria-hidden="true">fact_check</i><h2>从已确认的用例开始</h2>
+        <p>绑定测试环境和构建，配置接口与断言。执行后在这里跟踪缺陷、验证修复并完成准出。</p>
+        <button className="cyLink" onClick={start}>配置第一个周期</button>
+      </>}
+    </div>}
+    {rows.map(row => <button key={row.id} className="cyRow" onClick={() => open(row.id)}>
+      <div><strong>{row.title}</strong><small>{row.environment} · 构建 {row.build}</small></div>
+      <span className="cyBadge" data-state={row.status}>{cycleLabels[row.status]}</span>
+      <small>{time(row.updated_at)}</small><i aria-hidden="true">chevron_right</i>
+    </button>)}
+  </>
+}
+
+function CyclePage({ id, projectId, onAsk, back, start }: {
+  id: string; projectId: string; onAsk: Props['onAsk']; back: () => void; start: () => void
+}) {
+  const path = cyclePath(projectId) + '/' + encodeURIComponent(id)
+  const { value: cycle, error, refresh, refreshing } = useReading<Cycle>(path)
+  const [writing, setWriting] = useState(false)
+  const [warning, warn] = useState('')
+  const [supplement, edit] = useState(false)
+  const pending = useRef(false)
+  const keys = useRef(new Map<string, string>())
+  const disabled = writing || refreshing || !!error
+
+  async function send(command: Command) {
+    if (!cycle || pending.current || disabled) return false
+    const body = { ...command, revision: cycle.revision }
+    const input = JSON.stringify(body)
+    // An ambiguous POST may already have reached the launcher. Reuse that
+    // command's key on explicit resubmission, never auto-repeat a write.
+    const key = keys.current.get(input) ?? crypto.randomUUID()
+    keys.current.set(input, key)
+    pending.current = true
+    setWriting(true)
+    warn('')
+    try {
+      await api(path + '/actions', body, key)
+      return true
+    } catch (e) {
+      warn(errorText(e) + (e instanceof TypeError ? ' 操作可能已送达，请先核对最新记录。' : ''))
+      return false
+    } finally {
+      pending.current = false
+      setWriting(false)
+      refresh()
+    }
+  }
+  return <>
+    <div className="cyLine">
+      <button className="cyLink" disabled={writing} onClick={back}><i aria-hidden="true">arrow_back</i>返回周期列表</button>
+      <button className="cyPush" disabled={writing || refreshing} onClick={refresh}><i aria-hidden="true">refresh</i>刷新</button>
+    </div>
+    {(error || warning) && <div role="alert" className="cyError">{error || warning}</div>}
+    {!cycle && !error && <p role="status" className="cyEmpty">正在读取周期详情…</p>}
+    {cycle && (supplement && cycle.status === 'returned'
+      ? <div className="cySetup"><SupplementSetup projectId={projectId} cycle={cycle} onCancel={() => edit(false)}
+          onSubmit={async (note, cases) => {
+            if (await send({ action: 'supplement', note, cases })) edit(false)
+            else throw new Error('补测未确认，请核对周期提示和最新状态。')
+          }} /></div>
+      : <CycleDetails cycle={cycle} path={path} send={send} disabled={disabled} onAsk={onAsk}
+          start={start} supplement={() => edit(true)} />)}
+  </>
+}
+
+function reference(cycle: Cycle, run?: Run) {
+  const report = run?.report
+  return [
+    '请根据以下本机测试记录分析风险和下一步。仅用于讨论，准出由人工决定。',
+    '周期 ' + cycle.title + ' · ' + cycle.environment + ' · 构建 ' + (run?.build ?? cycle.build),
+    '周期当前状态 ' + cycleLabels[cycle.status] + (run ? ' · 所选运行 ' + runLabels[run.kind] + ' ' + run.id : ''),
+    report && '报告 ' + report.id + ' · 共 ' + report.total + '，通过 ' + report.passed + '，失败 ' + report.failed + '，未验证 ' + report.unverified,
+    ...(report?.blockers ?? []),
+    ...(run?.results ?? []).filter(r => r.status !== 'passed').map(r =>
+      (cycle.cases.find(c => c.case_id === r.case_id)?.number || r.case_id) + ' · ' + resultLabels[r.status] + ' · ' + r.summary),
+    ...cycle.issues.filter(i => i.state !== 'closed').map(i => i.id + ' · ' + i.title + ' · ' + issueLabels[i.state]),
+  ].filter(Boolean).join('\n').slice(0, 4000)
+}
+
+function CycleDetails({ cycle, path, onAsk, start, supplement, ...controls }: Controls & {
+  cycle: Cycle; path: string; onAsk: Props['onAsk']; start: () => void; supplement: () => void
+}) {
+  const [tab, change] = useState<Tab>('results')
+  const [selected, select] = useState('')
+  const [focus, highlight] = useState('')
+  const latest = cycle.runs.at(-1)
+  const run = cycle.runs.find(r => r.id === selected) ?? latest
+  const outstanding = cycle.issues.filter(issue => issue.state !== 'closed').length
+  const status = cycle.status
+  function show(next: Tab, runId = '', caseId = '') {
+    change(next)
+    select(runId)
+    highlight(caseId)
+  }
+  return <>
+    <header className="cyHead">
+      <div><h1>{cycle.title}</h1><small>{cycle.environment} · 构建 {cycle.build} · 更新于 {time(cycle.updated_at)}</small></div>
+      <span className="cyBadge" data-state={status}>{cycleLabels[status]}</span>
+      <button className="cyLink" onClick={() => onAsk(reference(cycle, run))}>引用到对话</button>
+    </header>
+    <div className="cyOverview">
+      <div className="cyLine">
+        <strong>已纳入 {cycle.cases.length} 条用例</strong>
+        <small>{cycle.runs.length} 次运行 · {outstanding} 项未关闭</small>
+        <small className="cyPush">{cycle.auto_bug ? '自动创建本地缺陷' : '人工确认提单'} · {cycle.auto_regress ? '自动感知构建' : '手动回归'}</small>
+      </div>
+      {cycle.stale_reason && <p className="cyWarn">{cycle.stale_reason}</p>}
+      {cycle.watch_message && <p className="cyHint">{cycle.watch_message}</p>}
+      <div className="cyLine cyActions">
+        {status === 'stale' && <button onClick={start}>基于最新版本新建周期</button>}
+        {status === 'returned' && <button onClick={supplement} disabled={controls.disabled}>补充测试并重新执行</button>}
+        {status === 'awaiting_issue' && <button onClick={() => show('issues')}>核对待提交缺陷</button>}
+        {status === 'awaiting_signoff' && <button onClick={() => show('report')}>审阅最新报告并准出</button>}
+        {status === 'released' && <button onClick={() => show('report')}>查看签署记录</button>}
+        <RunControls key={status + cycle.build} cycle={cycle} {...controls} />
+      </div>
+    </div>
+    <CycleOutput cycle={cycle} />
+    <div className="cyTabs" role="group" aria-label="周期详情">
+      {(Object.keys(tabs) as Tab[]).map(t =>
+        <button key={t} aria-pressed={tab === t} onClick={() => show(t, t === 'report' || t === 'results' ? selected : '')}>
+          {tabs[t]}{t === 'issues' && outstanding > 0 ? ' · ' + outstanding : ''}
+        </button>)}
+    </div>
+    {(tab === 'results' || tab === 'report') && <>
+      <div className="cyLine cyRuns">
+        <select value={selected} aria-label="选择运行记录" onChange={e => show(tab, e.target.value)}>
+          <option value="">跟随最新运行</option>
+          {cycle.runs.slice().reverse().map(r => <option key={r.id} value={r.id}>
+            {runLabels[r.kind]} · {r.build} · {time(r.started_at)}</option>)}
+        </select>
+        {run && <small>{run !== latest ? '历史记录 · ' : ''}{runLabels[run.kind]} · {run.build} · {time(run.started_at)}
+          {run.finished_at && ' 至 ' + time(run.finished_at)}</small>}
+      </div>
+      {!run && <p className="cyEmpty">已保存测试范围，等待执行器开始。</p>}
+      {run && <RunSummary run={run} total={run.case_ids?.length ?? (run === latest ? cycle.cases.length : run.results.length)} />}
+      {run && tab === 'results' && <Results key={run.id + focus} cycle={cycle} run={run} focus={focus} />}
+      {run && tab === 'report' && <ReportView key={run.id + (run.report?.id ?? '')} path={path}
+        cycle={cycle} run={run} latest={run === latest} {...controls} />}
+    </>}
+    {tab === 'issues' && <Issues cycle={cycle} {...controls}
+      evidence={(runId, caseId) => show('results', runId, caseId)} />}
+    {tab === 'plan' && <Plan cycle={cycle} />}
+    {tab === 'history' && <ul className="cyTimeline">
+      {cycle.history.slice().reverse().map((item, i) => <li key={i}><small>{time(item.at)}</small>{item.text}</li>)}
+    </ul>}
+  </>
+}
+
+function RunControls({ cycle, send, disabled }: Controls & { cycle: Cycle }) {
+  const [action, setAction] = useState<'retry' | 'regress'>()
+  const [build, setBuild] = useState('')
+  const [agreed, consent] = useState(false)
+  const { status } = cycle
+  const validBuild = action === 'retry' || (!!build.trim() && !cycle.runs.some(r => r.build === build.trim()))
+  const writes = cycle.cases.some(c => c.steps.some(s => s.method !== 'GET'))
+  function choose(next?: typeof action) {
+    setAction(next)
+    consent(false)
+    setBuild('')
+  }
+  return <>
+    {(active(status) || status === 'waiting_fix') &&
+      <button onClick={() => void send({ action: 'pause' })} disabled={disabled}>暂停</button>}
+    {status === 'paused' &&
+      <button onClick={() => void send({ action: 'resume' })} disabled={disabled}>恢复执行</button>}
+    {status === 'blocked' &&
+      <button disabled={disabled} onClick={() => choose('retry')}>重试当前构建</button>}
+    {['waiting_fix', 'awaiting_signoff', 'blocked'].includes(status) &&
+      <button disabled={disabled} onClick={() => choose('regress')}>新构建回归</button>}
+    {action && <fieldset className="cyConfirm" disabled={disabled}>
+      {action === 'regress' && <label>新构建标识
+        <input value={build} maxLength={120} placeholder={'需与当前构建 ' + cycle.build + ' 不同'}
+          onChange={e => { setBuild(e.target.value); consent(false) }} />
+      </label>}
+      {action === 'regress' && !!build.trim() && !validBuild && <p className="cyWarn">该构建已有运行记录，请使用新构建。</p>}
+      <p>目标 {cycle.environment} · {cycle.origin} · {cycle.cases.length} 条用例。请先核对测试范围。</p>
+      {writes && <p className="cyWarn">本次将再次提交写入请求。请先检查上次的执行结果和测试数据。</p>}
+      {cycle.parallel_review && <p>已启用并行评审，外部模型调用可能计费。</p>}
+      <label className="cyCheck"><input type="checkbox" checked={agreed} disabled={!validBuild}
+        onChange={e => consent(e.target.checked)} />我确认在该环境重新执行已授权的接口步骤</label>
+      <div className="cyLine">
+        <button className="primary" disabled={!agreed || !validBuild} onClick={async () => {
+          if (await send(action === 'retry' ? { action } : { action, build: build.trim() })) choose()
+        }}>{action === 'retry' ? '确认重试' : '开始回归'}</button>
+        <button onClick={() => choose()}>取消</button>
+      </div>
+    </fieldset>}
+  </>
+}
+
+function RunSummary({ run, total }: { run: Run; total: number }) {
+  const report = run.report
+  const size = report?.total ?? total
+  return <>
+    <div className="cyStats">
+      <strong>{report ? '共 ' + size + ' 条' : '已返回 ' + run.results.length + ' / ' + size}</strong>
+      {(['passed', 'failed', 'unverified'] as const).map(s =>
+        <span key={s} data-state={s}>{resultLabels[s]} <b>{report?.[s] ?? run.results.filter(r => r.status === s).length}</b></span>)}
+    </div>
+    {run.reason && <p className="cyHint">{run.reason}</p>}
+    {run.error && <p className="cyWarn">{run.error}</p>}
+  </>
+}
+
+function Results({ cycle, run, focus }: { cycle: Cycle; run: Run; focus: string }) {
+  const rows = focus ? run.results.slice().sort((a, b) => Number(b.case_id === focus) - Number(a.case_id === focus)) : run.results
+  return <>
+    {!rows.length && <p className="cyEmpty">{run.finished_at ? '本轮未取得用例执行证据。' : '正在等待执行器返回首条用例的证据。'}</p>}
+    {rows.map(row => {
+      const item = cycle.cases.find(c => c.case_id === row.case_id)
+      return <details key={row.case_id} className="cyFold" open={focus === row.case_id}>
+        <summary><span className="cyBadge" data-state={row.status}>{resultLabels[row.status]}</span>
+          {item?.number} {item?.content.title ?? row.case_id}
+          <small>{run.priority.includes(row.case_id) ? '优先回归 · ' : ''}{row.duration_ms} ms</small>
+        </summary>
+        <p>{row.summary}</p>
+        {row.status === 'unverified' && <p className="cyHint">证据不足，请核对环境和构建后再验证。</p>}
+        {row.steps.map(step => <div key={step.index} className="cyEvidence">
+          <div className="cyLine">
+            <strong>步骤 {step.index}</strong><code>{step.method} {step.path}</code>
+            <small className="cyPush">{step.duration_ms} ms</small>
+            <span className="cyBadge" data-state={step.status}>{resultLabels[step.status]}</span>
+          </div>
+          <dl><dt>预期</dt><dd>{textOf(step.expected)}</dd><dt>实际</dt><dd>{textOf(step.actual)}</dd></dl>
+        </div>)}
+      </details>
+    })}
+    {!!run.notes.length && <details className="cyFold"><summary>并行评审意见 · 仅供参考</summary>
+      {run.notes.map((note, i) => <p key={i}>{note}</p>)}
+    </details>}
+  </>
+}
+
+function Plan({ cycle }: { cycle: Cycle }) {
+  return <>
+    <div className="cyOverview">
+      <strong>{cycle.environment} · {cycle.origin}</strong>
+      <p>{cycle.build_path ? '构建检查 ' + cycle.build_path + ' · ' + cycle.build_field : '构建标识由人工指定'}</p>
+      <p>{cycle.allow_writes ? '已授权计划中的写入步骤' : '只允许 GET 请求'} · {cycle.parallel_review ? '已授权并行评审' : '未启用并行评审'}</p>
+    </div>
+    {cycle.cases.map(item => <details className="cyFold" key={item.case_id}>
+      <summary>{item.number} {item.content.title} <small>需求 v{item.design_revision} · 用例 v{item.revision} · {item.steps.length} 个接口步骤</small></summary>
+      <h3>需求与测试点</h3>
+      <p>{item.requirement}</p><p>{item.point}</p>
+      {item.content.precondition && <p>前置条件 · {item.content.precondition}</p>}
+      <ol>{item.content.steps.map((step, i) => <li key={i}>{step.action} → {step.expected}</li>)}</ol>
+      <h3>已授权的执行步骤</h3>
+      {item.steps.map((step, i) => <div className="cyEvidence" key={i}>
+        <code>{i + 1}. {step.method} {step.path}</code>
+        {step.body && <pre>{JSON.stringify(step.body, null, 2)}</pre>}
+        <p>期望 HTTP {step.status} {step.field && ' · ' + step.field + ' = ' + textOf(step.expected)}</p>
+      </div>)}
+    </details>)}
+  </>
+}
+
+function Issues({ cycle, evidence, ...controls }: Controls & {
+  cycle: Cycle; evidence: (runId: string, caseId: string) => void
+}) {
+  if (!cycle.issues.length) return <p className="cyEmpty">本周期尚无缺陷。未验证的用例需补充证据。</p>
+  return <>
+    <p className="cyHint">缺陷保存在本机。标记修复后，需在新构建中验证原失败步骤才能关闭。</p>
+    {cycle.issues.map(issue => <section className="cyIssue" key={issue.id}>
+      <div className="cyLine">
+        <strong>{issue.id} · {issue.title}</strong>
+        <span className="cyBadge" data-state={issue.state}>{issueLabels[issue.state]}</span>
+      </div>
+      <small>{cycle.cases.find(c => c.case_id === issue.case_id)?.number || issue.case_id} · 步骤 {issue.step} · {issue.owner || '未分配'}</small>
+      {['awaiting_issue', 'waiting_fix', 'blocked'].includes(cycle.status) && !['fixed', 'closed'].includes(issue.state)
+        && <IssueControls key={issue.state + issue.owner} issue={issue} {...controls} />}
+      <details className="cyFold">
+        <summary>跟踪记录 · {issue.history.length}</summary>
+        <ul className="cyTimeline">{issue.history.slice().reverse().map((item, i) =>
+          <li key={i}><small>{time(item.at)} · {item.build}</small><div>{item.text}</div>
+            {cycle.runs.some(r => r.id === item.run_id && r.results.some(result => result.case_id === issue.case_id)) &&
+              <button className="cyLink" onClick={() => evidence(item.run_id, issue.case_id)}>查看执行证据</button>}
+          </li>)}</ul>
+      </details>
+    </section>)}
+  </>
+}
+
+function IssueControls({ issue, send, disabled }: Controls & { issue: Issue }) {
+  const [owner, setOwner] = useState(issue.owner)
+  const [note, setNote] = useState('')
+  async function submit(action: 'file' | 'assign' | 'fixed') {
+    if (await send({ action, issue_id: issue.id, owner: owner.trim() || undefined, note: note.trim() || undefined })) setNote('')
+  }
+  return <fieldset className="cyLine cyIssueForm" disabled={disabled}>
+    <input value={owner} maxLength={80} aria-label={issue.id + ' 负责人'} onChange={e => setOwner(e.target.value)} placeholder="负责人" />
+    <input value={note} maxLength={1000} aria-label={issue.id + ' 跟踪说明'} onChange={e => setNote(e.target.value)} placeholder="跟踪说明或修复依据" />
+    {issue.state === 'pending'
+      ? <button onClick={() => void submit('file')}>创建本地缺陷</button>
+      : <>
+        <button onClick={() => void submit('assign')} disabled={!owner.trim()}>分配负责人</button>
+        <button onClick={() => void submit('fixed')}>标记已修复</button>
+      </>}
+  </fieldset>
+}
+
+function ReportView({ cycle, run, latest, path, ...controls }: Controls & {
+  cycle: Cycle; run: Run; latest: boolean; path: string
+}) {
+  const [error, warn] = useState('')
+  const [saving, save] = useState(false)
+  const report = run.report
+  const signature = cycle.signature
+  if (!report) return <p className="cyEmpty">本次运行尚未生成报告，暂不能准出。</p>
+  const signed = signature && signature.run_id === run.id && signature.report_id === report.id && signature.build === run.build
+  const decision = cycle.history.findLast(entry => entry.report_id === report.id && entry.run_id === run.id)
+  const allowed = latest && cycle.status === 'awaiting_signoff' && !cycle.stale_reason && cycle.build === run.build && report.eligible && !signature
+
+  async function download() {
+    save(true)
+    warn('')
+    try {
+      const res = await readOutput(path + '/report?run_id=' + encodeURIComponent(run.id), new AbortController().signal)
+      const link = document.createElement('a')
+      link.download = 'nasus-' + runLabels[run.kind] + '-' + run.id.slice(0, 12) + '.md'
+      link.href = URL.createObjectURL(await res.blob())
+      link.click()
+      setTimeout(() => URL.revokeObjectURL(link.href), 30000)
+    } catch { warn('报告下载失败，请刷新后重试。') }
+    finally { save(false) }
+  }
+
+  return <>
+    <div className="cyLine cyReportHead">
+      <strong>{signed ? '人工准出已签署' : decision ? '本报告已退回补测' : !latest ? '历史报告'
+        : cycle.status === 'stale' ? '版本已变化，报告仅供回看' : report.eligible ? '本次运行满足客观检查条件' : '本次运行存在阻塞项'}</strong>
+      <button className="cyPush cyLink" onClick={() => void download()} disabled={saving}>
+        <i aria-hidden="true">download</i>下载 Markdown 报告</button>
+    </div>
+    {error && <p role="alert" className="cyWarn">{error}</p>}
+    {report.blockers.map((reason, i) => <p className="cyWarn" key={i}>{reason}</p>)}
+    {!signed && decision && <p className="cyHint">{time(decision.at)} · {decision.text}</p>}
+    {signed && <div className="cyOverview">
+      <strong>{signature.name} · 构建 {signature.build} · {time(signature.at)}</strong><p>{signature.note}</p>
+    </div>}
+    <div className="cyReport taskMarkdown">
+      <Suspense fallback={<pre>{report.markdown}</pre>}><MarkdownRenderer content={report.markdown} /></Suspense>
+    </div>
+    {allowed && <Approval report={report} build={run.build} {...controls} />}
+  </>
+}
+
+function Approval({ report, build, send, disabled }: Controls & { report: Report; build: string }) {
+  const [name, identify] = useState('')
+  const [note, explain] = useState('')
+  const [confirmed, confirm] = useState(false)
+  return <fieldset className="cyConfirm" disabled={disabled}>
+    <legend>人工准出 · 构建 {build}</legend>
+    <p>本次决定仅适用于报告 {report.id}。</p>
+    <label>签署人<input value={name} maxLength={80} onChange={e => { identify(e.target.value); confirm(false) }}
+      placeholder="准出时必填" /></label>
+    <label>签署理由或退回补测要求<textarea value={note} maxLength={1000} rows={3}
+      placeholder="请说明已核对的证据、遗留风险或需要补测的范围"
+      onChange={e => { explain(e.target.value); confirm(false) }} /></label>
+    <label className="cyCheck"><input type="checkbox" checked={confirmed} disabled={!report.eligible || !name.trim() || !note.trim()}
+      onChange={e => confirm(e.target.checked)} />我已核对该构建和报告，确认准出</label>
+    <div className="cyLine">
+      <button className="primary" disabled={!confirmed || !report.eligible || !name.trim() || !note.trim()}
+        onClick={() => void send({ action: 'sign', name: name.trim(), note: note.trim(), report_id: report.id })}>签署准出</button>
+      <button disabled={!note.trim()} onClick={() => void send({ action: 'return', note: note.trim(), report_id: report.id })}>退回补测</button>
+    </div>
+  </fieldset>
+}

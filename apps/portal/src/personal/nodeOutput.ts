@@ -14,7 +14,13 @@ export type OutputEvent = {
   detail: string
 }
 
+export const cycleRoles = {
+  cycle: '测试周期', executor: '用例执行', triage: '失败归因', defects: '缺陷跟踪',
+  report: '测试报告', gate: '准出评估', release: '人工准出',
+}
+
 type Subscription = {
+  source?: 'tasks' | 'cycles'
   id: string; active: boolean; watch?: boolean; after: number; signal: AbortSignal
   read: (path: string, signal: AbortSignal) => Promise<Response>
   receive: (rows: OutputEvent[]) => void
@@ -70,8 +76,8 @@ function delay(ms: number, signal: AbortSignal) {
 
 // A single reader owns the cursor. Gaps are normal because seq is shared
 // across tasks. Reconnects and pagination never issue a task command.
-export async function followOutput({ id, active, watch = false, after, signal, read, receive, status }: Subscription) {
-  const path = 'tasks/' + encodeURIComponent(id) + '/output'
+export async function followOutput({ id, source = 'tasks', active, watch = false, after, signal, read, receive, status }: Subscription) {
+  const path = source + '/' + encodeURIComponent(id) + '/output'
   let polling = !active && !watch
   let retry = 500
   function accept(rows: OutputEvent[]) {

@@ -1,0 +1,273 @@
+"""Versioned project test cycles. All mutations take place under BEGIN IMMEDIATE."""
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import datetime, timezone
+from typing import Literal
+
+from pydantic import Field, field_validator
+
+from . import cycle_events, cycle_quality, cycle_runner
+from .agent_cases import EFFECTIVE_CASES
+from .design import Contract
+from .storage import Conflict, encode, new_id, one
+
+SCHEMA = """
+BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS test_cycles (
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id),
+    revision INTEGER NOT NULL, status TEXT NOT NULL, data TEXT NOT NULL,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL, next_check REAL
+);
+CREATE INDEX IF NOT EXISTS project_cycles ON test_cycles(project_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS pending_cycles ON test_cycles(status, next_check);
+CREATE TABLE IF NOT EXISTS cycle_receipts (
+    key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, cycle_id TEXT NOT NULL REFERENCES test_cycles(id)
+);
+""" + cycle_events.SCHEMA + """
+PRAGMA user_version=9;
+COMMIT;
+"""
+
+
+class Binding(Contract):
+    case_id: str = Field(min_length=1, max_length=100)
+    revision: int = Field(ge=1)
+    design_revision: int = Field(ge=1)
+    steps: list[cycle_runner.Step] = Field(min_length=1, max_length=12)
+
+
+class Start(Contract):
+    title: str = Field(min_length=1, max_length=120)
+    environment: str = Field(min_length=1, max_length=80)
+    build: str = Field(min_length=1, max_length=120)
+    origin: str = Field(max_length=500)
+    build_path: str = Field(default="", max_length=500)
+    build_field: str = Field(default="build", max_length=120)
+    auto_regress: bool
+    auto_bug: bool
+    allow_writes: bool
+    parallel_review: bool
+    authorized: bool
+    cases: list[Binding] = Field(min_length=1, max_length=50)
+
+    @field_validator("title", "environment", "build")
+    @classmethod
+    def non_empty(cls, value):
+        if not value.strip():
+            raise ValueError("请填写周期名称、环境和构建。")
+        return value.strip()
+
+
+class Action(Contract):
+    revision: int = Field(ge=1)
+    action: Literal["pause", "resume", "retry", "regress", "file", "assign", "fixed",
+                    "sign", "return", "supplement"]
+    issue_id: str = Field(default="", max_length=100)
+    owner: str = Field(default="", max_length=80)
+    name: str = Field(default="", max_length=80)
+    note: str = Field(default="", max_length=1000)
+    build: str = Field(default="", max_length=120)
+    report_id: str = Field(default="", max_length=100)
+    cases: list[Binding] = Field(default_factory=list, max_length=50)
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def fingerprint(project, identifier, command):
+    payload = json.dumps([project, identifier, command.model_dump()], sort_keys=True, allow_nan=False)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def replay(db, key, digest):
+    row = db.execute("SELECT * FROM cycle_receipts WHERE key=?", (key,)).fetchone()
+    if row and row["fingerprint"] != digest:
+        raise Conflict("请求标识已用于其他操作，请刷新。")
+    return row["cycle_id"] if row else None
+
+
+def get(db, project, identifier):
+    return json.loads(one(db, "SELECT data FROM test_cycles WHERE project_id=? AND id=?",
+                          project, identifier)[0])
+
+
+def summaries(db, project):
+    return [dict(row) for row in db.execute("""
+        SELECT id,project_id,status,revision,created_at,updated_at,
+               json_extract(data,'$.title') AS title, json_extract(data,'$.environment') AS environment,
+               json_extract(data,'$.build') AS build
+        FROM test_cycles WHERE project_id=? ORDER BY updated_at DESC, rowid DESC""", (project,))]
+
+
+def save(db, cycle, *, bump=True):
+    cycle["revision"] += int(bump)
+    cycle["updated_at"] = now()
+    watch = cycle["status"] == "waiting_fix" and cycle["auto_regress"]
+    db.execute("""INSERT INTO test_cycles VALUES(?,?,?,?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET revision=excluded.revision, status=excluded.status,
+        updated_at=excluded.updated_at, data=excluded.data,
+        next_check=CASE WHEN excluded.next_check IS NULL THEN NULL ELSE coalesce(next_check,0) END""",
+        (cycle["id"], cycle["project_id"], cycle["revision"], cycle["status"], encode(cycle),
+         cycle["created_at"], cycle["updated_at"], 0 if watch else None))
+
+
+def candidates(db, project, ids=None):
+    query = """SELECT c.id AS case_id,c.number,d.id AS design_id,d.revision AS design_revision,
+        d.requirement,p.title AS point,r.revision,r.content""" + EFFECTIVE_CASES + " AND r.confirmed=1"
+    if ids:
+        query += " AND c.id IN (" + ",".join("?" for _ in ids) + ")"
+    for row in db.execute(query + " ORDER BY d.updated_at DESC,c.rowid", (project, *(ids or []))):
+        yield {**dict(row), "content": json.loads(row["content"]),
+               "number": row["number"] or "TC-" + row["case_id"][:12]}
+
+
+def stale(db, cycle):
+    if cycle["signature"]:
+        return ""
+    expected = {case["case_id"]: case for case in cycle["cases"]}
+    current = list(candidates(db, cycle["project_id"], expected))
+    if len(current) != len(expected) or any(
+            any(expected[c["case_id"]][k] != v for k, v in c.items()) for c in current):
+        return "已确认用例或需求版本发生变化。请核对最新内容并新建测试周期。"
+    return ""
+
+
+def detail(db, project, identifier):
+    cycle = get(db, project, identifier)
+    reason = stale(db, cycle)
+    if reason and cycle["status"] not in ("queued", "running"):
+        cycle.update(status="stale", stale_reason=reason)
+    return {k: v for k, v in cycle.items() if not k.startswith("_")}
+
+
+def bind(db, cycle, items):
+    cases = cycle["cases"]
+    ids = [item.case_id for item in items]
+    if len(cases) + len(ids) > 50 or len(set(ids + [c["case_id"] for c in cases])) != len(cases) + len(ids):
+        raise Conflict("每个周期最多选择 50 条不同用例。")
+    if not items:
+        return
+    available = {c["case_id"]: c for c in candidates(db, cycle["project_id"], ids)}
+    for item in items:
+        c = available.get(item.case_id)
+        if not c or (item.revision, item.design_revision) != (c["revision"], c["design_revision"]):
+            raise Conflict("只能执行当前项目中已确认且版本匹配的用例，请刷新。")
+        if not cycle["allow_writes"] and any(step.method != "GET" for step in item.steps):
+            raise Conflict("周期未授权写操作，仅允许 GET。")
+        cases.append({**c, "steps": [step.model_dump() for step in item.steps]})
+
+
+def record(cycle, text, **refs):
+    cycle["history"].append(dict(at=now(), text=text, **refs))
+
+
+def queue(cycle, kind, build, reason):
+    priority = {i["case_id"] for i in cycle["issues"] if i["state"] != "closed"}
+    if cycle["runs"]:
+        priority.update(r["case_id"] for r in cycle["runs"][-1]["results"] if r["status"] == "failed")
+    run = dict(id=new_id(), kind=kind, build=build, reason=reason, started_at="", finished_at="",
+               results=[], error="", notes=[], report=None, priority=sorted(priority),
+               case_ids=[case["case_id"] for case in cycle["cases"]])
+    cycle["runs"].append(run)
+    cycle.update(status="queued", build=build, watch_message="")
+    record(cycle, reason + " · " + build, run_id=run["id"])
+
+
+def new(db, project, command):
+    one(db, "SELECT id FROM projects WHERE id=?", project)
+    if not command.authorized:
+        raise Conflict("请先核对执行范围并授权测试。")
+    if command.auto_regress and not command.build_path:
+        raise Conflict("自动回归需要提供构建查询路径。")
+    try:
+        origin = cycle_runner.validate_origin(command.origin)
+        if command.build_path:
+            cycle_runner.validate_path(command.build_path)
+            cycle_runner.validate_field(command.build_field)
+            if not command.build_field:
+                raise ValueError
+    except ValueError:
+        raise Conflict("请核对测试环境地址、构建查询路径和版本字段。") from None
+    model_id = None
+    if command.parallel_review:
+        model_id = one(db, """SELECT coalesce(analyst,(SELECT id FROM models WHERE active=1))
+                              FROM agent_settings""")[0]
+        if not model_id:
+            raise Conflict("启用并行复核需要配置分析模型。也可以关闭复核，直接执行。")
+    cycle = command.model_dump(exclude={"cases", "origin"})
+    cycle.update(id=new_id(), project_id=project, revision=0, created_at=now(), origin=origin,
+                 issues=[], runs=[], cases=[], signature=None, history=[], stale_reason="", _model=model_id)
+    bind(db, cycle, command.cases)
+    queue(cycle, "initial", command.build, "已授权初测")
+    return cycle
+
+
+def outcome(cycle):
+    report = cycle["runs"][-1]["report"]
+    if cycle["stale_reason"]:
+        return "stale"
+    if report["eligible"]:
+        return "awaiting_signoff"
+    if any(i["state"] == "pending" for i in cycle["issues"]):
+        return "awaiting_issue"
+    if cycle["runs"][-1]["error"] or report["unverified"]:
+        return "blocked"
+    return "waiting_fix"
+
+
+def check_action(db, cycle, command):
+    state = cycle["status"]
+    if cycle["revision"] != command.revision or cycle["signature"]:
+        raise Conflict("周期已变更或已准出，请刷新后查看。")
+    if command.action != "pause" and (reason := stale(db, cycle)):
+        raise Conflict(reason)
+    if command.action in ("sign", "return"):
+        run = cycle["runs"][-1]
+        if (state != "awaiting_signoff" or not run["report"] or not run["report"]["eligible"]
+                or command.report_id != run["report"]["id"] or not command.note.strip()
+                or not cycle_quality.make_report(cycle, run)["eligible"]):
+            raise Conflict("请核对当前可准出报告并填写决定说明。")
+        if command.action == "sign" and not command.name.strip():
+            raise Conflict("请填写准出人。")
+
+
+def act(db, cycle, command):
+    check_action(db, cycle, command)
+    kind, note, state = command.action, command.note.strip(), cycle["status"]
+    run = cycle["runs"][-1]
+    if kind == "pause" and state in ("queued", "running", "waiting_fix"):
+        cycle.update(status="paused", _paused_from=state)
+        record(cycle, "已暂停，已发出的请求会保留结果")
+    elif kind == "resume" and state == "paused":
+        previous = cycle.pop("_paused_from")
+        cycle["status"] = "queued" if previous == "running" else previous
+        record(cycle, "已恢复")
+    elif kind == "retry" and state == "blocked":
+        queue(cycle, "retry", cycle["build"], note or "人工确认重新执行")
+    elif kind == "regress" and state in ("waiting_fix", "awaiting_signoff", "blocked"):
+        build = command.build.strip()
+        if not build or any(r["build"] == build for r in cycle["runs"]):
+            raise Conflict("请填写未经本周期测试的新构建。")
+        queue(cycle, "regression", build, note or "人工发起新构建回归")
+    elif kind in ("file", "assign", "fixed") and state in ("awaiting_issue", "waiting_fix", "blocked"):
+        cycle_quality.issue_action(cycle, command.model_dump(), now())
+        cycle["status"] = outcome(cycle)
+        issue = next(i for i in cycle["issues"] if i["id"] == command.issue_id)
+        record(cycle, issue["id"] + " · " + issue["history"][-1]["text"], run_id=run["id"])
+    elif kind in ("sign", "return"):
+        refs = dict(run_id=run["id"], report_id=command.report_id)
+        if kind == "sign":
+            cycle["signature"] = dict(**refs, at=now(), build=run["build"], name=command.name.strip(), note=note)
+            cycle["status"] = "released"
+            record(cycle, "人工准出 · " + command.name.strip(), **refs)
+        else:
+            cycle["status"] = "returned"
+            record(cycle, "退回补测 · " + note, **refs)
+    elif kind == "supplement" and state == "returned" and note:
+        bind(db, cycle, command.cases)
+        queue(cycle, "supplement", cycle["build"], "补测 · " + note)
+    else:
+        raise Conflict("当前周期状态不支持此操作，请刷新并核对操作说明。")

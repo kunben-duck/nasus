@@ -1,0 +1,179 @@
+"""Desktop test scheduler. One owner per workspace, no network within a DB transaction."""
+from __future__ import annotations
+
+import json
+import logging
+import time
+from threading import Event, Thread
+
+from . import cycle_events, cycle_execution, cycle_quality, cycle_runner, cycle_store as store
+from .storage import Conflict, new_id
+
+LOG = logging.getLogger(__name__)
+WATCH_SECONDS = 30
+
+
+def check_build(cycle):
+    if cycle["build_path"]:
+        actual = cycle_runner.read_build(cycle["origin"], cycle["build_path"], cycle["build_field"])
+        if actual != cycle["build"]:
+            raise Conflict("环境构建与本轮授权版本不一致，不能沿用本轮结论。请核对构建或发起新构建回归。")
+
+
+def _interrupt(db, cycle, message):
+    run = cycle["runs"][-1]
+    run.update(error=message, finished_at=store.now())
+    run["report"] = cycle_quality.make_report(cycle, run)
+    cycle.update(status="blocked", _active=False)
+    store.record(cycle, message, run_id=run["id"])
+    cycle_events.finish_open(db, cycle["id"], run["id"], "activity.unknown", message)
+    store.save(db, cycle)
+
+
+def recover(db):
+    # A paused worker can still have a request in flight. Never replay it on startup.
+    for row in db.execute("""SELECT data FROM test_cycles
+                             WHERE status='running' OR (status='paused' AND json_extract(data,'$._active'))""").fetchall():
+        _interrupt(db, json.loads(row[0]), "上次运行中断，部分请求结果未知。请先核实写入和计费情况，再手动重试。")
+
+
+def _manual_event(db, cycle, action):
+    run = cycle["runs"][-1]
+    if not run.get("started_at"):
+        return
+    if action in ("sign", "return"):
+        node_id, role, label = run["gate_id"], "gate", "人工准出"
+    elif action in ("file", "assign", "fixed"):
+        node_id, role, label = new_id(), "defects", "缺陷跟踪"
+    else:
+        node_id, role, label = new_id(), "controller", "调度操作"
+    text = cycle["history"][-1]["text"]
+    cycle_execution.event(db, cycle, node_id, role, label, "activity.started", "已收到人工操作")
+    if action == "sign":
+        cycle_execution.event(db, cycle, node_id, role, label, "release.signed", text)
+    if action in ("file", "assign", "fixed"):
+        cycle_execution.event(db, cycle, node_id, role, label, "issue.updated", text)
+    cycle_execution.event(db, cycle, node_id, role, label, "activity.completed", text)
+
+
+class CycleService:
+    def __init__(self, workspace):
+        self.ws = workspace
+        self.stop = Event()
+        self.wake = Event()
+        self.worker = Thread(target=self._loop, name="personal-cycles", daemon=True)
+        self.watcher = Thread(target=self._watch, name="personal-builds", daemon=True)
+
+    def start(self):
+        with self.ws.transaction(write=True) as db:
+            recover(db)
+        self.worker.start()
+        self.watcher.start()
+
+    def close(self):
+        self.stop.set()
+        self.wake.set()
+        for thread in (self.worker, self.watcher):
+            thread.join(timeout=2)
+
+    def dispatch(self, project, command, key, identifier=None):
+        digest = store.fingerprint(project, identifier, command)
+        if identifier and command.action == "sign":
+            with self.ws.transaction() as db:
+                if prior := store.replay(db, key, digest):
+                    return {"id": prior}
+                cycle = store.get(db, project, identifier)
+                store.check_action(db, cycle, command)
+            check_build(cycle)
+        with self.ws.transaction(write=True) as db:
+            if prior := store.replay(db, key, digest):
+                return {"id": prior}
+            if identifier:
+                cycle = store.get(db, project, identifier)
+                store.act(db, cycle, command)
+                if command.action == "resume" and cycle.get("_active"):
+                    cycle["status"] = "running"
+                _manual_event(db, cycle, command.action)
+            else:
+                cycle = store.new(db, project, command)
+            store.save(db, cycle)
+            db.execute("INSERT INTO cycle_receipts VALUES(?,?,?)", (key, digest, cycle["id"]))
+        self.wake.set()
+        return {"id": cycle["id"]}
+
+    def _loop(self):
+        while not self.stop.is_set():
+            try:
+                if self.run_next():
+                    continue
+            except Exception:
+                LOG.exception("Cycle scheduler failed")
+            self.wake.wait(2)
+            self.wake.clear()
+
+    def _watch(self):
+        while not self.stop.is_set():
+            try:
+                if self.poll_next():
+                    continue
+            except Exception:
+                LOG.exception("Cycle build check failed")
+            self.stop.wait(2)
+
+    def poll_next(self):
+        with self.ws.transaction() as db:
+            row = db.execute("""SELECT data FROM test_cycles WHERE status='waiting_fix' AND next_check<=?
+                                ORDER BY next_check LIMIT 1""", (time.time(),)).fetchone()
+            if not row:
+                return False
+            snapshot = json.loads(row[0])
+            reason = store.stale(db, snapshot)
+        build, message = "", ""
+        if not reason:
+            try:
+                build = cycle_runner.read_build(snapshot["origin"], snapshot["build_path"], snapshot["build_field"])
+                message = "等待新构建 · 当前 " + build
+            except Conflict as exc:
+                message = str(exc)
+        with self.ws.transaction(write=True) as db:
+            cycle = store.get(db, snapshot["project_id"], snapshot["id"])
+            if cycle["revision"] != snapshot["revision"] or self.stop.is_set():
+                return True
+            if reason or (reason := store.stale(db, cycle)):
+                cycle.update(status="stale", stale_reason=reason)
+                store.record(cycle, reason)
+                store.save(db, cycle)
+            elif build and not any(r["build"] == build for r in cycle["runs"]):
+                store.queue(cycle, "regression", build, "检测到新构建，自动回归")
+                store.save(db, cycle)
+                self.wake.set()
+            else:
+                if message != cycle["watch_message"]:
+                    cycle["watch_message"] = message
+                    store.save(db, cycle, bump=False)
+                db.execute("UPDATE test_cycles SET next_check=? WHERE id=?",
+                           (time.time() + WATCH_SECONDS, cycle["id"]))
+        return True
+
+    def run_next(self):
+        with self.ws.transaction(write=True) as db:
+            row = db.execute("""SELECT data FROM test_cycles WHERE status='queued'
+                                ORDER BY updated_at,rowid LIMIT 1""").fetchone()
+            if not row:
+                return False
+            cycle = json.loads(row[0])
+            run = cycle["runs"][-1]
+            cycle.update(status="running", _active=True, stale_reason=store.stale(db, cycle))
+            run["started_at"] = run["started_at"] or store.now()
+            cycle_execution.event(db, cycle, run["id"], "controller", "nasus", "activity.started",
+                                  "开始执行 · " + run["build"])
+            store.save(db, cycle)
+        try:
+            cycle_execution.execute(self, cycle, check_build)
+        except Exception:
+            LOG.exception("Cycle interrupted")
+            with self.ws.transaction(write=True) as db:
+                current = store.get(db, cycle["project_id"], cycle["id"])
+                if current.get("_active") and current["runs"][-1]["id"] == run["id"]:
+                    _interrupt(db, current, "执行中断，部分结果未知。请核实已发出的请求后再重试。")
+        return True

@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
-import type { OutputEvent } from './nodeOutput'
+import { cycleRoles, type OutputEvent } from './nodeOutput'
 import './dependency-graph.css'
 
 type Props = { events: OutputEvent[]; replay: boolean; onSelect: (activityId: string) => void }
@@ -10,7 +10,7 @@ type Activity = {
 }
 type Link = { from: Activity; to: Activity; dependency: boolean }
 const names: Record<string, string> = {
-  controller: '主控', analyst: '分析员', generator: '用例生成', tool: '工具', task: '任务',
+  ...cycleRoles, controller: '主控', analyst: '分析员', generator: '用例生成', tool: '工具', task: '任务',
   script: '脚本开发', reviewer: '复核', browser: '浏览器',
 }
 const states: Record<string, string> = {
@@ -71,10 +71,12 @@ function layout(events: OutputEvent[]) {
     if (e.kind === 'case.updated' || e.kind === 'script.updated') {
       const key = metadata(e.detail).id
       n.products.add(e.kind + '/' + (typeof key === 'string' && key || e.item_id || e.seq))
-    } else if (e.kind === 'artifact.updated') n.notices++
+    } else if (['artifact.updated', 'issue.updated', 'report.created'].includes(e.kind)) n.notices++
     else if (e.kind === 'browser.frame') n.frames++
     if (e.kind === 'output.delta') n.action = '正在生成正文'
-    else if (e.text && !(status === '已完成' && n.action)) n.action = e.text
+    else if (e.text && !(status === '已完成' && n.action && ['已完成', '本轮已完成', '已归档本轮报告'].includes(e.text))) {
+      n.action = e.text
+    }
   }
   const nodes = [...byId.values()]
   const links: Link[] = []
@@ -112,7 +114,9 @@ function layout(events: OutputEvent[]) {
       n.layer = 0
     }
     const unmet = [...n.requires].filter(id => byId.get(id)?.status !== '已完成')
-    if (unmet.length && ['待开始', '进行中', '等待中'].includes(n.status)) {
+    // Failure triage and report generation can start after a failed test.
+    // A real start or wait signal takes precedence over inferred readiness.
+    if (unmet.length && n.status === '待开始') {
       n.status = '已阻塞'
       n.action = '等待 ' + unmet.map(id => byId.get(id)?.first.label ?? '前置记录').join('、')
     }

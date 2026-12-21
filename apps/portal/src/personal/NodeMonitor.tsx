@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import type { OutputEvent } from './nodeOutput'
+import { cycleRoles, type OutputEvent } from './nodeOutput'
+import { resultLabels, runLabels, type Run as CycleRun } from './cycles'
 import { BrowserPreview } from './BrowserPreview'
 import { CaseArtifacts } from './CaseArtifacts'
 import { DependencyGraph } from './DependencyGraph'
@@ -12,17 +13,23 @@ const artifacts: Record<string, View> = {
   'case.updated': 'cases', 'script.updated': 'scripts', 'browser.frame': 'browser', 'activity.dependencies': 'graph',
 }
 
-type Props = { events: OutputEvent[]; canStart: boolean; connection: string; currentTurn: string; onClose: () => void }
+type Props = {
+  events: OutputEvent[]; canStart: boolean; connection: string; currentTurn: string; onClose: () => void
+  cycleRuns?: Pick<CycleRun, 'id' | 'kind' | 'build'>[]
+}
 type Run = { key: string; turn: number; attempt: number; events: OutputEvent[] }
-type Entry = Pick<OutputEvent, 'seq' | 'created_at' | 'kind' | 'text' | 'detail'> & { updates: number }
+type Entry = Pick<OutputEvent, 'seq' | 'created_at' | 'kind' | 'text' | 'detail'> & { updates: number; problem?: boolean }
 type Activity = { id: string; number: number; first: OutputEvent; entries: Entry[]; status: string }
 type Reading = { top: number; seen: number }
 const categories = ['全部', '正文', '工具', '产物', '异常']
+const executionCategories = ['全部', '执行', '正文', '工具', '产物', '异常']
 const statuses: Record<string, string> = {
   'activity.completed': '已完成', 'activity.failed': '失败', 'activity.stopped': '已停止',
   'activity.unknown': '结果未知', 'activity.waiting': '等待中', 'activity.started': '进行中', 'activity.blocked': '已阻塞', 'activity.pending': '待开始',
 }
 const names: Record<string, string> = {
+  'execution.step': '执行步骤', 'execution.result': '用例结果', 'issue.updated': '缺陷更新',
+  'report.created': '报告生成', 'release.signed': '人工准出',
   'activity.started': '开始', 'activity.completed': '结束', 'activity.failed': '失败',
   'activity.stopped': '已停止', 'activity.unknown': '结果未知', 'activity.waiting': '等待中',
   'tool.started': '调用工具', 'tool.completed': '工具结果', 'tool.failed': '工具失败',
@@ -31,6 +38,7 @@ const names: Record<string, string> = {
   'artifact.updated': '产物更新', 'output.delta': '生成中', 'output.completed': '正文',
 }
 const roles: Record<string, string> = {
+  ...cycleRoles,
   script: '脚本开发', reviewer: '结果复核', browser: '浏览器', controller: '主控', analyst: '分析员', generator: '用例生成', tool: '工具', task: '任务',
 }
 const format = new Intl.DateTimeFormat('zh-CN', { hour12: false, timeStyle: 'medium' })
@@ -42,11 +50,33 @@ function clock(raw: string) {
   return Number.isNaN(ms) ? raw : format.format(ms)
 }
 function category(kind: string) {
-  if (kind.endsWith('.failed') || kind.endsWith('.unknown') || kind === 'error') return '异常'
+  if (kind.endsWith('.failed') || kind.endsWith('.unknown') || kind === 'activity.blocked' || kind === 'error') return '异常'
+  if (kind.startsWith('execution.')) return '执行'
+  if (kind.startsWith('issue.') || kind.startsWith('report.') || kind.startsWith('release.')) return '产物'
   if (kind.startsWith('output.')) return '正文'
   if (kind.startsWith('tool.')) return '工具'
   if (kind.startsWith('artifact.') || (artifacts[kind] && kind !== 'activity.dependencies')) return '产物'
   return '进度'
+}
+
+function stepEvidence(detail: string) {
+  try {
+    const data = JSON.parse(detail)
+    const status: unknown = data.status
+    if ((status === 'failed' || status === 'passed' || status === 'unverified')
+      && Number.isSafeInteger(data.index) && Number.isFinite(data.duration_ms)
+      && [data.method, data.path, data.expected, data.actual].every(value => typeof value === 'string')) {
+      const rows = [
+        '步骤 ' + data.index + ' · ' + data.method + ' ' + data.path,
+        resultLabels[status] + ' · ' + data.duration_ms + ' ms',
+        '预期  ' + data.expected, '实际  ' + data.actual,
+      ]
+      return { detail: rows.join('\n'), problem: status !== 'passed' }
+    }
+  } catch {
+    // Keep other events readable when a historical record is incomplete.
+  }
+  return { detail: '本步骤没有完整的执行证据', problem: true }
 }
 
 // The stream has one increasing cursor per subscription. Group by actual attempts,
@@ -92,6 +122,7 @@ function activitiesAt(events: OutputEvent[], count: number) {
     if (!entry) {
       if (e.kind === 'output.completed' && !e.text && !e.detail) continue
       entry = { seq: e.seq, kind: e.kind, text: e.text, created_at: e.created_at, detail: e.detail, updates: 1 }
+      if (e.kind === 'execution.step') Object.assign(entry, stepEvidence(e.detail))
       node.entries.push(entry)
       if (e.kind === 'output.delta') items.set(e.item_id, entry)
     } else {
@@ -115,7 +146,8 @@ function OutputLog({ node, filter, history, memory, replay, show }: {
 }) {
   const box = useRef<HTMLDivElement>(null)
   const [seen, setSeen] = useState(() => history.get(memory)?.seen)
-  const rows = filter === '全部' ? node.entries : node.entries.filter(e => category(e.kind) === filter)
+  const rows = filter === '全部' ? node.entries : node.entries.filter(e =>
+    category(e.kind) === filter || (filter === '异常' && e.problem))
   const count = rows.reduce((sum, e) => sum + e.updates, 0)
   const before = seen === undefined ? 0 : Math.max(0, count - seen)
 
@@ -152,7 +184,7 @@ function OutputLog({ node, filter, history, memory, replay, show }: {
         else if (seen !== undefined && el.scrollTop > (history.get(memory)?.top ?? 0)) follow()
       }}>
       {!rows.length && <div className="nmEmpty">此分类暂无记录</div>}
-      {rows.map(row => <div className="nmEntry" data-type={category(row.kind)} key={row.seq}>
+      {rows.map(row => <div className="nmEntry" data-type={row.problem ? '异常' : category(row.kind)} key={row.seq}>
         <div className="nmCaption">
           <time dateTime={row.created_at}>{clock(row.created_at)}</time>
           <strong>{row.kind === 'output.delta' && node.status !== '进行中'
@@ -205,7 +237,8 @@ function NodeView({ events, count, replay, selected, show }: {
       <div className="nmNav" aria-label="任务节点">
         {list.map(n => {
           const side = panes.indexOf(n)
-          const last = n.entries.findLast(e => e.kind !== 'activity.completed')
+          const last = n.entries.findLast(e => e.kind !== 'activity.completed' ||
+            !['已完成', '本轮已完成', '已归档本轮报告'].includes(e.text))
           const parent = nodes.get(n.first.parent_activity_id ?? '')
           return <button type="button" key={n.id} data-side={side} aria-pressed={side !== -1}
             onClick={() => {
@@ -240,6 +273,7 @@ function NodeView({ events, count, replay, selected, show }: {
       </div>
       <div className="nmPanes" data-split={panes.length === 2}>
         {panes.map((node, index) => {
+          const tabs = node.first.role === 'executor' ? executionCategories : categories
           const filter = filters.get(node.id) ?? '全部'
           const parent = nodes.get(node.first.parent_activity_id ?? '')
           const memory = JSON.stringify([node.id, filter, replay])
@@ -255,7 +289,7 @@ function NodeView({ events, count, replay, selected, show }: {
               <NodeBadge node={node} />
             </div>
             <div className="nmFilters" role="group" aria-label="记录分类">
-              {categories.map(c => <button key={c} type="button" aria-pressed={filter === c}
+              {tabs.map(c => <button key={c} type="button" aria-pressed={filter === c}
                 onClick={() => setFilters(old => new Map(old).set(node.id, c))}>{c}</button>)}
             </div>
             <OutputLog show={show} key={memory} memory={memory} history={history} node={node} filter={filter} replay={replay} />
@@ -266,14 +300,15 @@ function NodeView({ events, count, replay, selected, show }: {
   </div>
 }
 
-function RunView({ run, latest, followLatest, freeze, canStart }: {
-  canStart: boolean
+function RunView({ run, latest, followLatest, freeze, canStart, cycle }: {
+  canStart: boolean; cycle?: { view: View; show: (view: View) => void }
   run: Run; latest: boolean; followLatest: () => void; freeze: () => void
 }) {
   const [position, setPosition] = useState<number>()
   const [playing, setPlaying] = useState(false)
   const [speed, setSpeed] = useState(1)
-  const [view, show] = useState<View>('output')
+  const [localView, setLocalView] = useState<View>('output')
+  const { view, show } = cycle ?? { view: localView, show: setLocalView }
   const [selected, select] = useState<string>()
   const events = run.events
   const total = events.length
@@ -312,7 +347,7 @@ function RunView({ run, latest, followLatest, freeze, canStart }: {
   }, [cursor, distance, hasNext, nextIsLast, playing, speed])
   return <>
     <div className="nmViews" role="group" aria-label="运行视图">
-      {(Object.keys(views) as View[]).map(key => <button type="button" key={key}
+      {(Object.keys(views) as View[]).filter(key => !cycle || key !== 'browser').map(key => <button type="button" key={key}
         aria-pressed={view === key} onClick={() => show(key)}>
         {views[key]}{counts[key] > 0 && <span>{counts[key]}</span>}
       </button>)}
@@ -322,7 +357,7 @@ function RunView({ run, latest, followLatest, freeze, canStart }: {
     {view === 'graph' && <DependencyGraph events={visible} replay={playback} onSelect={openNode} />}
     {(view === 'cases' || view === 'scripts') && <CaseArtifacts events={visible} mode={view}
       onMode={show} replay={playback} onSelect={openNode} />}
-    {view === 'browser' && <BrowserPreview events={visible} replay={playback}
+    {!cycle && view === 'browser' && <BrowserPreview events={visible} replay={playback}
       canStart={canStart && latest && !playback} onSelect={openNode} />}
     <div className="nmPlayback">
       <button type="button" className="nmPlay" disabled={total < 2} onClick={() => {
@@ -351,12 +386,21 @@ function RunView({ run, latest, followLatest, freeze, canStart }: {
   </>
 }
 
-export function NodeMonitor({ events, currentTurn, connection, onClose, canStart }: Props) {
+export function NodeMonitor({ events, currentTurn, connection, onClose, canStart, cycleRuns }: Props) {
   const dialog = useRef<HTMLDialogElement>(null)
   const runs = useMemo(() => runsOf(events), [events])
   const [picked, pick] = useState('')
-  const latest = runs.findLast(r => r.events[0].turn_id === currentTurn)
+  // A new build resets playback but keeps the operator's graph or artifact tab.
+  const [cycleView, setCycleView] = useState<View>('output')
+  // The first events of an automatic regression can arrive before the cycle summary refresh.
+  const latest = cycleRuns ? runs.at(-1) : runs.findLast(r => r.events[0].turn_id === currentTurn)
   const selected = runs.find(r => r.key === picked) ?? latest
+  function label(run: Run) {
+    const info = cycleRuns?.find(item => item.id === run.events[0].run_id)
+    if (info) return '第 ' + run.turn + ' 次 · ' + runLabels[info.kind] + ' · ' + info.build
+    if (cycleRuns) return '第 ' + run.turn + ' 次运行'
+    return '第 ' + run.turn + ' 轮 · 第 ' + run.attempt + ' 次运行'
+  }
   useLayoutEffect(() => {
     const el = dialog.current!
     el.showModal()
@@ -367,16 +411,20 @@ export function NodeMonitor({ events, currentTurn, connection, onClose, canStart
     <div className="nmHeading">
       <h2>节点实时输出</h2>
       <small role="status">{connection}</small>
-      <select aria-label="选择对话轮次和运行记录" value={picked} onChange={e => pick(e.target.value)}>
-        <option value="">当前轮 · 跟随最新运行</option>
+      <select aria-label={cycleRuns ? '选择构建和运行记录' : '选择对话轮次和运行记录'}
+        value={picked} onChange={e => pick(e.target.value)}>
+        <option value="">{cycleRuns ? '跟随最新' + (latest ? ' · ' + label(latest) : '') : '当前轮 · 跟随最新运行'}</option>
         {[...runs].reverse().map(r => <option value={r.key} key={r.key}>
-          第 {r.turn} 轮 · 第 {r.attempt} 次运行 · {clock(r.events[0].created_at)}
+          {label(r)} · {clock(r.events[0].created_at)}
         </option>)}
       </select>
       <button type="button" onClick={onClose} aria-label="关闭节点实时输出"><i aria-hidden="true">close</i>关闭</button>
     </div>
-    {selected ? <RunView key={selected.key} run={selected} canStart={canStart} latest={selected === latest && !picked}
+    {selected ? <RunView key={selected.key} run={selected} canStart={canStart}
+      cycle={cycleRuns && { view: cycleView, show: setCycleView }}
+      latest={selected === latest && !picked}
       freeze={() => pick(selected.key)} followLatest={() => pick('')} />
+      : cycleRuns ? <div className="nmEmpty">等待本周期的运行记录</div>
       : <div className="nmEmpty">当前轮暂无节点记录。{runs.length ? '可以切换查看以往运行。' : '历史任务可能只保留了执行步骤。'}</div>}
   </dialog>, document.body)
 }

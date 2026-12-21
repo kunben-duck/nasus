@@ -15,10 +15,11 @@ import './tasks.css'
 import './workspace.css'
 
 const ModelSettings = lazy(() => import('./ModelSettings').then(m => ({ default: m.ModelSettings })))
+const Cycles = lazy(() => import('./Cycles').then(m => ({ default: m.Cycles })))
 const CodePanel = lazy(() => import('./CodePanel').then(m => ({ default: m.CodePanel })))
 const FileImport = lazy(() => import('./FileImport').then(m => ({ default: m.FileImport })))
 const empty: Workspace = { projects: [], models: [], designs: [], tasks: [], generator_id: null }
-type Page = 'task' | 'requirements' | 'cases' | 'reports'
+type Page = 'task' | 'cycles' | 'requirements' | 'cases' | 'reports'
 type Destination = { resource?: Resource; comparison?: Comparison; prefill?: string }
 function workspacePath(project: string, page: Page) {
   return 'workspace/' + encodeURIComponent(project) + '/' + page
@@ -26,7 +27,7 @@ function workspacePath(project: string, page: Page) {
 function workspacePage(path: string) {
   const page = path.split('/')[2]
   return path.startsWith('workspace/') && (page === 'task' || page === 'requirements' ||
-    page === 'cases' || page === 'reports') ? page : undefined
+    page === 'cycles' || page === 'cases' || page === 'reports') ? page : undefined
 }
 function routeProject(path: string) {
   if (!path.startsWith('code/') && !workspacePage(path)) return ''
@@ -53,8 +54,8 @@ export function App() {
   const page = workspacePage(path)
   const taskPath = taskRoute(path)
   const codeProject = path.startsWith('code/') ? routeProject(path) : ''
-  const library = page && page !== 'task' ? page : undefined
-  const active = taskPath ? 'task' : codeProject || page === 'reports' ? 'code' :
+  const library = page && page !== 'task' && page !== 'cycles' ? page : undefined
+  const active = taskPath ? 'task' : page === 'cycles' ? 'cycles' : codeProject || page === 'reports' ? 'code' :
     page === 'cases' || path.includes('/case/') || design?.mode === 'imported' ? 'cases' : 'requirements'
   const [version, setVersion] = useState(0)
   const [newProject, setNewProject] = useState(false)
@@ -230,7 +231,7 @@ export function App() {
 
   function switchProject(name: string) {
     const target = taskPath ? chatPath(name) : codeProject ? codeURL(name).slice(1)
-      : workspacePath(name, library ?? (active === 'cases' ? 'cases' : 'requirements'))
+      : workspacePath(name, page ?? (active === 'cases' ? 'cases' : 'requirements'))
     void navigate(target)
   }
 
@@ -351,6 +352,8 @@ export function App() {
         <nav aria-label="项目导航" className="workTabs">
           <button disabled={busy} aria-current={active === 'task' ? 'page' : undefined}
             onClick={() => { if (!taskPath) void navigate(chatPath(project)) }}>对话</button>
+          <button disabled={busy} aria-current={active === 'cycles' ? 'page' : undefined}
+            onClick={() => void navigate(workspacePath(project, 'cycles'))}>测试周期</button>
           <button disabled={busy} aria-current={active === 'requirements' ? 'page' : undefined}
             onClick={() => void navigate(workspacePath(project, 'requirements'))}>需求库</button>
           <button disabled={busy} aria-current={active === 'cases' ? 'page' : undefined}
@@ -383,7 +386,10 @@ export function App() {
           source={source} removeSource={() => setSource(undefined)} importFile={() => setImporting('attachment')}
           showCode={() => showCode(project)} setDirty={setScopeDirty}
           options={taskOptions} setOptions={setTaskOptions} submit={runTask} settings={() => setSettings(true)} refresh={reload} /> : null
-      ) : library ? <ProjectLibrary page={library} projectId={taskProjectId} project={project} version={version}
+      ) : page === 'cycles' ? <Suspense fallback={<p className="detail muted">正在读取测试周期…</p>}>
+        <Cycles key={taskProjectId ?? project} projectId={taskProjectId} project={project}
+          onAsk={text => void navigate(workspacePath(project, 'task'), { prefill: text })} />
+      </Suspense> : library ? <ProjectLibrary page={library} projectId={taskProjectId} project={project} version={version}
         open={id => void navigate(id)} attach={attach} busy={busy}
         importCases={() => setImporting('cases')} importDocument={() => setImporting('requirement')} />
       : codeProject ? <Suspense fallback={<p className="detail muted">正在读取代码目录…</p>}>

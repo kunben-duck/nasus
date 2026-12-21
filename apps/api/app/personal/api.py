@@ -25,6 +25,8 @@ from .workflow import Action, Start, Workflow
 from .code_api import router as code_router
 from .code_service import CodeService
 from .agent_api import router as agent_router
+from . import cycle_api, cycle_events
+from .cycle_service import CycleService
 from .agent_service import AgentService
 
 
@@ -64,6 +66,7 @@ def create_app(workspace: Workspace, web: Path, origin: str):
     flow = Workflow(workspace)
     code = CodeService(workspace)
     agents = AgentService(workspace)
+    cycles = CycleService(workspace)
     agent_enabled = os.environ.get("NASUS_PERSONAL_DISABLE_AGENT") != "1"
     token = secrets.token_urlsafe(32)
     index = (web / "personal.html").read_text(encoding="utf-8")
@@ -74,11 +77,13 @@ def create_app(workspace: Workspace, web: Path, origin: str):
         code.start()
         if agent_enabled:
             agents.start()
+            cycles.start()
         try:
             async with browser_preview.lifecycle(workspace):
                 yield
         finally:
             if agent_enabled:
+                cycles.close()
                 agents.close()
             code.close()
             flow.close()
@@ -87,6 +92,8 @@ def create_app(workspace: Workspace, web: Path, origin: str):
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.include_router(code_router(code))
     app.include_router(agent_router(agents))
+    app.include_router(cycle_api.router(cycles))
+    app.include_router(cycle_events.router(workspace))
     app.include_router(browser_preview.router(workspace))
 
     @app.middleware("http")
@@ -99,8 +106,10 @@ def create_app(workspace: Workspace, web: Path, origin: str):
                 headers.get("x-personal-session", "").encode(), token.encode()):
             return JSONResponse({"message": "应用已重启，请刷新页面。"}, status_code=403)
         if (not agent_enabled and request.method != "GET"
-                and "tasks" in request.url.path.split("/")):
-            return JSONResponse({"message": "nasus 对话功能已停用，请启用后重启。"}, 409)
+                and {"tasks", "cycles"}.intersection(request.url.path.split("/"))):
+            message = ("测试周期执行已停用，请启用后重启。" if "cycles" in request.url.path.split("/")
+                       else "nasus 对话功能已停用，请启用后重启。")
+            return JSONResponse({"message": message}, 409)
         response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
         response.headers["Referrer-Policy"] = "no-referrer"
@@ -115,6 +124,8 @@ def create_app(workspace: Workspace, web: Path, origin: str):
     async def invalid(request, exc):
         if request.method == "POST" and request.url.path == "/local/v1/models":
             return JSONResponse({"message": _model_validation_message(exc)}, 422)
+        if "cycles" in request.url.path.split("/"):
+            return JSONResponse({"message": cycle_api.validation_message(exc)}, 422)
         return JSONResponse({"message": "请检查必填项、内容长度和提交格式。"}, 422)
 
     @app.exception_handler(Conflict)

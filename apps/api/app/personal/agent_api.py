@@ -26,7 +26,7 @@ def _output_page(ws, identifier, after, limit=200):
     return rows, status not in ("queued", "running") and len(rows) < limit
 
 
-async def _stream_output(ws, request, identifier, after, page, watch=False):
+async def _stream_output(ws, request, identifier, after, page, watch=False, *, load_page=None):
     heartbeat = monotonic() + _HEARTBEAT_SECONDS
     while not await request.is_disconnected():
         rows, done = page
@@ -44,7 +44,7 @@ async def _stream_output(ws, request, identifier, after, page, watch=False):
                 heartbeat = monotonic() + _HEARTBEAT_SECONDS
             await asyncio.sleep(0.2)
         try:
-            page = await run_in_threadpool(_output_page, ws, identifier, after)
+            page = await run_in_threadpool(load_page or _output_page, ws, identifier, after)
         except Conflict:  # Task deleted after the stream was opened.
             page, watch = ([], True), False
 

@@ -1,0 +1,56 @@
+.cycleSetup { margin:auto; width:min(100%,880px); overflow-wrap:anywhere }
+.csHead,.csLine,.csTools { display:flex; align-items:center; gap:12px; flex-wrap:wrap; min-width:0 }
+.csHead { justify-content:space-between; margin-bottom:16px }
+.csHead button,.csLine button,.csTools button:not(.primary),.cycleSetup .csAdd { color:var(--blue) }
+.csTools { justify-content:flex-end; gap:4px }
+.csTools button:not(.primary),.csLine button { padding:6px 9px; font-size:13px }
+.csBlock { border:1px solid var(--line); border-radius:18px; padding:18px 22px; margin-bottom:16px; background:var(--raised) }
+.csBlock h3 { font-size:16px; margin-bottom:10px }
+.csBlock h3 small { margin-left:10px }
+.csBlock p { font-size:13px; margin:8px 0 }
+.csBlock label { margin:10px 0 0 }
+.csLine { margin-bottom:8px; align-items:end }
+.csLine .csGrow { flex:1 1 160px; min-width:0 }
+.csBlock input:not([type=checkbox]),.csBlock select,.csBlock textarea {
+  display:block; width:100%; max-width:100%; padding:9px 10px; border-radius:10px;
+  background:var(--panel); color:var(--ink); font-size:14px; border:1px solid var(--line);
+}
+.csBlock input:not([type=checkbox]),.csBlock select { height:42px; margin-top:5px }
+.csBlock input:disabled { opacity:.55 }
+.csBlock select { text-overflow:ellipsis; cursor:pointer }
+.csBlock textarea { resize:vertical; min-height:55px; margin-top:6px; font:13px/1.55 ui-monospace,monospace }
+.csBlock .csLine input[type=search] { flex:0 1 240px }
+.csBlock label.csCheck { display:flex; align-items:flex-start; gap:9px; cursor:pointer; color:var(--ink); margin-top:14px }
+.csBlock label.csCheck:has(:disabled) { color:var(--muted); cursor:default }
+.csBlock .csCheck input { accent-color:var(--blue); width:16px; height:16px; margin:2px 0 0; flex:none }
+.csBlock details { margin-top:12px; padding:12px 0 0 }
+.csBlock summary { color:var(--blue) }
+.csOriginal { white-space:pre-wrap }
+.csOriginal > p { max-height:140px; overflow:auto }
+.csOriginal ol { padding-left:20px }
+.csStep { padding:10px 14px 7px; margin:15px 0 0; border-radius:14px; border:1px solid var(--line); min-width:0 }
+.csStep legend { font-size:13px; color:var(--blue); font-weight:550; padding:0 6px }
+.csStep .csLine > label { margin-top:0 }
+.csStep .csLine { margin:0 0 8px; gap:8px }
+.csStep .csLine input.csStatus { width:95px }
+.csStep > label { margin:8px 0 }
+.cycleSetup .csAdd { margin:8px auto; font-size:13px; background:var(--selected); gap:5px }
+.cycleSetup .csWarn,.csBlock label.csWarn { color:var(--warn) }
+.csBlock .csCheck.csWarn { padding:10px 12px; border-radius:10px; background:light-dark(#fff1ec,#492820) }
+.csPlan { background:var(--panel); border-radius:12px; margin:12px 0; padding:4px 16px; max-height:42dvh; overflow:auto }
+.csPlan > div { padding:9px 0; font-size:13px }
+.csPlan > div + div { border-top:1px solid var(--line) }
+.csPlan > div > div { margin-top:5px }
+.csPlan pre { white-space:pre-wrap; overflow-wrap:anywhere; margin:6px 0; padding:7px 10px; background:var(--raised); border-radius:8px }
+.csBlock > .csCheck + .csTools { margin-top:18px }
+@media(max-width:600px) {
+  .csBlock { border-radius:14px; padding:12px }
+  .csBlock .csLine { gap:5px }
+  .csBlock .csLine input[type=search],.csBlock .csLine .csGrow { flex-basis:100% }
+  .csStep { padding:6px 9px }
+  .csStep .csLine:first-of-type .csGrow { order:1 }
+  .csStep .csLine:first-of-type > label:not(.csGrow) { flex:1; min-width:0 }
+  .csStep .csLine input.csStatus { width:100% }
+  .csTools { gap:2px }
+  .csPlan { padding:4px 10px }
+}
