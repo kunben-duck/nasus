@@ -78,8 +78,10 @@ function verifyAcceptance(detail, events, liveRepair) {
   assert.equal(acceptance.length, 1)
   const [criterion] = acceptance
   assert.equal(criterion.id, 'AC-001')
-  assert.equal(criterion.description, '上海配送范围查询后应显示“可配送”')
+  assert.equal(criterion.description, '上海配送范围查询后，页面不能缺少“可配送”提示')
   assert.equal(criterion.verification, 'semantic')
+  assert.equal(criterion.verdict, 'supported')
+  assert.equal(criterion.reason, '不能缺少提示与显示提示语义一致')
   assert.deepEqual(criterion.evidence.map(e => e.text), ['查询上海的配送范围，', '页面显示“可配送”。'])
   for (const { start, end, text } of criterion.evidence) assert.equal(requirement.slice(start, end), text)
   assert.deepEqual(repairs.map(r => [r.round, r.stage, r.target]), [
@@ -176,7 +178,7 @@ async function initial(api, fixture, importRequirement, verifyFrame) {
   await api(path + '/actions', { action: 'sign', revision: detail.revision, name: '测试签署人',
     note: '缺陷尚未关闭', report_id: detail.runs[0].report.id }, 409)
   console.log('Passed', process.platform, 'P6 source: goal-only input, dead-end recovery, live route, assertion and defect')
-  console.log('Passed', process.platform, 'P7 source: multi-part evidence, semantic review and two corrections over live SSE')
+  console.log('Passed', process.platform, 'P7 source: equivalent negation, multi-part evidence, semantic review and two corrections over live SSE')
   return { path, detail }
 }
 

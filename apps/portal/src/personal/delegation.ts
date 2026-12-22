@@ -8,6 +8,9 @@ type EvidenceSpan = { text: string; start: number; end: number }
 export type Acceptance = {
   id: string; description: string; evidence: EvidenceSpan[]
   verification: 'exact' | 'normalized' | 'semantic' | 'pending'
+  verdict?: 'supported' | 'unsupported' | 'clarify'; reason?: string
+  issue_kind?: 'missing' | 'conflict'
+  original_description?: string; correction_reason?: string; fallback?: boolean
 }
 type Repair = { round: number; stage: string; target: string; reason: string }
 
@@ -96,6 +99,29 @@ export function repairLabel(repair: Repair) {
   const from = stageLabels.get(repair.stage) ?? '测试准备'
   const to = stageLabels.get(repair.target) ?? '测试准备'
   return from === to ? '重新进行' + to : from + ' → 返回' + to
+}
+
+export function acceptanceLabel(item: Acceptance) {
+  if (item.verdict === 'clarify') {
+    if (item.issue_kind === 'conflict') return '具体冲突'
+    if (item.issue_kind === 'missing') return '缺少信息'
+    return '需要核对'
+  }
+  if (item.verdict === 'unsupported') return '与原文不符'
+  const verified = {
+    exact: '原文一致', normalized: '格式归一后匹配', semantic: '语义一致', pending: '待语义复核',
+  }[item.verification]
+  if (item.fallback) return '原文回退 · ' + verified
+  if (item.original_description && item.verification !== 'pending') return '已自主纠错 · ' + verified
+  return verified
+}
+
+// A semantic question also travels as plain text for clients without a comparison view.
+// Only suppress exact duplicates. Keep any separate follow-up and all legacy questions.
+export function clarificationDetails(data: Pick<Delegation, 'acceptance' | 'questions'>) {
+  const issues = data.acceptance?.filter(item => item.verdict === 'clarify') ?? []
+  const shown = new Set(issues.filter(item => item.reason).map(item => item.id + ' ' + item.reason))
+  return { issues, questions: data.questions.filter(question => !shown.has(question)) }
 }
 
 // Backend offsets refer to Unicode code points in the frozen requirement and

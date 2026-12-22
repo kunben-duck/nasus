@@ -65,6 +65,25 @@ test('parallel work, structured checkpoints, a rollback and the corrected draft 
   assert.equal(stage('planning', correction, false).state, '待重核')
 })
 
+test('a semantic repair and its source fallback remain inspectable after planning starts', () => {
+  const { begin, emit, stage } = fixture()
+  begin('r1', 'initial')
+  emit('s', 'reviewer', 'activity.started', '验收语义一致性复核', { stage: 'semantic' })
+  emit('s', 'reviewer', 'activity.completed', '验收语义一致性复核')
+  emit('c', 'analyst', 'activity.started', '验收条件自主纠错', { stage: 'semantic', target: 'semantic' })
+  const correction = emit('c', 'analyst', 'activity.completed', '验收条件自主纠错')
+  emit('f', 'analyst', 'activity.started', '验收条件原文回退')
+  const progress = emit('f', 'analyst', 'progress', 'AC-004 已恢复禁止重复提交的限制')
+  emit('f', 'analyst', 'activity.completed', '验收条件原文回退')
+  emit('p', 'generator', 'activity.started', '测试点设计与历史复用')
+  assert.equal(stage('analysis', correction).state, '修正中')
+  assert.equal(stage('analysis', progress, true).part.latest.last.text, 'AC-004 已恢复禁止重复提交的限制')
+  assert.equal(stage('analysis').state, '已完成')
+  assert.equal(stage('analysis').part.corrections, 1)
+  assert.equal(stage('analysis').part.nodes.size, 3)
+  assert.equal(stage('planning').state, '进行中')
+})
+
 test('a later regression reuses preparation but has its own browser, report and human gate', () => {
   const { begin, emit, stage, cycle, events } = fixture()
   begin('r1', 'initial')

@@ -285,7 +285,7 @@ function CycleDetails({ cycle, path, onAsk, start, supplement, ...controls }: Co
   return <>
     <header className="cyHead">
       <div><h1>{cycle.title}</h1><small>{cycle.environment} · 构建 {cycle.build} · 更新于 {time(cycle.updated_at)}</small></div>
-      <span className="cyBadge" data-state={status}>{needsAnswer ? '待补充需求' : cycleLabels[status]}</span>
+      <span className="cyBadge" data-state={status}>{needsAnswer ? '待确认业务规则' : cycleLabels[status]}</span>
       <button className="cyLink" onClick={() => onAsk(reference(cycle, run))}>引用到对话</button>
     </header>
     <div className="cyOverview">

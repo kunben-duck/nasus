@@ -68,6 +68,20 @@ async def verify_graph(page, url: str, project: str, cycle: str):
     await expect(browser.get_by_role("img")).to_be_visible()
 
 
+async def verify_conflict(page, url: str, project: str, cycle: str):
+    """A disputed requirement must show the draft and both sources before the user answers."""
+    await page.goto(f"{url}#workspace/{quote(project, safe='')}/cycles/{quote(cycle, safe='')}")
+    issue = page.get_by_role("article", name="AC-001 验收条件对照", exact=True)
+    await expect(issue).to_be_visible()
+    await expect(issue.get_by_text("具体冲突", exact=True)).to_be_visible()
+    await expect(issue).to_contain_text("上海配送范围查询后应显示“可配送”")
+    await expect(issue.locator("blockquote p")).to_have_text([
+        "查询上海的配送范围，页面显示“可配送”。", "查询上海的配送范围，页面显示“不可配送”。"])
+    await expect(issue.locator(".dgReason")).to_contain_text("同一上海查询要求显示相反的配送状态")
+    await expect(page.get_by_label("补充说明", exact=True)).to_be_visible()
+    await expect(page.get_by_role("button", name="提交并继续", exact=True)).to_be_disabled()
+
+
 async def verify(port: int, *route: str):
     async with async_playwright() as playwright:
         browser = await launch(playwright)
@@ -76,6 +90,9 @@ async def verify(port: int, *route: str):
             page = await browser.new_page()
             page.set_default_timeout(15000)
             await page.route("**/*", lambda r: r.continue_() if r.request.url.startswith(url) else r.abort())
+            if len(route) == 3 and route[-1] == "conflict":
+                await verify_conflict(page, url, *route[:2])
+                return
             if route:
                 await verify_graph(page, url, *route)
                 return

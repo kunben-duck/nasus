@@ -12,7 +12,8 @@ def criterion(text, *excerpts, number=1):
     for fragment in excerpts:
         start = text.index(fragment)
         evidence.append(dict(start=start, end=start + len(fragment), text=fragment))
-    return dict(id=f"AC-{number:03d}", description="归纳描述不参与执行", verification="semantic", evidence=evidence)
+    return dict(id=f"AC-{number:03d}", description="归纳描述不参与执行", verification="semantic",
+                verdict="supported", evidence=evidence)
 
 
 def cycle(text, *items):
@@ -137,6 +138,35 @@ class EvidenceBinding(unittest.TestCase):
             checks.validate_batch(cycle(text, item), rows)
             self.assertEqual(rows[0]["source"], text)
             self.assertEqual(rows[0]["criterion_ids"], ["AC-001"])
+
+    def test_recovery_cannot_turn_a_conflict_or_rewrite_into_execution_authority(self):
+        text = "同一订单不允许重复提交。"
+        item = criterion(text, text)
+        point = dict(title="订单重复提交限制", source="AC-001")
+        item.update(description="同一订单只能提交一次。")
+        self.assertEqual(plan(text, [item], [point])["points"][0]["source"], text)
+        del item["verdict"]
+        with self.assertRaises(checks.NeedsInput):
+            checks.check_plan_coverage(cycle(text, item), [dict(source=text)])
+        item.update(verification="exact", description=text, fallback=True,
+                    original_description="同一订单允许重复提交。", correction_reason="原文禁止重复提交。")
+        self.assertEqual(plan(text, [item], [point])["points"][0]["source"], text)
+        with_prefix = "仅对已付款订单，" + text
+        clipped = dict(item, evidence=criterion(with_prefix, text)["evidence"])
+        with self.assertRaises(checks.NeedsInput):
+            checks.check_plan_coverage(cycle(with_prefix, clipped), [dict(source=text)])
+        for change in (
+            dict(verdict="clarify"), dict(verdict="unsupported"), dict(issue_kind="conflict"),
+            dict(verification="semantic"), dict(description=item["original_description"]),
+            dict(verification="normalized", fallback=False, description=item["original_description"]),
+            dict(verification="semantic", fallback=False, verdict=None),
+        ):
+            with self.subTest(change=change):
+                invalid = dict(item, **change)
+                with self.assertRaises(provider.DraftError):
+                    plan(text, [invalid], [point])
+                with self.assertRaises(checks.NeedsInput):
+                    checks.check_plan_coverage(cycle(text, invalid), [dict(source=text)])
 
     def test_previous_runs_keep_original_coverage_semantics(self):
         c = dict(delegation=dict(criteria=["页面不可配送。"]))

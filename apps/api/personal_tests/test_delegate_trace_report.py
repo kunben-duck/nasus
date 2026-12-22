@@ -80,6 +80,38 @@ class TraceReportTests(unittest.TestCase):
                 self.assertIn("原文证据", str(report["blockers"]))
                 self.assertNotIn("语义复核通过", report["markdown"])
 
+    def test_correction_and_source_fallback_retain_the_rejected_drafts_as_audit_only(self):
+        first, second = self.cycle["delegation"]["acceptance"]
+        first.update(original_description="保存后回读旧标题", correction_reason="补充说明要求返回新标题")
+        second.update(original_description="查询记录时，不显示保存时间。", fallback=True,
+                      correction_reason="应显示 | 不应显示\n# <差异>", reason="已采用完整原文")
+        original = deepcopy(self.cycle)
+        report = cycle_quality.make_report(self.cycle, self.run)
+        self.assertEqual(self.cycle, original)
+        self.assertTrue(report["eligible"], report["blockers"])
+        text = report["markdown"]
+        self.assertIn("AC-001 | 自主纠错 | 保存后回读旧标题 | 补充说明要求返回新标题", text)
+        self.assertIn("AC-002 | 查询记录时，应显示保存时间。 | 原文一致 · 已采用完整原文 | TC-B", text)
+        self.assertIn(r"AC-002 | 原文回退 | 查询记录时，不显示保存时间。 | 应显示 \| 不应显示 \# &lt;差异&gt;", text)
+        self.assertIn(f'{second["evidence"][0]["end"]} | 查询记录时，应显示保存时间。', text)
+        self.assertNotIn("不显示", self.cycle["cases"][1]["basis"])
+
+    def test_incomplete_fallback_or_unresolved_conflict_cannot_authorize_release(self):
+        for change in (
+            dict(verdict="unsupported"), dict(verdict="clarify"), dict(issue_kind="missing"),
+            dict(correction_reason=" "), dict(original_description=None), dict(fallback=1),
+            dict(verification="semantic", verdict="supported"), dict(verification="normalized"),
+        ):
+            with self.subTest(change=change):
+                cycle = deepcopy(self.cycle)
+                second = cycle["delegation"]["acceptance"][1]
+                second.update(fallback=True, original_description="错误草稿", correction_reason="不符")
+                second.update(change)
+                report = cycle_quality.make_report(cycle, cycle["runs"][0])
+                self.assertFalse(report["eligible"])
+                self.assertIn("原文证据", str(report["blockers"]))
+                self.assertNotIn("错误草稿", report["markdown"])
+
     def test_normalized_description_is_rechecked(self):
         d = self.cycle["delegation"]
         second = d["acceptance"][1]

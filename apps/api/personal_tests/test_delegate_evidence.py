@@ -1,7 +1,7 @@
 """Local checks must pass before a semantic reviewer can consider model descriptions."""
 import unittest
 
-from apps.api.app.personal.delegate_evidence import normalized_match, resolve
+from apps.api.app.personal.delegate_evidence import can_restore, normalized_match, original_span, resolve
 
 
 def item(description, *excerpts):
@@ -56,19 +56,52 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "AC-001"):
             resolve(["触发短信通知"], source)
 
-    def test_no_automatic_acceptance_for_clipped_or_reversed_prohibitions(self):
+    def test_clipped_prohibitions_and_invented_writes_are_still_rejected(self):
         for candidate, source in (
             ("可配送", "页面显示不可配送"),
             ("点击提交", "禁止用户点击提交"),
             ("取消订单", "请勿\n取消订单"),
             ("支付", "禁止执行支付"),
             ("send", "must not send"),
-            (item("允许用户删除", "不允许用户删除"), "不允许用户删除"),
-            (item("页面显示已发货", "页面不显示已发货"), "页面不显示已发货"),
             (item("提交后审批通过", "查询审批结果"), "查询审批结果"),
         ):
             with self.subTest(candidate=candidate), self.assertRaisesRegex(ValueError, "AC-001"):
                 resolve([candidate], source)
+
+    def test_negation_is_reviewed_in_context_regardless_of_token_count(self):
+        for description, source in (
+            ("同一订单只能提交一次。", "同一订单不允许重复提交。"),
+            ("必须显示结果", "不得不显示结果"),
+            ("允许用户删除", "不允许用户删除"),
+            ("页面显示已发货", "页面不显示已发货"),
+            ("未登录用户可以查看", "登录用户不可以查看"),
+            ("Only one submission is allowed", "Never submit the same order twice"),
+        ):
+            with self.subTest(description=description):
+                row, = resolve([item(description, source)], source)
+                self.assertEqual(row["verification"], "pending")
+                self.assertEqual(row["evidence"][0]["text"], source)
+
+    def test_restoration_never_crops_a_condition_or_joins_disconnected_quotes(self):
+        for full, excerpt, allowed in (
+            ("仅管理员登录后，允许删除。", "允许删除。", False),
+            ("允许删除，但仅限草稿。", "允许删除", False),
+            ("先查询；点击确认。", "点击确认。", False),
+            ("禁止\n点击提交", "点击提交", False),
+            ("a.example.com", "com", False),
+            ("One rule. Another rule.", "Another rule.", True),
+            ("One rule. Another rule.", "One rule.", True),
+            ("同一订单不可重复提交。", "同一订单不可重复提交", True),
+            ("场景一\n仅管理员可查看。\n场景二", "仅管理员可查看。", True),
+            ("可查看。可查看。", "可查看。", False),
+        ):
+            start = full.index(excerpt)
+            with self.subTest(excerpt=excerpt):
+                self.assertEqual(can_restore(full, dict(start=start, end=start + len(excerpt), text=excerpt)), allowed)
+        text = "查询配送范围，只有上海可送，显示配送状态。"
+        row, = resolve([item("查询配送后显示状态", "查询配送范围，", "显示配送状态。")], text)
+        row["original_description"] = "旧草稿"
+        self.assertIsNone(original_span(text, row))
 
     def test_numeric_ids_operations_input_and_state_may_not_drift(self):
         for excerpt, source in (

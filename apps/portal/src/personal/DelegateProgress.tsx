@@ -1,6 +1,9 @@
 import { useState } from 'react'
 import type { Action, Cycle } from './cycles'
-import { evidenceLocator, position, repairLabel, stages, type Delegation } from './delegation'
+import {
+  acceptanceLabel, clarificationDetails, evidenceLocator, position, repairLabel, stages,
+  type Acceptance, type Delegation,
+} from './delegation'
 import './delegation.css'
 
 type Controls = {
@@ -8,8 +11,22 @@ type Controls = {
   send: (body: Omit<Action, 'revision'>) => Promise<boolean>
 }
 
-const verification = {
-  exact: '原文一致', normalized: '格式归一后匹配', semantic: '语义一致', pending: '待语义复核',
+function Evidence({ item, locate }: { item: Acceptance; locate: ReturnType<typeof evidenceLocator> }) {
+  const issue = item.verdict === 'clarify' || item.verdict === 'unsupported'
+  return <dl className="dgComparison">
+    {item.original_description && <><dt>修正前</dt><dd>{item.original_description}</dd></>}
+    <dt>原文证据</dt>
+    <dd>{item.evidence.length ? item.evidence.map((span, index) => <blockquote key={index}>
+      <small>{locate(span)}</small>
+      <p>{span.text}</p>
+    </blockquote>) : '未找到对应原文'}</dd>
+    {item.correction_reason && item.correction_reason !== item.reason &&
+      <><dt>纠错原因</dt><dd>{item.correction_reason}</dd></>}
+    {item.reason && <>
+      <dt>{issue ? acceptanceLabel(item) : '复核结论'}</dt>
+      <dd className="dgReason" data-issue={issue}>{item.reason}</dd>
+    </>}
+  </dl>
 }
 
 function Criteria({ data, cases }: { data: Delegation; cases: Cycle['cases'] }) {
@@ -22,15 +39,12 @@ function Criteria({ data, cases }: { data: Delegation; cases: Cycle['cases'] }) 
     <h3>验收条件与原文证据 · {data.acceptance.length}</h3>
     {data.acceptance.map(item => {
       const links = cases.filter(c => c.criterion_ids?.includes(item.id)).map(c => c.number)
-      return <details key={item.id} className="dgCriterion">
+      return <details key={item.id} className="dgCriterion" data-criterion={item.id}>
         <summary>
-          <strong>{item.id}</strong> {item.description}
-          <small>{verification[item.verification]} · {item.evidence.length} 段原文</small>
+          <strong>{item.id}</strong> <span>{item.description}</span>
+          <small>{acceptanceLabel(item)} · {item.evidence.length} 段原文</small>
         </summary>
-        {item.evidence.map((span, index) => <blockquote key={index}>
-          <small>{locate(span)}</small>
-          <p>{span.text}</p>
-        </blockquote>)}
+        <Evidence item={item} locate={locate} />
         {links.length > 0 && <p className="cyHint">关联用例 · {links.join('、')}</p>}
       </details>
     })}
@@ -42,6 +56,7 @@ export function DelegateProgress({ cycle, ...controls }: Controls) {
   if (!data) return null
   const current = position(data.stage, cycle.status, cycle.login_resume)
   const needsInput = cycle.status === 'blocked' && data.stage !== 'execution'
+  const fallbacks = data.acceptance?.filter(item => item.fallback).length ?? 0
   return <section className="dgFlow" aria-label="全程测试进度">
     <ol className="dgStages" data-state={cycle.status}>
       {stages.map((label, i) =>
@@ -50,7 +65,8 @@ export function DelegateProgress({ cycle, ...controls }: Controls) {
         </li>)}
     </ol>
     <details className="dgAssessment">
-      <summary>需求分析与测试设计 · v{data.design_revision} · {data.acceptance?.length || data.criteria.length} 项验收条件 · {data.risks.length} 项风险</summary>
+      <summary>需求分析与测试设计 · v{data.design_revision} · {data.acceptance?.length || data.criteria.length} 项验收条件
+        {fallbacks > 0 && <> · {fallbacks} 项原文回退</>} · {data.risks.length} 项风险</summary>
       <div className="dgBody">
         <details><summary>需求原文与补充说明</summary>
           <p>{data.requirement}</p>
@@ -83,11 +99,19 @@ function Decision({ cycle, disabled, send }: Controls) {
   const [answer, reply] = useState('')
   const data = cycle.delegation!
   const clarify = data.questions.length > 0
+  const { issues, questions } = clarificationDetails(data)
+  const locate = evidenceLocator(data)
   return <fieldset className="dgNeed" disabled={disabled}>
-    <h3>{clarify ? '需要补充需求信息' : '测试准备受阻'}</h3>
+    <h3>{clarify ? '需要确认业务规则' : '测试准备受阻'}</h3>
     {data.issue && <p>{data.issue}</p>}
     {clarify && <>
-      <ol>{data.questions.map((question, i) => <li key={i}>{question}</li>)}</ol>
+      {issues.map(item => <article key={item.id} className="dgIssue" data-criterion={item.id}
+        aria-label={item.id + ' 验收条件对照'}>
+        <strong>{item.id} · 验收条件</strong>
+        <p>{item.description}</p>
+        <Evidence item={item} locate={locate} />
+      </article>)}
+      {questions.length > 0 && <ol>{questions.map((question, i) => <li key={i}>{question}</li>)}</ol>}
       <label>补充说明<textarea rows={3} maxLength={1000} value={answer}
         placeholder="请补充具体业务规则、测试数据或预期结果" onChange={e => reply(e.target.value)} /></label>
     </>}

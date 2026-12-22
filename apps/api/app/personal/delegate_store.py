@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 from . import cycle_events, cycle_runner, cycle_store as store, delegate_scope
 from .storage import Conflict, one
@@ -20,6 +21,16 @@ def defaults(db, project):
 
 def preparing(cycle):
     return "delegation" in cycle and cycle["delegation"]["stage"] != "execution"
+
+
+def upgrade_blocker(cycle):
+    """Offer retry for the retired local rule without inventing a user answer or auto-resuming."""
+    d = cycle["delegation"]
+    if (cycle["status"] == "blocked" and d["stage"] == "analysis" and not d.get("unknown")
+            and "自主纠错上限" in d.get("issue", "") and len(d.get("questions", [])) == 1
+            and re.fullmatch(r"AC-[0-9]{3} 条件描述与证据的否定限制不符，请核对原意。", d["questions"][0])):
+        d.update(questions=[], issue="旧版因否定表达差异暂停。授权重试后将按原需求重新评估并复核语义。")
+        cycle["_work"].pop("repair", None)
 
 
 def _validate_input(text):
@@ -94,6 +105,7 @@ def continue_design(cycle, command):
     elif command.action == "retry" and not d["questions"]:
         d["issue"] = ""
         d["unknown"] = False
+        cycle["_work"]["explicit_retry"] = True
         note = "已确认重试，从未完成的设计节点继续"
     else:
         raise Conflict("请核对待答问题或从未完成的节点重试。")

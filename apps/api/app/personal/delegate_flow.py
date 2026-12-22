@@ -4,7 +4,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 
 from . import (agent_service, cycle_execution as execution, cycle_store as store,
-               delegate_binding, delegate_checks as checks, delegate_model as model, delegate_scope as scope,
+               delegate_binding, delegate_checks as checks, delegate_evidence, delegate_model as model, delegate_scope as scope,
                delegate_store as state, delegate_repair as repair, node_output, provider)
 from .storage import Conflict, new_id
 
@@ -38,8 +38,11 @@ class Node:
         recorder.protect(key)
         with recorder.bind():
             try:
+                feedback = self.cycle["_work"].get("repair")
+                if feedback and feedback["target"] != self.cycle["delegation"]["stage"]:
+                    feedback = None
                 return function(config, key, *args, explore=bool(self.cycle.get("explore")),
-                                repair=self.cycle["_work"].get("repair"), **options)
+                                repair=feedback, **options)
             except provider.ModelError as exc:
                 if isinstance(exc, provider.DraftError) and not exc.unknown:
                     raise provider.DraftError(recorder.safe(str(exc))[:300]) from None
@@ -51,6 +54,8 @@ class Node:
 
 
 def _analysis(service, cycle, d, work, brief):
+    if work.get("revise"):
+        return _correct(service, cycle, d, work, brief)
     quality = Node(service, cycle, "analyst", "需求质量与风险评估")
     context = Node(service, cycle, "analyst", "历史覆盖与代码影响" if d["include_code"] else "历史用例覆盖")
 
@@ -78,32 +83,96 @@ def _analysis(service, cycle, d, work, brief):
         d["stage"] = "semantic" if pending else "planning"
 
 
+def _sync_assessment(d, work):
+    # A persisted checkpoint deserializes these two snapshots independently.
+    d["criteria"] = [a["description"] for a in d["acceptance"]]
+    work["quality"].update(criteria=d["criteria"], acceptance=d["acceptance"])
+    if not d["questions"]:
+        pending = any(a["verification"] == "pending" for a in d["acceptance"])
+        d["stage"] = "semantic" if pending else "planning"
+
+
+def _correct(service, cycle, d, work, brief):
+    """Re-extract only disputed criteria. Keep all other decisions and identifiers."""
+    analyst = Node(service, cycle, "analyst", "验收条件自主纠错")
+    disputed = [a for a in d["acceptance"] if a.get("verdict") == "unsupported"]
+    analyst.output("重新定位原文并修正 · " + "、".join(a["id"] for a in disputed))
+    result = analyst.call(model.quality, brief, linked=True, revise=disputed)
+    if result["questions"]:
+        raise provider.DraftError("请把待确认的规则、对应证据和 needs_review 标记交给独立语义复核。")
+    if len(result["acceptance"]) != len(disputed):
+        raise provider.DraftError("请仅按原顺序修正待核对条件，不得新增或漏掉条件。")
+    for old, new in zip(disputed, result["acceptance"], strict=True):
+        try:
+            delegate_binding.retain(brief, [new], [(p["start"], p["end"]) for p in old["evidence"]])
+        except ValueError as exc:
+            raise provider.DraftError(old["id"] + " " + str(exc)) from None
+        new.update(id=old["id"], original_description=old.get("original_description", old["description"]),
+                   correction_reason=old.get("correction_reason", old["reason"]))
+        if old.get("relink") or old["description"] == new["description"]:
+            new["verification"] = "pending"
+        elif new["verification"] in ("exact", "normalized"):
+            span = new["evidence"][0]
+            try:
+                # A broader quote may introduce a previously omitted operation.
+                # Recheck that scope independently even for a verbatim draft.
+                delegate_binding.retain(brief, [old], [(span["start"], span["end"])])
+            except ValueError:
+                new["verification"] = "pending"
+            else:
+                if not delegate_evidence.can_restore(brief, span):
+                    new["verification"] = "pending"
+                elif new["verification"] == "exact":
+                    new.update(fallback=True, reason="已按完整原文重新核对")
+        old.clear()
+        old.update(new)
+        analyst.output(old["id"] + (" · 已重新定位完整原文" if old.get("fallback") else " · 已修正条件并重新核对依据"))
+    work.pop("revise")
+    work["requires"] = [analyst.done("已修正待核对条件，保留其余验收依据")]
+    _sync_assessment(d, work)
+
+
 def _semantic(service, cycle, d, work, brief):
     reviewer = Node(service, cycle, "reviewer", "验收语义一致性复核")
     pending = [a for a in d["acceptance"] if a["verification"] == "pending"]
     batch = pending[:8]
-    reviewer.output("逐项核对原文证据、否定条件和输入输出 · " + "、".join(a["id"] for a in batch))
+    reviewer.output("逐项核对前提、限制范围和预期结果 · " + "、".join(a["id"] for a in batch))
     verdicts = reviewer.call(model.semantic, brief, batch)
-    questions, problems = [], []
+    restore = []
     for item in batch:
         key = item["id"]
         result = verdicts[key]
-        reason = result["reason"][:300]
+        if result["verdict"] == "supported":
+            try:
+                delegate_evidence.verify_support(item)
+            except ValueError as exc:
+                result = dict(verdict="unsupported", reason=str(exc))
+        reason = result["reason"]
+        item.update(verdict=result["verdict"], reason=reason)
         if result["verdict"] == "clarify":
-            questions.append(key + " " + reason)
+            item["issue_kind"] = result["issue_kind"]
+            d["questions"].append(key + " " + reason)
+            reviewer.output(key + " · 需要确认业务规则 · " + reason)
         elif result["verdict"] == "unsupported":
-            problems.append(key + " " + reason)
+            reviewer.output(key + " · 草稿与原文不符 · " + reason)
+            if result.get("relink"):
+                item["relink"] = True
+            elif span := delegate_evidence.original_span(brief, item):
+                restore.append((item, span))
         else:
-            item.update(verification="semantic", verdict="supported", reason=reason)
-            reviewer.output(key + " · 原文证据支持该验收条件")
-    if questions:
-        d["questions"] = questions
-    elif problems:
-        raise repair.Revise("analysis", "验收条件与证据不一致，请重新提取。" + "；".join(problems))
-    elif len(pending) == len(batch):
-        d["stage"] = "planning"
-    work["quality"]["acceptance"] = d["acceptance"]
-    work["requires"] = [reviewer.done("需核对业务规则" if questions else f"已复核 {len(batch)} 项验收条件")]
+            item["verification"] = "semantic"
+            reviewer.output(key + " · 语义一致 · " + reason)
+    work["requires"] = [reviewer.done("需核对业务规则" if d["questions"] else f"已复核 {len(batch)} 项验收条件")]
+    if restore and not d["questions"]:
+        analyst = Node(service, cycle, "analyst", "验收条件原文回退")
+        for item, span in restore:
+            item.update(original_description=item.get("original_description", item["description"]),
+                        correction_reason=item.get("correction_reason", item["reason"]),
+                        description=span["text"], evidence=[span], fallback=True, verification="exact",
+                        verdict="supported", reason="已用完整需求原文替换不一致的草稿")
+            analyst.output(f"{item['id']} · 已恢复第 {span['start'] + 1} 至 {span['end']} 字的完整原文")
+        work["requires"] = [analyst.done(f"已恢复 {len(restore)} 项验收条件，执行仍以原文为准")]
+    _sync_assessment(d, work)
 
 
 def _planning(service, cycle, d, work, brief):
@@ -271,8 +340,13 @@ def _tick(service, snapshot):
         work["in_flight"] = False
         current.update(delegation=d, _work=work)
         if d["questions"]:
-            state.block(db, current, "需补充信息或核对复核意见，未启动测试。", questions=d["questions"])
+            state.block(db, current, "请确认以下业务规则，提交后 nasus 将重新评估并继续。", questions=d["questions"])
             return None
+        if stage == "semantic":
+            problems = [a["id"] + " " + a["reason"] for a in d["acceptance"] if a.get("verdict") == "unsupported"]
+            if problems:
+                work["revise"] = True
+                return repair.schedule(db, current, [], "analysis", "；".join(problems), ())
         store.save(db, current, bump=False)
     return current
 

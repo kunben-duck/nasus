@@ -22,9 +22,17 @@
 .dgBody h3 { margin-top:8px; font-size:13px }
 .dgBody .dgCriterion { border-top:1px solid var(--line); padding:8px 0; overflow-wrap:anywhere }
 .dgCriterion summary { color:var(--ink); line-height:1.65 }
-.dgCriterion strong { color:var(--blue); font-variant-numeric:tabular-nums }
+.dgCriterion strong,.dgIssue strong { color:var(--blue); font-variant-numeric:tabular-nums }
+.dgCriterion summary span { white-space:pre-wrap }
 .dgCriterion summary small { display:block; margin-left:15px }
-.dgCriterion blockquote { margin:8px 0 4px 15px; padding:6px 12px; border-left:3px solid var(--blue); background:var(--panel) }
+.dgIssue { margin:10px 0; padding:12px; background:var(--raised); border-radius:10px }
+.dgComparison { margin:8px 0 0; display:grid; grid-template-columns:auto minmax(0,1fr); gap:8px 14px }
+.dgComparison dt { color:var(--muted) }
+.dgComparison dd { margin:0; white-space:pre-wrap }
+.dgComparison blockquote { margin:0; padding:6px 12px; border-left:3px solid var(--blue); background:var(--panel) }
+.dgComparison blockquote + blockquote { margin-top:6px }
+.dgComparison blockquote p { margin:2px 0 }
+.dgReason[data-issue=true] { color:var(--cyWaiting); font-weight:550 }
 .dgRepairs { list-style:none; overflow-wrap:anywhere }
 .dgRepairs li + li { border-top:1px solid var(--line); padding-top:8px; margin-top:8px }
 .dgRepairs p { color:var(--muted) }
@@ -45,4 +53,6 @@
 }
 @container (max-width:375px) {
   .dgStages { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .dgComparison { grid-template-columns:minmax(0,1fr); gap:2px }
+  .dgComparison dt:not(:first-child) { margin-top:6px }
 }

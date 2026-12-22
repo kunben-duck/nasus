@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as pause } from 'node:timers/promises'
 import { verifyLogin } from './verify-personal-login.mjs'
-import { verifyExplore, verifyExplorationNodes } from './verify-personal-explore.mjs'
+import { monitor, verifyExplore, verifyExplorationNodes } from './verify-personal-explore.mjs'
 import { verifyWorkflow } from './verify-personal-workflow.mjs'
 
 const mode = process.argv[2]
@@ -162,6 +162,9 @@ async function verifyGate(api, path, observed = requests) {
     }
     assert.ok(log.some(e => e.role === 'generator' && e.kind === 'progress'))
     assert.ok(log.some(e => e.role === 'gate' && e.kind === 'activity.waiting'))
+    const fallback = log.find(e => e.label === '验收条件原文回退' && e.kind === 'activity.completed')
+    assert.ok(fallback, 'Missing verbatim recovery activity')
+    assert.ok(log.some(e => e.kind === 'activity.dependencies' && JSON.parse(e.detail).requires.includes(fallback.activity_id)))
   }
   await verifyFrame(api, detail.id, log)
   return detail
@@ -186,12 +189,47 @@ async function delegate(api, targetUrl) {
   assert.equal(detail.delegation.design_id, command.design_id)
   assert.equal(detail.delegation.generated, 2)
   assert.equal(detail.delegation.review, '覆盖完整')
+  const [untouched, restored] = detail.delegation.acceptance
+  const [ui, apiText] = detail.delegation.requirement.split('\n')
+  assert.equal(untouched.description, ui)
+  assert.equal(restored.original_description, 'GET /availability 不返回 HTTP 200，available = true。')
+  assert.equal(restored.correction_reason, '原文要求返回 HTTP 200，草稿却要求不返回。')
+  assert.equal(restored.fallback, true)
+  assert.equal(restored.verification, 'exact')
+  assert.equal(restored.description, apiText)
+  assert.deepEqual(detail.delegation.criteria, [ui, apiText])
+  assert.deepEqual(detail.cases.find(c => c.basis === apiText)?.criterion_ids, ['AC-002'])
   assert.equal(detail.cases.length, 2)
   const ids = cases => cases.map(c => c.case_id).sort()
   assert.deepEqual(ids(detail.cases), ids(await api(base + '/cases')))
   assert.equal(detail.runs[0].report.eligible, true)
   console.log('Passed', process.platform, 'P5 source with offline model fixture: import, review, design, admission, HTTP, browser and gate')
+  console.log('Passed', process.platform, 'P7 source: reversed expectation repaired from original evidence before admission')
   return { path, detail }
+}
+
+async function verifyConflict(api, targetUrl) {
+  const project = '配送需求冲突'
+  const { id: pid } = await api('projects', { name: project })
+  const base = 'projects/' + pid + '/cycles'
+  const requirement = '查询上海的配送范围，页面显示“可配送”。\n查询上海的配送范围，页面显示“不可配送”。'
+  const { id: design_id } = await api('designs', { project, requirement })
+  const { revision: design_revision } = await api('designs/' + design_id)
+  const { id } = await api(base + '/delegate', { design_id, design_revision, url: targetUrl,
+    authorized: true, browser_authorized: true, explore: true })
+  const path = base + '/' + id
+  const { current } = await monitor(api, path)
+  const detail = await api(path)
+  assert.equal(detail.status, 'blocked', detail.delegation.issue)
+  const [item] = detail.delegation.acceptance
+  assert.equal(item.verdict, 'clarify')
+  assert.equal(item.issue_kind, 'conflict')
+  assert.deepEqual(item.evidence.map(e => e.text), requirement.split('\n'))
+  assert.equal(detail.delegation.questions.length, 1)
+  assert.ok(current.some(e => e.role === 'reviewer' && e.kind === 'progress' && e.text.includes(item.id)))
+  assert.deepEqual(detail.cases, [])
+  assert.deepEqual(requests, [], 'A disputed requirement must not reach the target')
+  return [project, id, 'conflict']
 }
 
 async function sign(api, path, detail, phase = 'P5') {
@@ -211,6 +249,7 @@ async function verifyHandoff(api, { path, detail }) {
   const reopened = await api(path)
   assert.equal(reopened.status, 'awaiting_signoff')
   assert.equal(reopened.runs[0].report.id, detail.runs[0].report.id)
+  assert.deepEqual(reopened.delegation.acceptance, detail.delegation.acceptance)
   await api(path + '/actions', { revision: reopened.revision, action: 'return',
     note: '验证新一轮测试', report_id: reopened.runs[0].report.id })
   const returned = await api(path)
@@ -278,12 +317,20 @@ try {
     }
   })
   if (!packaged || handoff) {
-    const record = await launch(isolated, true, async api => {
+    const record = await launch(isolated, true, async (api, port) => {
       const result = await delegate(api, url)
       if (!handoff) await sign(api, result.path, result.detail)
+      if (withExplore) {
+        result.conflict = await verifyConflict(api, url)
+        if (!handoff) await verifyPortal(port, ...result.conflict)
+      }
       return result
     })
-    if (handoff) await launch(isolated, false, api => verifyHandoff(api, record))
+    if (handoff) await launch(isolated, false, async (api, port) => {
+      await verifyHandoff(api, record)
+      if (record.conflict) await verifyPortal(port, ...record.conflict)
+    })
+    if (record.conflict) console.log('Passed', process.platform, mode, 'P7 blocked conflict, evidence comparison and clarification control')
   }
   if (withLogin) await verifyLogin({ launch, handoff, page, importRequirement, verifyGate, sign, explore: withExplore })
   if (withExplore) {

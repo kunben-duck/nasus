@@ -2,6 +2,7 @@ const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const {
   fromDefaults, changeAddress, requestFor, position, latestActivities, stages, evidenceLocator,
+  acceptanceLabel, clarificationDetails,
 } = require('../../apps/portal/src/personal/delegation.ts')
 const { supportsBrowser } = require('../../apps/portal/src/personal/cycles.ts')
 
@@ -86,6 +87,29 @@ test('a delegated cycle keeps the node view until there is an actual browser cas
   assert(!supportsBrowser(cycle))
   cycle.cases.push({ auto_ui: true, steps: [] })
   assert(supportsBrowser(cycle))
+})
+
+test('semantic gaps and conflicts show once beside their evidence without discarding other questions', () => {
+  const conflict = { id: 'AC-004', verdict: 'clarify', issue_kind: 'conflict', reason: '重复提交应允许还是拒绝？' }
+  const missing = { id: 'AC-005', verdict: 'clarify', issue_kind: 'missing', reason: '拒绝时提示什么？' }
+  const unsupported = { id: 'AC-003', verdict: 'unsupported', reason: '提交限制被写反' }
+  const questions = ['AC-004 重复提交应允许还是拒绝？', 'AC-005 拒绝时提示什么？', 'AC-004 是否适用于草稿？']
+  assert.deepEqual(clarificationDetails({ acceptance: [unsupported, conflict, missing], questions }),
+    { issues: [conflict, missing], questions: [questions[2]] })
+  assert.deepEqual(clarificationDetails({ questions }), { issues: [], questions })
+  assert.equal(acceptanceLabel(conflict), '具体冲突')
+  assert.equal(acceptanceLabel(missing), '缺少信息')
+  assert.equal(acceptanceLabel({ verdict: 'clarify' }), '需要核对')
+})
+
+test('technical failures, pending corrections and exact fallbacks are distinct from verified rewrites', () => {
+  const correction = { original_description: '同一订单可以重复提交' }
+  assert.deepEqual(clarificationDetails({ acceptance: [correction], questions: [] }), { issues: [], questions: [] })
+  assert.equal(acceptanceLabel({ ...correction, verdict: 'unsupported' }), '与原文不符')
+  assert.equal(acceptanceLabel({ ...correction, verification: 'pending' }), '待语义复核')
+  assert.equal(acceptanceLabel({ ...correction, verification: 'semantic' }), '已自主纠错 · 语义一致')
+  assert.equal(acceptanceLabel({ ...correction, verification: 'exact', fallback: true }), '原文回退 · 原文一致')
+  assert.equal(acceptanceLabel({ verification: 'exact' }), '原文一致')
 })
 
 test('inline activities track the selected run, retain node state, and exclude frame and dependency payloads', () => {

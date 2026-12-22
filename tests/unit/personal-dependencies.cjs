@@ -45,6 +45,22 @@ test('delegated acceptance separates summaries and evidence and distinguishes bi
   assert.match(verified, /关联用例 · C-9/)
   assert.match(verified, /第 1 轮 · 用例复核 → 返回用例生成.*补全预期/)
   assert.doesNotMatch(verified, /重复计费|C-8|查询订单状态/)
+  const source = '同一订单不允许重复提交。'
+  const conflict = '同一订单允许重复提交。'
+  const question = '待付款订单可否再次提交？'
+  const criterion = { id: 'AC-004', description: conflict, verification: 'pending',
+    evidence: [{ text: source, start: 0, end: source.length }] }
+  const blocked = render({ requirement: source + conflict, questions: ['AC-004 ' + question],
+    acceptance: [{ ...criterion, verdict: 'clarify', issue_kind: 'conflict', reason: question,
+      evidence: [...criterion.evidence, { text: conflict, start: source.length, end: source.length + conflict.length }] }],
+  }).split('<fieldset').at(-1)
+  assert.match(blocked, /AC-004 · 验收条件.*同一订单允许重复提交。.*原文证据.*同一订单不允许重复提交。.*同一订单允许重复提交。/)
+  assert.match(blocked, /具体冲突.*待付款订单可否再次提交？.*补充说明.*提交并继续/)
+  assert.equal(blocked.split(question).length, 2)
+  const recovered = render({ requirement: source, acceptance: [{ ...criterion, description: source, verification: 'exact',
+    original_description: conflict, correction_reason: '原文禁止重复提交', fallback: true }] })
+  assert.match(recovered, /同一订单不允许重复提交。.*原文回退.*修正前.*同一订单允许重复提交。.*纠错原因.*原文禁止重复提交/)
+  assert.doesNotMatch(recovered, /<textarea|提交并继续/)
 })
 
 test('dependency view shows actual concurrency, prerequisites and only the replay prefix', async t => {

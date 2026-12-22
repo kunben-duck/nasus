@@ -74,7 +74,7 @@ def _explored(case, row):
 
 def _valid_trace(cycle):
     """Recheck the frozen source and its links at triage and signoff, without calling a model."""
-    from . import delegate_checks, delegate_evidence
+    from . import delegate_checks
 
     d, cases = cycle["delegation"], cycle["cases"]
     if "acceptance" not in d:
@@ -84,23 +84,12 @@ def _valid_trace(cycle):
         items = d["acceptance"]
         if not isinstance(items, list) or not items or [item["description"] for item in items] != d["criteria"]:
             return False
-        # Recompute links on temporary rows. This rechecks every character range
-        # against the frozen brief and answers, without repairing the snapshot.
+        # Recompute links on temporary rows. Binding rechecks the decision and
+        # every character range against the brief without repairing the snapshot.
         rows = [{"source": case["basis"]} for case in cases]
         delegate_checks.check_plan_coverage(cycle, rows)
-        for index, item in enumerate(items, 1):
-            mode, spans = item["verification"], item["evidence"]
-            if item["id"] != f"AC-{index:03d}" or not item["description"].strip():
-                return False
-            if mode == "semantic":
-                if item.get("verdict") != "supported":
-                    return False
-            elif len(spans) != 1:
-                return False
-            elif mode == "exact" and item["description"] != spans[0]["text"]:
-                return False
-            elif mode == "normalized" and not delegate_evidence.normalized_match(item["description"], spans[0]["text"]):
-                return False
+        if any(item["id"] != f"AC-{index:03d}" for index, item in enumerate(items, 1)):
+            return False
         return all(row["criterion_ids"] and row["criterion_ids"] == case["criterion_ids"]
                    for row, case in zip(rows, cases, strict=True))
     except (Conflict, AttributeError, KeyError, TypeError, ValueError):
@@ -335,9 +324,15 @@ def _acceptance_trace(cycle):
     for item in items:
         numbers = [case["number"] for case in cycle["cases"] if item["id"] in case["criterion_ids"]]
         mode = _VERIFIED[item["verification"]]
-        if item["verification"] == "semantic" and item.get("reason"):
-            mode += " · " + item["reason"]
+        if item.get("reason"):
+            mode += f" · {item['reason']}"
         lines.append(_row(item["id"], item["description"], mode, "、".join(numbers)))
+    corrections = [item for item in items if "original_description" in item]
+    if corrections:
+        lines.extend(["", "| 编号 | 处理方式 | 纠错前验收条件 | 具体差异 |", "| --- | --- | --- | --- |"])
+        for item in corrections:
+            lines.append(_row(item["id"], "原文回退" if item.get("fallback") else "自主纠错",
+                              item["original_description"], item["correction_reason"]))
     lines.extend(["", "原文位置按需求正文和依次追加的补充说明计算，各段用换行连接。字符从 0 起计，结束位置不计入。",
                   "", "| 编号 | 片段 | 开始 | 结束 | 原文 |", "| --- | --- | --- | --- | --- |"])
     for item in items:

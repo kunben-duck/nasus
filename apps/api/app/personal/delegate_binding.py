@@ -3,15 +3,40 @@ from __future__ import annotations
 
 import re
 
-from . import case_quality
+from . import case_quality, delegate_evidence
 
 
 _ID = re.compile(r"AC-[0-9]{3}")
-_VERIFIED = ("exact", "normalized", "semantic")
 _MARKER = r"(?im:^[ \t]*(?:【(?:When|Then)】|(?:When|Then)[:：]))"
 _SEPARATORS = r"[\s，,。；;、]|并且|以及|且|\.(?!\d)|" + _MARKER
 _GAP = re.compile(r"(?:" + _SEPARATORS + r"|返回|预期)*")
 _UNUSED = re.compile(r"(?:" + _SEPARATORS + r")*")
+
+
+def _verified(item, requirement):
+    """Enforce the same final decision at planning, case binding and sign-off."""
+    mode, description = item.get("verification"), item.get("description")
+    if not isinstance(description, str) or not description.strip():
+        return False
+    # Older literal matches have no verdict. Never let a stale decision or
+    # incomplete correction record turn an unresolved conflict into a pass.
+    if item.get("verdict", "supported") != "supported" or item.get("issue_kind") or item.get("relink"):
+        return False
+    fallback = item.get("fallback", False)
+    if type(fallback) is not bool or (fallback and mode != "exact"):
+        return False
+    if fallback or "original_description" in item or "correction_reason" in item:
+        if any(not isinstance(item.get(k), str) or not item[k].strip()
+               for k in ("original_description", "correction_reason")):
+            return False
+    if mode == "semantic":
+        return item.get("verdict") == "supported"
+    if len(item["evidence"]) != 1:
+        return False
+    span = item["evidence"][0]
+    if mode == "exact":
+        return description == span["text"] and (not fallback or delegate_evidence.can_restore(requirement, span))
+    return mode == "normalized" and delegate_evidence.normalized_match(description, span["text"])
 
 
 def _ranges(acceptance, requirement):
@@ -22,7 +47,6 @@ def _ranges(acceptance, requirement):
     for item in acceptance:
         key = item.get("id") if isinstance(item, dict) else None
         if (not isinstance(key, str) or not _ID.fullmatch(key) or key in result
-                or item.get("verification") not in _VERIFIED
                 or not isinstance(item.get("evidence"), list) or not item["evidence"]):
             raise ValueError("验收条件编号、原文证据或核验结果无效，请重新评估。")
         spans = result[key] = []
@@ -35,6 +59,8 @@ def _ranges(acceptance, requirement):
                     or not case_quality.quoted(text, requirement)):
                 raise ValueError(f"{key} 的原文位置、顺序或否定条件不一致，请重新核对。")
             spans.append((start, end))
+        if not _verified(item, requirement):
+            raise ValueError(f"{key} 的验收条件、复核结论或纠错记录与原文证据不一致。")
     return result
 
 

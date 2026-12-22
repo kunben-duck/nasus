@@ -127,9 +127,7 @@ def _locate(fragment, text, folded, offsets, legacy):
 
 
 def _guard(description, source):
-    """Hard contradictions cannot be overruled by a positive model verdict."""
-    if len(_NEGATIVE.findall(description)) != len(_NEGATIVE.findall(source)):
-        raise ValueError("条件描述与证据的否定限制不符，请核对原意。")
+    """Guard concrete inputs and actions. Negation scope needs semantic review."""
     if any(word.casefold() not in source.casefold() for word in _WRITE.findall(description)):
         raise ValueError("条件描述引入了缺少原文依据的写入操作。")
     if _REQUEST.search(description) and _REQUEST.findall(description) != _REQUEST.findall(source):
@@ -156,6 +154,52 @@ def _guard(description, source):
             offset = index + len(value)
 
 
+def can_restore(requirement: str, span: dict) -> bool:
+    """Only an intact, unique statement may replace a rejected paraphrase locally."""
+    start, end, text = span["start"], span["end"], span["text"]
+    if (not text.strip() or len(text) > 2000 or re.search(r"[。\n\r]\s*\S", text)
+            or not 0 <= start < end <= len(requirement)
+            or requirement[start:end] != text or requirement.find(text) != start
+            or requirement.find(text, start + 1) >= 0):
+        return False
+    before = requirement[:start].rstrip(" \t")
+    after = requirement[end:].lstrip(" \t")
+    stops = "。！!？?\n\r"
+    if before and before[-1] not in stops and not (before.endswith(".") and requirement[start - 1].isspace()):
+        return False
+    if (after and text[-1] not in stops and after[0] not in stops
+            and not (text.endswith(".") and requirement[end].isspace()) and not re.match(r"\.(?:\s|$)", after)):
+        return False
+    # Do not promote a subordinate clause, a cropped list of workflow steps,
+    # or text lifted out of a longer instruction into a stand-alone rule.
+    try:
+        _boundary(requirement, start, end)
+    except ValueError:
+        return False
+    return True
+
+
+def original_span(requirement, item):
+    """After a multi-part correction only lift adjacent text, never bridge omitted rules."""
+    parts = item["evidence"]
+    if len(parts) > 1:
+        if not item.get("original_description"):
+            return None
+        for left, right in zip(parts, parts[1:]):
+            if not re.fullmatch(r"(?:[\s，,、]|返回|预期)*", requirement[left["end"]:right["start"]]):
+                return None
+    start, end = parts[0]["start"], parts[-1]["end"]
+    span = dict(start=start, end=end, text=requirement[start:end])
+    if not normalized_match(item["description"], span["text"]) and can_restore(requirement, span):
+        return span
+    return None
+
+
+def verify_support(item):
+    """A review request can include conflicting facts, a supported verdict cannot."""
+    _guard(item["description"], "\n".join(part["text"] for part in item["evidence"]))
+
+
 def resolve(items, requirement: str) -> list[dict]:
     """Resolve each criterion independently. Multi-span evidence always requires review."""
     folded, offsets = _canonical(requirement)
@@ -178,7 +222,11 @@ def resolve(items, requirement: str) -> list[dict]:
             if key in seen:
                 raise ValueError("验收条件重复，请按独立场景整理。")
             seen.add(key)
-            if len(spans) == 1 and source == description == excerpts[0]:
+            if not legacy and item.get("needs_review"):
+                # Compare competing facts only after the reviewer has had a
+                # chance to identify an actual conflict in the quoted sources.
+                verification = "pending"
+            elif len(spans) == 1 and source == description == excerpts[0]:
                 verification = "exact"
             elif len(spans) == 1 and normalized_match(description, source):
                 verification = "normalized"

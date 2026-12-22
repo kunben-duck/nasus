@@ -33,7 +33,8 @@ const states = new Map([
 const preparation = flowStages.slice(0, 5)
 const labels = new Map<string, Stage>([
   ['需求质量与风险评估', 'analysis'], ['历史覆盖与代码影响', 'analysis'], ['历史用例覆盖', 'analysis'],
-  ['验收语义一致性复核', 'analysis'], ['测试点设计与历史复用', 'planning'],
+  ['验收语义一致性复核', 'analysis'], ['验收条件自主纠错', 'analysis'], ['验收条件原文回退', 'analysis'],
+  ['测试点设计与历史复用', 'planning'],
   ['独立用例质量与覆盖复核', 'review'], ['操作依据与授权核对', 'review'],
   ['复核通过 · 自动纳入', 'admission'], ['失败归因复核', 'defects'], ['回归覆盖复核', 'defects'],
 ])

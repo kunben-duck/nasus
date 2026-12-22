@@ -152,8 +152,12 @@ def replay(db, key, digest):
 
 
 def get(db, project, identifier):
-    return json.loads(one(db, "SELECT data FROM test_cycles WHERE project_id=? AND id=?",
-                          project, identifier)[0])
+    cycle = json.loads(one(db, "SELECT data FROM test_cycles WHERE project_id=? AND id=?",
+                           project, identifier)[0])
+    if cycle["status"] == "blocked" and "delegation" in cycle:
+        from . import delegate_store
+        delegate_store.upgrade_blocker(cycle)
+    return cycle
 
 
 def summaries(db, project):

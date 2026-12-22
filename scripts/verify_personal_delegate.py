@@ -18,6 +18,7 @@ def respond(url, key, body, *, on_delta=None):
     ui = "在城市输入框输入“上海”，点击“查询”按钮，页面显示“可配送”。"
     api = "GET /availability 返回 HTTP 200，available = true。"
     goal = "查询上海的配送范围，页面显示“可配送”。"
+    conflict = goal + "\n查询上海的配送范围，页面显示“不可配送”。"
     submit = "点击“新增工单”，在标题输入框输入“设备检修”，点击“提交”"
     approve = "点击“审批通过”"
     workflow = f"{submit}，页面显示“待审批”；{approve}，页面显示“已通过”。"
@@ -26,12 +27,25 @@ def respond(url, key, body, *, on_delta=None):
     elif "验收语义一致性" in system and user.get("requirement") == goal:
         if [c["id"] for c in user["acceptance"]] != ["AC-001"]:
             raise AssertionError("The reviewer must receive the pending criterion")
-        result = dict(checks=[dict(id="AC-001", verdict="supported", reason="条件与原文一致")])
+        result = dict(checks=[dict(id="AC-001", verdict="supported", reason="不能缺少提示与显示提示语义一致")])
+    elif "验收语义一致性" in system and user.get("requirement") == ui + "\n" + api:
+        if [c["id"] for c in user["acceptance"]] != ["AC-002"]:
+            raise AssertionError("A verbatim UI criterion must not be rewritten with the API draft")
+        result = dict(checks=[dict(id="AC-002", verdict="unsupported", reason="原文要求返回 HTTP 200，草稿却要求不返回。")])
+    elif "验收语义一致性" in system and user.get("requirement") == conflict:
+        result = dict(checks=[dict(id="AC-001", verdict="clarify", issue_kind="conflict",
+                                   reason="同一上海查询要求显示相反的配送状态，应显示哪一种？")])
     elif "需求质量评估" in system and user["requirement"] == ui + "\n" + api:
-        result = dict(summary="可验证", risks=[], questions=[], criteria=[ui, api])
+        # The API draft reverses the expected status. A correction must use
+        # this complete source sentence and leave the other criterion intact.
+        result = dict(summary="可验证", risks=[], questions=[], criteria=[
+            ui, dict(description="GET /availability 不返回 HTTP 200，available = true。", sourceEvidence=[api])])
+    elif "需求质量评估" in system and user["requirement"] == conflict:
+        result = dict(summary="待核对配送状态", risks=[], questions=[], criteria=[
+            dict(description="上海配送范围查询后应显示“可配送”", sourceEvidence=conflict.splitlines())])
     elif "需求质量评估" in system and user["requirement"] == goal:
         result = dict(summary="有业务预期", risks=[], questions=[], criteria=[
-            dict(description="上海配送范围查询后应显示“可配送”", sourceEvidence=["查询上海的配送范围，", "页面显示“可配送”。"])])
+            dict(description="上海配送范围查询后，页面不能缺少“可配送”提示", sourceEvidence=["查询上海的配送范围，", "页面显示“可配送”。"])])
     elif "需求质量评估" in system and user["requirement"] == workflow:
         result = dict(summary="有中间状态和最终预期", risks=[], questions=[], criteria=[workflow])
     elif "revisable_ids" in user and user["requirement"] == workflow:

@@ -155,7 +155,8 @@ class DelegationTests(unittest.TestCase):
             self.hook = reject
             self.start()
             d = self.run_once("blocked")
-            self.assertTrue(d["delegation"]["questions"])
+            self.assertFalse(d["delegation"]["questions"])
+            self.assertIn("授权重试", d["delegation"]["issue"])
             self.assertFalse(d["cases"])
         self.visit.assert_not_called()
         with self.ws.transaction() as db:
