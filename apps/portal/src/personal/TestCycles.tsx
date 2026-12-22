@@ -1,15 +1,17 @@
-import { lazy, Suspense, useEffect, useRef, useState } from 'react'
-import { api, errorText, readOutput } from './api'
+import { lazy, Suspense, useState } from 'react'
+import { readOutput } from './api'
+import { useCycle, useReading } from './useCycle'
 import { CycleSetup, SupplementSetup } from './CycleSetup'
 import { AutoCycleSetup } from './AutoCycleSetup'
 import { CycleOutput } from './CycleOutput'
 import { DelegateSetup, type DelegateProps } from './DelegateSetup'
 import { DelegateProgress, DelegateSupplement } from './DelegateProgress'
+import { MasterPlan } from './MasterPlan'
 import { CycleLogin } from './LoginPanel'
 import { position, stages } from './delegation'
 import type { BrowserTarget } from './browserTracks'
 import {
-  cycleLabels, cyclePath, issueLabels, resultLabels, runLabels, supportsBrowser, browserLabels, uiStepText,
+  cycleLabels, cyclePath, issueLabels, resultLabels, runLabels, supportsBrowser, browserLabels, uiStepText, reportCoverage,
   type Action, type Cycle,
   type CycleStatus, type CycleSummary, type Issue, type Report, type Run,
 } from './cycles'
@@ -36,42 +38,6 @@ function time(raw: string) {
 }
 function textOf(data: unknown) {
   return typeof data === 'string' ? data : JSON.stringify(data)
-}
-
-// Poll after each response. Project/cycle changes and writes retire the old reader.
-function useReading<T extends Cycle | CycleSummary[]>(path: string) {
-  const [version, setVersion] = useState(0)
-  const [state, setState] = useState<{ version: number; value?: T; error?: string }>({ version: -1 })
-  useEffect(() => {
-    let disposed = false
-    let timer: number
-    async function read() {
-      let delay = 5000
-      try {
-        const value = await api<T>(path)
-        if (disposed) return
-        setState({ value, version })
-        if (!Array.isArray(value) && value.status === 'released') return
-        if (!Array.isArray(value) && active(value.status)) delay = 1300
-      } catch (e) {
-        if (disposed) return
-        setState(old => ({ ...old, version, error: errorText(e) }))
-      }
-      if (!document.hidden) timer = window.setTimeout(read, delay)
-    }
-    function visible() {
-      if (document.hidden) window.clearTimeout(timer)
-      else setVersion(v => v + 1)
-    }
-    document.addEventListener('visibilitychange', visible)
-    void read()
-    return () => {
-      disposed = true
-      window.clearTimeout(timer)
-      document.removeEventListener('visibilitychange', visible)
-    }
-  }, [path, version])
-  return { ...state, refresh: () => setVersion(v => v + 1), refreshing: state.version !== version }
 }
 
 export function Cycles(props: Props) {
@@ -146,38 +112,8 @@ function CyclePage({ id, projectId, onAsk, back, start, delegate, enabled }: {
   delegate: (id: string) => void; enabled: boolean
   id: string; projectId: string; onAsk: Props['onAsk']; back: () => void; start: (mode: 'manual' | 'auto') => void
 }) {
-  const path = cyclePath(projectId) + '/' + encodeURIComponent(id)
-  const { value: cycle, error, refresh, refreshing } = useReading<Cycle>(path)
-  const [writing, setWriting] = useState(false)
-  const [warning, warn] = useState('')
   const [supplement, edit] = useState(false)
-  const pending = useRef(false)
-  const keys = useRef(new Map<string, string>())
-  const disabled = !enabled || writing || refreshing || !!error
-
-  async function send(command: Command) {
-    if (!cycle || pending.current || disabled) return false
-    const body = { ...command, revision: cycle.revision }
-    const input = JSON.stringify(body)
-    // An ambiguous POST may already have reached the launcher. Reuse that
-    // command's key on explicit resubmission, never auto-repeat a write.
-    const key = keys.current.get(input) ?? crypto.randomUUID()
-    keys.current.set(input, key)
-    pending.current = true
-    setWriting(true)
-    warn('')
-    try {
-      await api(path + '/actions', body, key)
-      return true
-    } catch (e) {
-      warn(errorText(e) + (e instanceof TypeError ? ' 操作可能已送达，请先核对最新记录。' : ''))
-      return false
-    } finally {
-      pending.current = false
-      setWriting(false)
-      refresh()
-    }
-  }
+  const { cycle, path, refresh, refreshing, writing, warning, error, disabled, send } = useCycle(id, projectId, enabled)
   return <>
     <div className="cyLine">
       <button className="cyLink" disabled={writing} onClick={back}><i aria-hidden="true">arrow_back</i>返回周期列表</button>
@@ -240,11 +176,13 @@ function CycleDetails({ cycle, path, onAsk, start, supplement, ...controls }: Co
   return <>
     <header className="cyHead">
       <div><h1>{cycle.title}</h1><small>{cycle.environment} · 构建 {cycle.build} · 更新于 {time(cycle.updated_at)}</small></div>
-      <span className="cyBadge" data-state={status}>{needsAnswer ? '待补充需求' : cycleLabels[status]}</span>
+      <span className="cyBadge" data-state={status}>{cycle.delegation?.requires_new_cycle ? '需重新核对范围'
+        : cycle.delegation?.can_continue ? '可按已有信息继续' : needsAnswer ? '待补充需求' : cycleLabels[status]}</span>
       <button className="cyLink" onClick={() => onAsk(reference(cycle, run))}>引用到对话</button>
     </header>
     <div className="cyOverview">
       <DelegateProgress cycle={cycle} {...controls} />
+      <MasterPlan cycle={cycle} run={run} />
       {!preparing && <div className="cyLine">
         <strong>已纳入 {cycle.cases.length} 条用例</strong>
         <small>{cycle.runs.length} 次运行 · {outstanding} 项未关闭</small>
@@ -303,7 +241,7 @@ function CycleDetails({ cycle, path, onAsk, start, supplement, ...controls }: Co
   </>
 }
 
-function RunControls({ cycle, send, disabled }: Controls & { cycle: Cycle }) {
+export function RunControls({ cycle, send, disabled }: Controls & { cycle: Cycle }) {
   const [action, setAction] = useState<'retry' | 'regress'>()
   const [build, setBuild] = useState('')
   const [agreed, consent] = useState(false)
@@ -351,7 +289,7 @@ function RunControls({ cycle, send, disabled }: Controls & { cycle: Cycle }) {
   </>
 }
 
-function RunSummary({ run, total }: { run: Run; total: number }) {
+export function RunSummary({ run, total }: { run: Run; total: number }) {
   const report = run.report
   const size = report?.total ?? total
   return <>
@@ -480,7 +418,7 @@ function Issues({ cycle, evidence, inspect, ...controls }: Controls & {
   </>
 }
 
-function IssueControls({ issue, send, disabled }: Controls & { issue: Issue }) {
+export function IssueControls({ issue, send, disabled }: Controls & { issue: Issue }) {
   const [owner, setOwner] = useState(issue.owner)
   const [note, setNote] = useState('')
   async function submit(action: 'file' | 'assign' | 'fixed') {
@@ -498,8 +436,28 @@ function IssueControls({ issue, send, disabled }: Controls & { issue: Issue }) {
   </fieldset>
 }
 
-function ReportView({ cycle, run, latest, path, ...controls }: Controls & {
-  cycle: Cycle; run: Run; latest: boolean; path: string
+function ReportCoverage({ report, cases }: { report: Report; cases: Cycle['cases'] }) {
+  const coverage = reportCoverage(report, cases)
+  if (!coverage) return null
+  return <details className="cyFold dgCoverage">
+    <summary>本轮验收条件 · {coverage.rows.length} 项
+      {(['passed', 'failed', 'unverified'] as const).map(status =>
+        <span className="cyBadge" data-state={status} key={status}>{resultLabels[status]} {coverage.counts[status]}</span>)}
+    </summary>
+    <ol>{coverage.rows.map(({ criterion, status, checks }, i) => <li key={i}>
+      <span className="cyBadge" data-state={status}>{resultLabels[status]}</span>{criterion}
+      {checks.length ? <ul>{checks.map(({ number, step, assertions, status }, j) =>
+        <li className="cyLine" key={j}>
+          <strong>{number} · 原用例第 {step} 步</strong>
+          <small>{assertions.length ? '本轮断言步骤 ' + assertions.join('、') : '未找到对应断言'}</small>
+          <span className="cyBadge" data-state={status}>{resultLabels[status]}</span>
+        </li>)}</ul> : <small className="dgMissing">无有效关联</small>}
+    </li>)}</ol>
+  </details>
+}
+
+export function ReportView({ cycle, run, latest, path, readOnly, ...controls }: Controls & {
+  cycle: Cycle; run: Run; latest: boolean; path: string; readOnly?: boolean
 }) {
   const [error, warn] = useState('')
   const [saving, save] = useState(false)
@@ -537,16 +495,17 @@ function ReportView({ cycle, run, latest, path, ...controls }: Controls & {
     {signed && <div className="cyOverview">
       <strong>{signature.name} · 构建 {signature.build} · {time(signature.at)}</strong><p>{signature.note}</p>
     </div>}
+    <ReportCoverage report={report} cases={cycle.cases} />
     <div className="cyReport taskMarkdown">
       <Suspense fallback={<pre>{report.markdown}</pre>}><MarkdownRenderer content={report.markdown} /></Suspense>
     </div>
-    {latest && cycle.status === 'waiting_login' && cycle.login_resume === 'awaiting_signoff' &&
+    {!readOnly && latest && cycle.status === 'waiting_login' && cycle.login_resume === 'awaiting_signoff' &&
       <p role="alert" className="cyWarn">登录已失效，本次签署尚未完成。
         <button type="button" className="cyLink"
           onClick={() => document.getElementById('cycle-reauth')?.scrollIntoView({ block: 'center' })}>
           前往登录</button>
       </p>}
-    {allowed && <Approval report={report} build={run.build} {...controls} />}
+    {!readOnly && allowed && <Approval report={report} build={run.build} {...controls} />}
   </>
 }
 

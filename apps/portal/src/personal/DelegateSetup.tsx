@@ -2,7 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, errorText, pending, type Design, type Summary } from './api'
 import type { RoleProps } from './tasks'
 import { cyclePath } from './cycles'
-import { changeAddress, fromDefaults, requestFor, type ProjectDefaults } from './delegation'
+import { changeAddress, fromDefaults, requestFor, withProjectSkills, type ChatOrigin, type ProjectDefaults } from './delegation'
+import { useProjectSkills } from './useProjectSkills'
 import { EnvironmentFields } from './CycleSetup'
 import { LoginOption } from './LoginPanel'
 import { loginReady, type LoginChoice } from './cycleLogin'
@@ -13,9 +14,10 @@ export type DelegateProps = RoleProps & {
   importDocument: () => void
 }
 
-type Setup = DelegateProps & {
-  projectId: string; project: string; initialId: string; cancel: () => void; done: (id: string) => void
-}
+type Setup = Omit<DelegateProps, 'importDocument'> & {
+  projectId: string; project: string; cancel: () => void; done: (id: string) => void
+} & ({ chat: ChatOrigin; initialId?: never; importDocument?: never; reconcile: () => void }
+  | { chat?: never; initialId: string; importDocument: () => void; reconcile?: never })
 
 export function DelegateSetup(props: Setup) {
   const [defaults, load] = useState<ProjectDefaults>()
@@ -40,11 +42,15 @@ export function DelegateSetup(props: Setup) {
   return <DelegateForm {...props} defaults={defaults} />
 }
 
-function DelegateForm({ projectId, project, initialId, designs, models, config, roleError, reloadRoles,
+function DelegateForm({ projectId, project, initialId, chat, reconcile, designs, models, config, roleError, reloadRoles,
   settings, importDocument, cancel, done, defaults }:
   Setup & { defaults: ProjectDefaults }) {
-  const [selection, select] = useState(() => ({ id: initialId, revision: designs.find(d => d.id === initialId)?.revision }))
-  const [data, set] = useState(() => fromDefaults(defaults))
+  const [selection, select] = useState(() => chat
+    ? { id: chat.proposal.design_id, revision: chat.proposal.design_revision }
+    : { id: initialId, revision: designs.find(d => d.id === initialId)?.revision })
+  const [options, set] = useState(() => fromDefaults(defaults))
+  const catalog = useProjectSkills(projectId)
+  const { data, off, disabled } = withProjectSkills(options, catalog.skills)
   const [error, warn] = useState('')
   const [busy, block] = useState(false)
   const pendingRequest = useRef(false)
@@ -54,8 +60,10 @@ function DelegateForm({ projectId, project, initialId, designs, models, config, 
   const active = models.find(m => m.active)
   const analyst = models.find(m => m.id === (config?.analyst ?? active?.id))
   const generator = models.find(m => m.id === (config?.generator ?? active?.id))
+  const controller = models.find(m => m.id === (config?.controller ?? active?.id ?? analyst?.id))
   const authenticated = loginReady(data.login, projectId, url)
-  const ready = design && !pending(design.status) && url.trim() && config && analyst && generator && authenticated
+  const noExecutor = off.has('ui-automation') && off.has('api-testing')
+  const ready = !catalog.loading && !noExecutor && design && !pending(design.status) && url.trim() && config && analyst && generator && authenticated
   const changeLogin = useCallback((login: LoginChoice) => {
     set(previous => ({ ...previous, login, allow_writes: false }))
     warn('')
@@ -68,13 +76,14 @@ function DelegateForm({ projectId, project, initialId, designs, models, config, 
     block(true)
     warn('')
     try {
-      const body = requestFor(projectId, design, data)
+      const body = requestFor(projectId, design, data, chat)
       const fingerprint = JSON.stringify(body)
       const key = keys.current.get(fingerprint) ?? crypto.randomUUID()
       keys.current.set(fingerprint, key)
       const result = await api<{ id: string }>(cyclePath(projectId) + '/delegate', body, key)
       done(result.id)
     } catch (e) {
+      reconcile?.()
       warn(errorText(e) + (e instanceof TypeError ? ' 请求可能已送达。请先查看周期列表，原样再次提交会沿用相同请求标识。' : ''))
     } finally {
       pendingRequest.current = false
@@ -89,7 +98,7 @@ function DelegateForm({ projectId, project, initialId, designs, models, config, 
       <button type="button" onClick={cancel}>取消</button>
     </div>
     <section className="csBlock">
-      <div className="csLine">
+      {chat ? <strong>本轮需求 · {design?.title} · v{chat.proposal.design_revision}</strong> : <div className="csLine">
         <label className="csGrow">测试需求<select aria-label="测试需求" value={design?.id ?? ''}
           onChange={e => {
             const id = e.target.value
@@ -103,9 +112,10 @@ function DelegateForm({ projectId, project, initialId, designs, models, config, 
           </option>)}
         </select></label>
         <button type="button" onClick={importDocument}><i aria-hidden="true">upload_file</i>新增需求</button>
-      </div>
+      </div>}
       {design && <Requirement key={design.id + design.revision} design={design} />}
-      {selection.id && !design && <p className="cyWarn">该需求版本已失效，请重新选择本项目的需求。</p>}
+      {selection.id && !design && <p className="cyWarn">{chat
+        ? '本轮需求版本已失效，请在新消息中引用最新需求重新发起。' : '该需求版本已失效，请重新选择本项目的需求。'}</p>}
       {!designs.length && <p>本项目还没有可用需求。请先新增需求，粘贴正文或上传文件。</p>}
       <label>被测系统地址<input type="url" value={url} autoComplete="off" maxLength={2048}
         placeholder="https://qa.example.com/app#/orders" aria-required="true"
@@ -120,13 +130,14 @@ function DelegateForm({ projectId, project, initialId, designs, models, config, 
         断言失败时自动创建本地缺陷单</label>
       <details>
         <summary>更多设置</summary>
-        <EnvironmentFields target={target} set={target => set({ ...data, target })} automatic delegated />
-        <label className="csCheck"><input type="checkbox" checked={include_code}
+        <EnvironmentFields target={target} set={target => set({ ...data, target })} automatic delegated
+          reviewDisabled={catalog.loading || off.has('parallel-review')} />
+        <label className="csCheck"><input type="checkbox" checked={include_code} disabled={catalog.loading || off.has('code-analysis')}
           onChange={e => set({ ...data, include_code: e.target.checked })} />
           引用本项目已授权的代码分析摘要，辅助评估变更影响</label>
         <label className="csCheck"><input type="checkbox" checked={model_planning}
           onChange={e => set({ ...data, model_planning: e.target.checked })} />
-          本机无法完整解析页面操作时，允许分析模型辅助理解用例</label>
+          允许模型辅助理解浏览器用例，并为多条独立只读用例安排执行顺序</label>
       </details>
       <label className="csCheck"><input type="checkbox" checked={remember}
         onChange={e => set({ ...data, remember: e.target.checked })} />
@@ -135,15 +146,23 @@ function DelegateForm({ projectId, project, initialId, designs, models, config, 
       <div className="csPrivacy">
         <div className="cyLine">
           <strong>授权范围 · 仅此需求</strong>
-          <button type="button" className="cyLink cyPush" onClick={settings}>
+          <button type="button" className="cyLink cyPush" onClick={catalog.open} aria-haspopup="dialog">管理技能</button>
+          <button type="button" className="cyLink" onClick={settings}>
             <i aria-hidden="true">tune</i>模型设置</button>
         </div>
+        {catalog.loading && <p role="status">正在核对项目技能…</p>}
+        {catalog.error && <p className="csWarn" role="alert">项目技能读取失败。{catalog.error}
+          <button type="button" className="cyLink" onClick={catalog.reload}>重新读取</button></p>}
+        {!!disabled.length && <p className="csWarn">项目已停用 · {disabled.map(item => item.name).join('、')}</p>}
+        {noExecutor && <p className="csWarn" role="alert">请在项目技能中启用浏览器自动化或接口测试。</p>}
         {!config ? <p>{roleError ? <>{roleError} <button type="button" onClick={reloadRoles}>重新读取模型</button></> : '正在读取模型配置…'}</p>
           : analyst && generator
-          ? <p>分析 · {analyst.name} · 用例生成 · {generator.name}</p>
+          ? <p>分析 · {analyst.name} · 用例生成 · {generator.name}{model_planning && controller && ' · 主控排序 · ' + controller.name}</p>
           : <p className="csWarn">请先在模型设置中添加并启用支持 JSON 输出的模型。</p>}
-        <p>将向所选外部模型发送需求、补充说明和相关已确认用例{include_code && '，含项目代码分析摘要'}。多次模型调用可能计费。</p>
-        <p>nasus 将自动纳入复核通过的用例（最多 50 条），使用隔离浏览器或按需求中明确的接口执行测试，并在本机保存证据与截图。最终准出由你签署。</p>
+        <p>将向所选外部模型发送需求和补充说明{!off.has('history-search') && '、相关已确认用例'}{include_code && '、项目代码分析摘要'}。模型调用可能计费。</p>
+        <p>nasus 只依据需求原文和你的补充说明，尝试修正格式、补齐遗漏的测试点{!off.has('case-repair') && '，或修正能明确定位到具体用例的问题'}。
+          自动纠错次数有限，可能额外调用模型并产生费用。缺少业务依据时会请你补充。</p>
+        <p>本机主控会自主制定计划，纳入复核通过的用例（最多 50 条）。测试按本轮授权使用隔离浏览器或需求中明确的接口，在本机保存证据和截图。最终准出由你签署。</p>
         {data.login !== 'off' && <p>{authenticated
           ? '授权后，nasus 会使用已确认的登录执行同源页面操作、接口用例和构建检查。'
           : '请先在上方完成统一认证。'}</p>}
@@ -153,7 +172,7 @@ function DelegateForm({ projectId, project, initialId, designs, models, config, 
         <p>{target.auto_regress ? '等待修复期间将轮询构建，发现新版本后自动回归。'
           : '未开启自动回归。可在更多设置中配置构建检查路径，也可在修复后手动发起回归。'}</p>
         {(target.parallel_review || model_planning) && <p>已开启额外模型调用
-          {target.parallel_review && ' · 失败归因和回归覆盖'}{model_planning && ' · 浏览器用例理解'}</p>}
+          {target.parallel_review && ' · 失败归因和回归覆盖'}{model_planning && ' · 辅助理解浏览器用例并为独立只读用例排序'}</p>}
       </div>
       {error && <p className="csWarn" role="alert">{error}</p>}
       <div className="csTools">

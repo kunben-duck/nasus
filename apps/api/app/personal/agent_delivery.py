@@ -8,7 +8,7 @@ from threading import Lock
 from langchain_core.tools import tool
 
 from . import agent_artifacts as items, agent_cases, agent_generation, agent_regression, provider
-from . import case_output, case_quality, code_git, code_index, code_tree, impact, node_output, project_context
+from . import case_output, case_quality, chat_cycle, code_git, code_index, code_tree, impact, node_output, project_context
 from .design import Case
 from .agent_budget import check_current
 from .planning import BATCH_SIZE
@@ -161,6 +161,11 @@ class Delivery:
         if selected:
             data["引用资料"] = self.inputs["requirement"]
             data["历史澄清"] = self.inputs.get("clarifications", [])
+        # A delegated cycle advances outside the model graph. Only provide
+        # aggregate results, never its target, login, raw evidence or authorization.
+        with self.ws.transaction() as db:
+            if proposal := chat_cycle.latest(db, self.task):
+                data["最近全程测试记录"] = proposal.get("summary", "尚未授权执行")
         project_context.add_context(data, self.inputs)
         return encode(data)
 
@@ -173,7 +178,9 @@ class Delivery:
                 return "请输入要查找的词或轮次 ID。"
             with self.ws.transaction() as db:
                 check_current(db, self.task)
-                rows = db.execute("""SELECT m.turn_id,m.role,substr(m.content,1,1400) AS message,
+                rows = db.execute("""SELECT m.turn_id,m.role,substr(coalesce(
+                    CASE WHEN m.role='assistant' THEN json_extract(w.progress,'$.test_proposal.summary') END,
+                    m.content),1,1400) AS message,
                     CASE WHEN m.role='user' THEN substr(json_extract(w.inputs,'$.requirement'),1,1800) END AS source
                     FROM agent_messages m LEFT JOIN agent_work w ON w.turn_id=m.turn_id AND w.task_id=m.task_id
                     WHERE m.task_id=? AND m.turn_id!=? AND (m.turn_id=? OR instr(m.content,?)>0 OR

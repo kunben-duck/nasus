@@ -4,7 +4,8 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 
-from . import case_output, cycle_events, cycle_frames, cycle_quality, cycle_runner, cycle_store as store, cycle_ui, node_output
+from . import (case_output, controller_actions, controller_plan, cycle_events, cycle_frames, cycle_quality,
+               cycle_store as store, cycle_ui, node_output)
 from .storage import Conflict, new_id
 
 
@@ -35,12 +36,18 @@ def _checkpoint(db, cycle):
     # always finish once, even if the pause command races the HTTP response.
     current = _current(db, cycle)
     if current["status"] != "paused":
-        return True
+        return current
     run_id = current["runs"][-1]["id"]
     current["_active"] = False
     event(db, current, run_id, "controller", "nasus", "activity.waiting", "已暂停，保留本轮已完成的结果")
     store.save(db, current, bump=False)
-    return False
+    return None
+
+
+def _invoke(cycle, skill, legacy, *args):
+    if "_skills" not in cycle:
+        return legacy(*args)
+    return controller_plan.invoke(cycle, skill, *args)
 
 
 def _prepare(service, cycle, case, requires):
@@ -128,29 +135,28 @@ def _case(service, cycle, case, requires):
         raise InterruptedError("cycle stopped")
     if changed or (case.get("auto_ui") and not case["steps"]):
         result = dict(case_id=cid, status="unverified", summary=changed or case["plan_error"], steps=[], duration_ms=0)
-    elif browser:
-        from . import cycle_ui_runner
-        if case.get("auto_ui"):
-            case = {**case, "entry_path": cycle["entry_path"]}
-        if cycle.get("login_required"):
-            result = service.logins.execute_ui(cycle, case, progress, frame=frame, stopping=service.stop.is_set)
-        else:
-            result = cycle_ui_runner.execute(cycle["origin"], case, progress, allow_writes=cycle["allow_writes"],
-                                             frame=frame, stopping=service.stop.is_set)
-    elif cycle.get("login_required"):
-        result = service.logins.execute_http(cycle, case, progress)
     else:
-        result = cycle_runner.execute(cycle["origin"], case, progress)
+        skill, action = (("ui-automation", controller_actions.run_ui) if browser else
+                         ("api-testing", controller_actions.run_http))
+        result = _invoke(cycle, skill, action, service, cycle, case, progress, frame)
+    if result["case_id"] != cid:
+        raise Conflict("用例执行结果与本轮授权编号不一致。")
     status = {"passed": "completed", "failed": "failed", "unverified": "unknown"}[result["status"]]
     with service.ws.transaction(write=True) as db:
         current = _current(db, cycle)
         run = current["runs"][-1]
         run["results"].append(result)
         run.setdefault("activities", {})[cid] = node[0]
+        if "_skills" in current:
+            controller_plan.observe(current, result)
         event(db, current, *node, "execution.result", result["summary"])
         event(db, current, *node, "activity." + status, result["summary"])
         store.save(db, current, bump=False)
     return node[0]
+
+
+def _writes(case, allow_writes):
+    return allow_writes if cycle_ui.browser_case(case) else any(step["method"] != "GET" for step in case["steps"])
 
 
 def _batches(cases, priority, allow_writes=False, *, max_batch=3):
@@ -160,8 +166,7 @@ def _batches(cases, priority, allow_writes=False, *, max_batch=3):
         for case in cases:
             if (case["case_id"] in priority) != first:
                 continue
-            write = (allow_writes if cycle_ui.browser_case(case) else
-                     any(step["method"] != "GET" for step in case["steps"]))
+            write = _writes(case, allow_writes)
             if batch and write:
                 yield batch
                 batch = []
@@ -171,6 +176,24 @@ def _batches(cases, priority, allow_writes=False, *, max_batch=3):
                 batch = []
         if batch:
             yield batch
+
+
+def _planned_batch(current, parallelism):
+    """A controller may reorder the remaining work, never change or replay a case."""
+    run = current["runs"][-1]
+    done = {result["case_id"] for result in run["results"]}
+    pending = {case["case_id"]: case for case in current["cases"] if case["case_id"] not in done}
+    requested = controller_plan.next_batch(current)
+    if not requested and not pending:
+        return []
+    ids = [item["case_id"] for item in requested]
+    if (not ids or len(ids) > parallelism or len(ids) != len(set(ids))
+            or any(cid not in pending or cid not in run["case_ids"] for cid in ids)):
+        raise Conflict("调度批次与本轮授权范围或已完成记录不一致，已停止执行。")
+    batch = [pending[cid] for cid in ids]
+    if len(batch) > 1 and (current["allow_writes"] or any(_writes(case, False) for case in batch)):
+        raise Conflict("授权写入的任务不能与其他用例并行，已停止执行。")
+    return batch
 
 
 def _verify(service, cycle, check_build, requires, label):
@@ -224,32 +247,50 @@ def execute(service, cycle, check_build):
     check, error = _verify(service, cycle, check_build, [run["admission"]] if run.get("admission") else [], "执行前检查")
     requires = [check, *run.get("activities", {}).values()]
     if not error:
-        completed = {r["case_id"] for r in run["results"]}
-        remaining = [case for case in cycle["cases"] if case["case_id"] not in completed]
         # A signed-in run owns one interactive tab. Never queue another authorized
         # operation behind an expired login or overlap that tab across cases.
         parallelism = 1 if cycle.get("login_required") else 3
+        legacy = None
+        if "_skills" not in cycle:
+            completed = {r["case_id"] for r in run["results"]}
+            remaining = [case for case in cycle["cases"] if case["case_id"] not in completed]
+            legacy = _batches(remaining, run["priority"], cycle["allow_writes"], max_batch=parallelism)
         with ThreadPoolExecutor(max_workers=parallelism, thread_name_prefix="cycle-case") as pool:
-            for batch in _batches(remaining, run["priority"], cycle["allow_writes"], max_batch=parallelism):
+            while True:
+                if legacy is not None:
+                    batch = next(legacy, None)
+                    if batch is None:
+                        break
                 with service.ws.transaction(write=True) as db:
-                    if not _checkpoint(db, cycle):
+                    current = _checkpoint(db, cycle)
+                    if not current:
                         return
-                    reason = store.stale(db, cycle)
-                if service.stop.is_set() or reason:
-                    error = reason or "运行被中断，请先核对执行结果再手动重试。"
-                    break
-                jobs = [pool.submit(_case, service, cycle, case, requires) for case in batch]
+                    reason = store.stale(db, current)
+                    if service.stop.is_set() or reason:
+                        error = reason or "运行被中断，请先核对执行结果再手动重试。"
+                        break
+                    if legacy is None:
+                        try:
+                            batch = _planned_batch(current, parallelism)
+                        except Conflict as exc:
+                            error = str(exc)
+                            break
+                        if not batch:
+                            break
+                        controller_plan.begin_batch(current, batch)
+                        store.save(db, current, bump=False)
+                jobs = [pool.submit(_case, service, current, case, requires) for case in batch]
                 done = [job.result() for job in jobs]
                 requires = [node for node in done if node] or requires
                 if None in done:
                     # A brief pause may have been resumed while this batch was starting.
                     with service.ws.transaction(write=True) as db:
-                        if not _checkpoint(db, cycle):
+                        current = _checkpoint(db, cycle)
+                        if not current:
                             return
                         if service.stop.is_set():
                             error = "本轮中断，请先核对执行结果。"
                             break
-                        current = _current(db, cycle)
                         current.update(status="queued", _active=False)
                         store.save(db, current)
                         return
@@ -258,9 +299,9 @@ def execute(service, cycle, check_build):
             requires = [check]
 
     with service.ws.transaction(write=True) as db:
-        if not _checkpoint(db, cycle):
+        current = _checkpoint(db, cycle)
+        if not current:
             return
-        current = _current(db, cycle)
         run = current["runs"][-1]
         current["stale_reason"] = store.stale(db, current)
         run.update(error=error, triage_id=new_id())
@@ -268,9 +309,12 @@ def execute(service, cycle, check_build):
         _start(db, current, node, requires, "核对本轮断言、未验证项和既有缺陷")
         failures = sum(r["status"] == "failed" for r in run["results"])
         event(db, current, *node, "activity.completed", error or f"本轮 {failures} 条断言失败，按用例和步骤核对")
+        if "_skills" in current:
+            controller_plan.finishing(current, error)
+            store.save(db, current, bump=False)
     notes, reviewers = [], []
     if current["parallel_review"] and not error and not current["stale_reason"] and not service.stop.is_set():
-        notes, reviewers = _review(service, current, run)
+        notes, reviewers = _invoke(current, "parallel-review", _review, service, current, run)
 
     # Publish the defect changes, report and gate atomically. Model output is
     # explanatory text only. Re-read the baseline after long-running reviews.
@@ -281,7 +325,7 @@ def execute(service, cycle, check_build):
         current.update(stale_reason=store.stale(db, current), _active=False)
         defects = (new_id(), "defects", "缺陷跟踪")
         _start(db, current, defects, [node[0]], "按授权核对提单、重开和关闭条件")
-        cycle_quality.reconcile(current, latest, latest["finished_at"])
+        _invoke(current, "defect-analysis", cycle_quality.reconcile, current, latest, latest["finished_at"])
         for issue in current["issues"]:
             entry = issue["history"][-1]
             if entry["run_id"] == latest["id"]:
@@ -290,7 +334,9 @@ def execute(service, cycle, check_build):
         event(db, current, *defects, "activity.completed", f"当前周期有 {outstanding} 条缺陷未关闭")
         report_node = (new_id(), "report", "测试报告与准出评估")
         _start(db, current, report_node, [defects[0], *reviewers], "按全部已授权用例汇总")
-        report = latest["report"] = cycle_quality.make_report(current, latest)
+        if "_skills" in current:
+            controller_plan.finished(current, notes)
+        report = latest["report"] = _invoke(current, "test-report", cycle_quality.make_report, current, latest)
         summary = (f"通过 {report['passed']}/{report['total']} · 失败 {report['failed']}"
                    f" · 未验证 {report['unverified']}")
         event(db, current, *report_node, "report.created", summary, {"id": report["id"]})

@@ -36,6 +36,10 @@ class _Unavailable(Exception):
     """Only fixed, non-sensitive descriptions are suitable for a test report."""
 
 
+class _AnchorMismatch(AssertionError):
+    """A bounded assertion with a fixed reason, never a Playwright message or page URL."""
+
+
 class _Traffic:
     """Forward each permitted request exactly once to the pinned test server.
 
@@ -51,6 +55,7 @@ class _Traffic:
         self.stopping = stopping
         self.problem = ""
         self.closing = False
+        self.anchor = None
 
     async def start(self, stack):
         secure = self.url.scheme == "https"
@@ -241,7 +246,8 @@ async def _perform(page, origin, step, target):
             raise _Unavailable("目标控件不支持值断言，请核对选择器。")
         await expect(target).to_have_value(step.value, timeout=ASSERT_SECONDS * 1000)
     elif action == "click":
-        await element.click()
+        from . import cycle_targets
+        return await cycle_targets.click(element)
     elif action == "fill":
         await element.fill(step.value)
     elif action == "select":
@@ -255,17 +261,27 @@ async def _perform(page, origin, step, target):
 async def _drive(page, origin, step, target, scope, live):
     """Sample during waits as well as at boundaries. Do not re-issue the action."""
     from playwright.async_api import Error
+    from . import cycle_targets
     scope.check()
     await scope.check_page(page)
     automatic = isinstance(step, cycle_ui.Intent)
     unclear = ("无法确认唯一的页面目标，请核对用例描述和页面状态。" if automatic else
                "无法确认唯一的断言目标，请核对选择器。")
-    if automatic:
-        from . import cycle_targets
-        action = cycle_targets.perform(page, origin, step.model_dump(), target)
-    else:
-        action = _perform(page, origin, step, target)
-    job = asyncio.create_task(action)
+    assertion = step.action.startswith("expect_")
+
+    async def action():
+        if scope.anchor and step.action == "expect_text":
+            return await cycle_targets.anchor_assertion(page, scope.anchor, step, target, automatic=automatic)
+        if automatic:
+            result = await cycle_targets.perform(page, origin, step.model_dump(), target)
+        else:
+            result = await _perform(page, origin, step, target)
+        if not assertion:
+            scope.anchor = result if step.action == "click" else None
+        elif scope.anchor:
+            await cycle_targets.anchor_assertion(page, scope.anchor, step, target, automatic=automatic)
+
+    job = asyncio.create_task(action())
     try:
         async with asyncio.timeout(ACTION_SECONDS + 1):
             while not job.done():
@@ -276,7 +292,13 @@ async def _drive(page, origin, step, target, scope, live):
             await job
         if not scope.permitted(httpx.URL(page.url)):
             raise _Unavailable("测试已离开授权页面，未继续执行。")
-        return "passed", "检查通过。" if step.action.startswith("expect_") else "操作已完成。"
+        if assertion and scope.anchor:
+            if step.action == "expect_text":
+                return "passed", "路径与锚点一致，目标区域内的预期文本已进入视口。"
+            return "passed", "已核对页面路径和锚点，目标区域已进入视口，检查通过。"
+        return "passed", "检查通过。" if assertion else "操作已完成。"
+    except _AnchorMismatch as exc:
+        return "failed", str(exc)
     except AssertionError:
         if not step.action.startswith("expect_"):
             return "unverified", unclear

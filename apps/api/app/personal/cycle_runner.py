@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 from collections.abc import Callable
 from concurrent.futures import Future
+from email.message import Message
 import ipaddress
 import json
 import math
@@ -22,6 +24,7 @@ from .design import Contract
 from .storage import Conflict
 
 STEP_SECONDS = 15.0
+HTML_SECONDS = 5.0
 MAX_RESPONSE = 1024 * 1024
 MAX_INPUT = 64 * 1024
 _DNS_SLOTS = BoundedSemaphore(4)
@@ -134,12 +137,16 @@ class Step(Contract):
     status: int = Field(ge=200, le=599)
     field: str = ""
     expected: JsonValue = None
+    html: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
 
     _path = field_validator("path")(validate_path)
     _field = field_validator("field")(validate_field)
 
     @model_validator(mode="after")
     def valid(self) -> Self:
+        if self.html and (self.method != "GET" or self.status != 200 or self.field
+                          or self.body is not None or self.expected is not None):
+            raise ValueError("HTML 可用性检查只支持 GET、HTTP 200，不能附加请求体或 JSON 断言。")
         if _indeterminate(self.status):
             raise ValueError("该状态码无法区分环境问题和业务结果。")
         if self.method == "GET" and self.body is not None:
@@ -186,7 +193,7 @@ def _resolve(host, port, deadline):
 
 
 def _request_parts(step):
-    headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
+    headers = {"Accept": "text/html" if step.html else "application/json", "Accept-Encoding": "identity"}
     payload = None
     if step.body is not None:
         headers["Content-Type"] = "application/json"
@@ -201,7 +208,96 @@ def _check_response(status, media, encoding):
         raise _Unverified(f"HTTP {status}，无法确认业务响应格式。")
 
 
-async def _exchange(url, step, target, remaining):
+_OPENING_TAG = re.compile(
+    r"\s*<(!doctype\s+html|/?(?:html|head|meta|link|title|body|header|main|div|section|p|h[1-6]))(?:\s[^<>]*)?/?>",
+    re.ASCII | re.IGNORECASE)
+# Python's codec registry also contains byte transforms and escape interpreters.
+_CHARSET = re.compile(
+    r"ascii|utf-(?:8(?:-sig)?|(?:16|32)(?:-[bl]e)?)|iso8859-\d+|cp\d+|"
+    r"gb(?:2312|k|18030)|big5(?:hkscs)?|euc[-_]\w+|shift_jis\w*|iso2022_\w+|"
+    r"koi8-[urt]|mac-\w+|hz|johab")
+
+
+def _opening(text):
+    # Keep only a contiguous prefix of known structural tags. No page text,
+    # attribute values, comments or executable markup can enter the report.
+    tags, offset = [], 0
+    text = text.lstrip("\ufeff")
+    while match := _OPENING_TAG.match(text, offset):
+        tags.append("＜" + " ".join(match[1].lower().split()) + "＞")
+        offset = match.end()
+    return "".join(tags)[:200] or ("（正文已隐藏）" if text else "（空）")
+
+
+def _html_charset(content_type):
+    message = Message()
+    message["Content-Type"] = content_type
+    declared = [v for k, v in message.get_params()[1:] if k == "charset"]
+    if not declared:
+        return None
+    if (len(declared) != 1 or not isinstance(declared[0], str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}", declared[0]) or _SECRET.search(declared[0])):
+        raise ValueError
+    return declared[0]
+
+
+class _HtmlCheck:
+    """Bounded evidence for one anonymous request, including incomplete transfers."""
+
+    info = "HTTP 未收到响应，Content-Type 未知"
+
+    def __init__(self, deadline):
+        self.deadline = deadline
+
+    async def read(self, response):
+        status = response.status_code
+        types = response.headers.get_list("content-type")
+        header = types[0] if len(types) == 1 else ""
+        media = header.partition(";")[0].strip().lower()
+        if not re.fullmatch(r"[a-z0-9.+-]{1,30}/[a-z0-9.+-]{1,60}", media) or _SECRET.search(media):
+            media = "无效" if types else "缺失"
+        self.info = f"HTTP {status}，Content-Type {media}"
+        if status != 200:
+            return "failed", self.info + "，预期 HTTP 200，未重定向或重试。"
+        if media != "text/html":
+            self.info += "，预期 text/html"
+        if response.headers.get("content-encoding", "identity").lower() != "identity":
+            raise _Unverified("服务未按请求返回未压缩的正文。")
+
+        try:
+            charset = _html_charset(header)
+        except (TypeError, ValueError, LookupError) as exc:
+            return "failed", self.info + f"，字符集声明无效（{type(exc).__name__}）。"
+        self.info += f"，解码字符集 {charset or 'UTF-8'}"
+        try:
+            codec = codecs.lookup(charset or "utf-8")
+            if not _CHARSET.fullmatch(codec.name):
+                raise LookupError
+            decoder = codec.incrementaldecoder(errors="strict")
+            # Match across chunk boundaries but never accept a valid prefix
+            # followed by an incomplete transfer or a malformed trailing byte.
+            prefix, tail, found = "", "", False
+            async for chunk in response.aiter_raw():
+                if monotonic() >= self.deadline:
+                    raise TimeoutError
+                text = decoder.decode(chunk)
+                prefix += text[:200 - len(prefix)]
+                window = tail + text
+                found = found or "<html" in window.lower()
+                tail = window[-4:]
+            last = decoder.decode(b"", final=True)
+            found = found or "<html" in (tail + last).lower()
+            prefix += last[:200 - len(prefix)]
+        except (UnicodeError, LookupError) as exc:
+            return "failed", self.info + f"，解码失败（{type(exc).__name__}）。"
+        if monotonic() >= self.deadline:
+            raise TimeoutError
+        note = "正文包含 <html" if found else "正文未包含 <html"
+        passed = media == "text/html" and found
+        return ("passed" if passed else "failed"), f"{self.info}，{note}，开头片段 {_opening(prefix)}"
+
+
+async def _exchange(url, step, target, remaining, html=None):
     # One fresh, direct connection. Pin the validated address, preserve Host and
     # TLS identity, do not inherit cookies, retry requests or follow redirects.
     headers, payload = _request_parts(step)
@@ -213,11 +309,13 @@ async def _exchange(url, step, target, remaining):
         verify = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         request.extensions["sni_hostname"] = url.raw_host.decode("ascii")
     request.url = url.copy_with(host=target)
-    async with asyncio.timeout(remaining), httpx.AsyncHTTPTransport(
+    async with asyncio.timeout(html.deadline - monotonic() if html else remaining), httpx.AsyncHTTPTransport(
             verify=verify, trust_env=False, retries=0) as transport:
         response = await transport.handle_async_request(request)
         try:
             status = response.status_code
+            if html:
+                return status, await html.read(response)
             media = response.headers.get("content-type", "").split(";")[0].strip().lower()
             _check_response(status, media, response.headers.get("content-encoding", "identity"))
             raw = bytearray()
@@ -245,19 +343,30 @@ def _finite(value):
 
 
 def _request(origin, step):
-    deadline = monotonic() + STEP_SECONDS
+    deadline = monotonic() + (HTML_SECONDS if step.html else STEP_SECONDS)
+    html = _HtmlCheck(deadline) if step.html else None
     try:
         url = httpx.URL(origin + step.path)
         target = _resolve(url.raw_host.decode("ascii"), url.port or (443 if url.scheme == "https" else 80), deadline)
         remaining = deadline - monotonic()
         if remaining <= 0:
             raise TimeoutError
-        status, raw, media = asyncio.run(_exchange(url, step, target, remaining))
+        result = asyncio.run(_exchange(url, step, target, remaining, html))
+        if html and monotonic() >= deadline:
+            raise TimeoutError
+    except _Unverified as exc:
+        if html:
+            raise _Unverified(f"{html.info}，{exc}") from None
+        raise
     except (TimeoutError, httpx.TimeoutException):
+        if html:
+            raise _Unverified(html.info + f"，HTML 可用性检查超时（{HTML_SECONDS:g} 秒），未重发请求。") from None
         raise _Unverified("测试环境响应超时，未重发请求。") from None
     except (OSError, ValueError, httpx.HTTPError, httpx.InvalidURL):
+        if html:
+            raise _Unverified(html.info + "，连接或传输异常，未重发请求。") from None
         raise _Unverified("测试环境连接或传输异常，未重发请求。") from None
-    return _decode(step, status, raw, media)
+    return result if html else _decode(step, *result)
 
 
 def _decode(step, status, raw, media):
@@ -318,6 +427,8 @@ def _evaluate(origin, step, fetch=None):
         status, data = fetch(step) if fetch is not None else _request(origin, step)
     except _Unverified as exc:
         return "unverified", str(exc)
+    if step.html:
+        return data
     if status != step.status:
         return "failed", f"HTTP {status}，状态码与预期不符。"
     if step.field:
@@ -345,6 +456,8 @@ def execute(origin: str, case: dict, progress: Callable[[dict], None], *, fetch=
         raise Conflict("执行计划无效，请核对测试环境和步骤。") from None
     # A user-authorized browser transport must check the complete scope before
     # issuing even the first GET of a mixed read/write case.
+    if fetch is not None and any(step.html for step in steps):
+        raise Conflict("HTML 可用性检查不允许使用登录会话，未发送任何请求。")
     if fetch is not None and allow_writes is not True and any(step.method != "GET" for step in steps):
         raise Conflict("本次任务未授权接口写入，未发送任何请求。")
     evidence = []
@@ -352,6 +465,8 @@ def execute(origin: str, case: dict, progress: Callable[[dict], None], *, fetch=
         begin = monotonic()
         status, actual = _evaluate(origin, step, fetch)
         expected = f"HTTP {step.status}"
+        if step.html:
+            expected += "，Content-Type 为 text/html，正文包含 <html（不区分大小写）"
         if step.field:
             expected += f"，{step.field} = " + _serialize(step.expected)[:200]
         record = dict(index=index, method=step.method, path=step.path.split("?", 1)[0],

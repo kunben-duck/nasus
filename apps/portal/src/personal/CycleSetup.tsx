@@ -413,8 +413,8 @@ function checkTarget(data: Target): Target {
   return { ...data, title, environment, build, origin, ...buildOptions(data) }
 }
 
-export function EnvironmentFields({ target, set, automatic, delegated }: {
-  target: Target; set: (target: Target) => void; automatic?: boolean; delegated?: boolean
+export function EnvironmentFields({ target, set, automatic, delegated, reviewDisabled }: {
+  target: Target; set: (target: Target) => void; automatic?: boolean; delegated?: boolean; reviewDisabled?: boolean
 }) {
   return <>
     <div className="csLine">
@@ -443,7 +443,8 @@ export function EnvironmentFields({ target, set, automatic, delegated }: {
       等待修复时轮询构建版本，发现新版本后自动回归</label>
     {!automatic && <label className="csCheck"><input type="checkbox" checked={target.auto_bug} onChange={e => set({ ...target, auto_bug: e.target.checked })} />
       断言失败时在本项目自动创建本地缺陷单</label>}
-    <label className="csCheck"><input type="checkbox" checked={target.parallel_review} onChange={e => set({ ...target, parallel_review: e.target.checked })} />
+    <label className="csCheck"><input type="checkbox" checked={target.parallel_review} disabled={reviewDisabled}
+      onChange={e => set({ ...target, parallel_review: e.target.checked })} />
       启用并行复核（失败归因与回归覆盖）。每轮向分析模型发送两次匿名执行摘要，可能产生费用。</label>
   </>
 }

@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import json
 
-from . import cycle_events, cycle_runner, cycle_store as store, delegate_scope
+from . import (controller_plan, cycle_events, cycle_runner, cycle_store as store, delegate_clarify,
+               delegate_contract, delegate_coverage, delegate_html, delegate_scope, skill_registry)
 from .storage import Conflict, one
 
 _TEMPLATE = ("environment", "build_path", "build_field", "auto_regress", "auto_bug",
@@ -43,12 +44,15 @@ def start(db, cycle, command):
     text = delegate_scope.requirement(db, pid, command.design_id, command.design_revision)
     _validate_input(text)
     # These nodes use schema-checked JSON only. No chat tools or native tool probe.
-    models = one(db, """SELECT coalesce(analyst,active.id),coalesce(generator,active.id)
+    models = one(db, """SELECT coalesce(analyst,active.id),coalesce(generator,active.id),
+        coalesce(controller,active.id,analyst)
         FROM agent_settings LEFT JOIN models active ON active.active=1""")
     if not all(models):
         raise Conflict("请先在模型设置中配置分析和用例生成模型，可共用启用模型。")
     cycle.update(browser_authorized=True, _model=models[0], _generator=models[1], _work={},
-                 delegation=dict(_initial(), design_id=command.design_id, design_revision=command.design_revision,
+                 _controller=models[2], _skills=skill_registry.snapshot(db, pid),
+                 delegation=dict(_initial(), p6=True, repairs=[], coverage=[],
+                                 design_id=command.design_id, design_revision=command.design_revision,
                                  requirement=text, answers=[], include_code=command.include_code))
     cycle["title"] = command.title.strip() or "全程测试 · " + " ".join(text.split())[:70]
     if command.remember:
@@ -78,28 +82,86 @@ def stale(db, cycle):
     return ""
 
 
+def can_continue(cycle):
+    """Old blocked tasks can opt in to a newly supported, fully local check."""
+    d = cycle["delegation"]
+    return (cycle["status"] == "blocked" and not cycle.get("_active") and preparing(cycle)
+            and not d.get("requires_new_cycle")
+            and bool(d["questions"]) and not cycle["cases"] and not cycle["runs"][-1]["results"]
+            and (delegate_html.probe(cycle) is not None or
+                 (d["stage"] in ("analysis", "planning") and bool(delegate_contract.independent(cycle))) or
+                 (d["stage"] == "analysis" and (delegate_coverage.explicit_echo(cycle) is not None
+                                                or bool(delegate_coverage.explicit_navigation(cycle))))))
+
+
 def continue_design(cycle, command):
     """Only explicit clarification/retry can restart a blocked design, never a P4 run action."""
     if cycle["status"] != "blocked" or cycle.get("_active"):
         raise Conflict("任务尚未到达可继续的设计阶段。")
     d = cycle["delegation"]
-    if command.action == "clarify" and d["questions"] and command.note.strip():
-        d["answers"].append(command.note.strip())
+    if d.get("requires_new_cycle"):
+        raise Conflict(d["issue"])
+    previous = cycle["_work"]
+    if command.action == "continue_design" and not command.note.strip() and can_continue(cycle):
+        cycle["_work"] = {}
+        d.update(_initial())
+        note = "沿用原需求和全部补充，本机重新核对操作和断言"
+    elif command.action == "clarify" and d["questions"] and command.note.strip():
+        answer = command.note.strip()
+        history = d.setdefault("clarifications", [])
+        if history and history[-1]["answer"] == answer and (
+                {delegate_clarify.key(q) for q in history[-1]["questions"]} ==
+                {delegate_clarify.key(q) for q in d["questions"]}):
+            raise Conflict("已收到相同回答，无需再次提交。请针对未解决的问题提供新的操作或预期。")
+        history.append(dict(stage=d["stage"], questions=d["questions"], answer=answer))
+        d["answers"].append(answer)
         _validate_input(requirement(cycle))
         # Only user answers are evidence. Never append model questions as requirements.
-        d.update(_initial())
+        # Replan against the full reply. Keep drafts only as candidates, never
+        # reuse the prior review, compiled plan or any authorizations from text.
+        old = cycle["_work"]
         cycle["_work"] = {}
+        if d.get("p6") and d["stage"] in ("review", "admission") and old.get("rows"):
+            rejected = {tuple(pair) for pair in old.get("rejected", [])}
+            if d["stage"] == "admission" and len(old["plans"]) < len(old["rows"]):
+                failed = old["rows"][len(old["plans"])]
+                rejected.add((failed["point"], failed["source"]))
+            rows = [r for r in old["rows"] if (r["point"], r["source"]) not in rejected]
+            cycle["_work"]["cache"] = {"rows": rows, "context": old["context"]}
+        d.update(_initial())
+        d.pop("html_probe", None)
         note = "已补充需求，将重新评估并复核覆盖"
     elif command.action == "retry" and not d["questions"]:
         d["issue"] = ""
         note = "已确认重试，从未完成的设计节点继续"
+        work = cycle["_work"]
+        if (d.get("p6") and d["stage"] in ("planning", "generation", "review", "admission")
+                and not cycle["cases"] and not cycle["runs"][-1]["results"] and "quality" in work):
+            rules = delegate_coverage.checklist(requirement(cycle), d["criteria"], answers=d["answers"])
+            if rules != d["criteria"] and any(delegate_coverage.ui_step(rule) for rule in rules):
+                # An older checkpoint may still contain a separate point for each
+                # setup action or a scope-only reply. Discard its downstream drafts.
+                d.update(stage="planning", criteria=rules, points=[], reused=0, generated=0, review="", coverage=[])
+                cycle["_work"] = dict(context=work["context"], requires=work["requires"],
+                                      quality={**work["quality"], "criteria": rules})
+                note = "已按原需求与补充重新核对连续操作，从测试点设计继续"
+                d["repairs"].append(note)
     else:
         raise Conflict("请核对待答问题或从未完成的节点重试。")
     cycle.update(status="queued", _active=False)
+    if "_skills" in cycle:
+        if cycle["_work"] is previous:
+            for task in controller_plan.plan(cycle)["tasks"]:
+                if task["status"] == "blocked":
+                    task.update(status="pending", reason="")
+            controller_plan.change(cycle, note)
+        else:
+            controller_plan.reset(cycle, note)
     store.record(cycle, note, run_id=cycle["runs"][-1]["id"])
 
 
 def block(db, cycle, message, *, questions=(), unknown=False):
+    controller_plan.blocked(cycle, message)
     d = cycle["delegation"]
     d.update(issue=message, questions=list(questions))
     cycle.update(status="stale" if cycle["stale_reason"] else "blocked", _active=False)

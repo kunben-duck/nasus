@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, field_validator
 
-from . import cycle_events, cycle_login, cycle_quality, cycle_runner, cycle_ui
+from . import chat_cycle, cycle_events, cycle_login, cycle_quality, cycle_runner, cycle_ui
 from .agent_cases import EFFECTIVE_CASES
 from .design import Contract
 from .storage import Conflict, encode, new_id, one
@@ -102,6 +102,7 @@ class AutoStart(AutoOptions):
 class Delegate(AutoOptions):
     design_id: str = Field(min_length=1, max_length=100)
     design_revision: int = Field(ge=1)
+    chat: chat_cycle.ChatLink | None = Field(default=None, exclude_if=lambda value: value is None)
     auto_bug: bool = True
     include_code: bool = False
     remember: bool = True
@@ -110,7 +111,7 @@ class Delegate(AutoOptions):
 class Action(Contract):
     revision: int = Field(ge=1)
     action: Literal["pause", "resume", "retry", "regress", "file", "assign", "fixed",
-                    "sign", "return", "supplement", "clarify", "reauth"]
+                    "sign", "return", "supplement", "clarify", "continue_design", "reauth"]
     login_id: str = Field(default="", max_length=100)
     confirm_repeat: bool = False
     issue_id: str = Field(default="", max_length=100)
@@ -175,6 +176,8 @@ def save(db, cycle, *, bump=True):
         next_check=CASE WHEN excluded.next_check IS NULL THEN NULL ELSE coalesce(next_check,0) END""",
         (cycle["id"], cycle["project_id"], cycle["revision"], cycle["status"], encode(cycle),
          cycle["created_at"], cycle["updated_at"], 0 if watch else None))
+    if cycle.get("chat"):
+        chat_cycle.publish(db, cycle)
 
 
 def candidates(db, project, ids=None):
@@ -195,6 +198,12 @@ def stale(db, cycle):
         reason = delegate_store.stale(db, cycle)
         if reason or delegate_store.preparing(cycle):
             return reason
+    if cycle["status"] == "waiting_fix" and "_skills" in cycle:
+        from . import controller_plan
+        try:
+            controller_plan.check_execution(cycle)
+        except Conflict as exc:
+            return str(exc)
     expected = {case["case_id"]: case for case in cycle["cases"]}
     current = list(candidates(db, cycle["project_id"], expected))
     if len(current) != len(expected) or any(
@@ -207,7 +216,11 @@ def detail(db, project, identifier):
     cycle = get(db, project, identifier)
     reason = stale(db, cycle)
     if reason and cycle["status"] not in ("queued", "running"):
-        cycle.update(status="stale", stale_reason=reason)
+        cycle.update(status="stale", stale_reason=reason, watch_message="")
+    if cycle["status"] == "blocked" and cycle.get("delegation"):
+        from . import delegate_store
+        if delegate_store.can_continue(cycle):
+            cycle["delegation"].update(can_continue=True, issue="现有需求已明确测试操作和预期，无需继续回答下列问题。")
     return {k: v for k, v in cycle.items() if not k.startswith("_")}
 
 
@@ -235,6 +248,8 @@ def bind(db, cycle, items, *, browser_authorized=False):
             cycle["browser_authorized"] = True
         elif not cycle["allow_writes"] and any(step.method != "GET" for step in item.steps):
             raise Conflict("周期未授权写操作，仅允许 GET。")
+        elif cycle.get("login_required") and any(step.html for step in item.steps):
+            raise Conflict("HTML 可用性检查只允许无登录的直接请求。")
         cases.append({**c, "steps": [step.model_dump() for step in item.steps]})
 
 
@@ -249,6 +264,10 @@ def queue(cycle, kind, build, reason):
     run = dict(id=new_id(), kind=kind, build=build, reason=reason, started_at="", finished_at="",
                results=[], error="", notes=[], report=None, priority=sorted(priority),
                case_ids=[case["case_id"] for case in cycle["cases"]])
+    if "_skills" in cycle:
+        from . import controller_plan
+        # A binding conflict must leave the last report as the most recent run.
+        controller_plan.initialize({**cycle, "runs": [*cycle["runs"], run]})
     cycle["runs"].append(run)
     cycle.update(status="queued", build=build, watch_message="")
     record(cycle, reason + " · " + build, run_id=run["id"])
@@ -371,6 +390,8 @@ def act(db, cycle, command, *, logins=None):
         if delegate_store.preparing(cycle) and kind not in ("pause", "resume"):
             delegate_store.continue_design(cycle, command)
             return
+    if kind == "continue_design":
+        raise Conflict("当前任务不能按已有信息继续。")
     if command.auto_cases and (not cycle.get("auto_ui") or kind != "supplement"):
         raise Conflict("仅自主测试补测可追加已确认用例。")
     if kind == "pause" and state in ("queued", "running", "waiting_fix"):

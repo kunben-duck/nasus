@@ -1,0 +1,23 @@
+.masterPlan { padding:10px 0; margin:8px 0; border-block:1px solid var(--line) }
+.masterPlan > summary { font-size:13px; font-variant-numeric:tabular-nums }
+.masterPlan > summary strong { color:var(--blue) }
+.masterPlan [data-state=running] { color:var(--blue) }
+.masterPlan [data-state=done] { color:var(--cyGood) }
+.masterPlan [data-state=failed] { color:var(--warn) }
+.masterPlan :is([data-state=blocked],[data-state=unverified]) { color:var(--cyWaiting) }
+.mpHighlight { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin:3px 0 0 15px }
+.mpBody { margin-top:8px; padding:12px 14px; border-radius:12px; max-height:46dvh; overflow:auto; background:var(--raised) }
+.chatTest .mpBody { max-height:34dvh; background:var(--panel) }
+.mpBody:focus-visible { outline:2px solid var(--blue); outline-offset:2px }
+.mpBody p { white-space:pre-wrap; margin:4px 0 }
+.mpBody h3 { margin:12px 0 6px; font-size:13px }
+.mpBody ol { margin:0 }
+.mpChanges ol { list-style:none; padding-left:12px; border-left:2px solid var(--selected) }
+.mpChanges li + li { margin-top:5px }
+.mpTasks { padding-left:24px }
+.mpTasks li { padding:7px 0 }
+.mpTasks li + li { border-top:1px solid var(--line) }
+.mpTasks li::marker,.mpTaskTitle span { color:var(--muted) }
+.mpTaskTitle { display:flex; align-items:baseline; gap:4px 12px; justify-content:space-between }
+.mpTaskTitle span { flex:none }
+.mpTasks small { display:block; margin-top:3px; font-size:12px }

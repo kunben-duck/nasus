@@ -9,7 +9,7 @@ import { CaseSearch, Coverage } from './TaskEvidence'
 import { ResourceChips, ResourcePicker } from './ResourcePicker'
 import { MAX_RESOURCES, resourceKey, type Resource } from './resources'
 import {
-  deliveriesByTurn, roleLabels, roles, taskLabels, taskPending,
+  deliveriesByTurn, roleLabels, roles, taskLabels, taskPending, testInputError,
   type Comparison, type RoleProps, type TaskCommand, type TaskDetail, type TaskMode, type TaskOptions,
 } from './tasks'
 
@@ -23,8 +23,9 @@ type Props = RoleProps & {
 }
 const modes = { auto: '自动推进', staged: '分阶段确认' }
 const TaskComparison = lazy(() => import('./TaskComparison').then(m => ({ default: m.TaskComparison })))
+const ChatTest = lazy(() => import('./ChatTest').then(m => ({ default: m.ChatTest })))
 const MarkdownRenderer = lazy(() => import('../shared/ui/MarkdownRenderer'))
-const boundaries = '代码只读。生成的用例会进入用例库待复核，确认后才成为已确认版本。'
+const boundaries = '代码只读。普通对话生成的用例需复核。全程测试需单独授权。'
 
 function comparisonLabel(scope: Comparison) {
   if (scope.report_id) return '历史报告 · ' + scope.report_id.slice(0, 8)
@@ -63,12 +64,14 @@ function TaskControl({ task, busy, submit }: Required<Pick<Props, 'task' | 'busy
   </>
 }
 
-function Transcript({ task, designs, project, disabled, submit, setDirty, reply }: {
+function Transcript({ task, designs, project, disabled, submit, setDirty, reply, test }: {
   task: TaskDetail; disabled: boolean; reply: (question: string) => void
+  test: RoleProps & Pick<Props, 'busy' | 'settings' | 'refresh'>
 } & Pick<Props, 'designs' | 'project' | 'submit' | 'setDirty'>) {
   const log = useRef<HTMLDivElement>(null)
   const editedTurns = useRef(new Set<string>())
   const turns = useMemo(() => deliveriesByTurn(task.delivery), [task.delivery])
+  const latestTest = task.messages.findLast(m => m.role === 'assistant' && m.test_proposal)
   const [link] = useState(() => {
     const id = location.hash.match(/^#task\/[^/]+\/draft\/([^/]+)$/)?.[1]
     if (!id) return
@@ -94,12 +97,16 @@ function Transcript({ task, designs, project, disabled, submit, setDirty, reply 
       const result = m.turn_id !== next?.turn_id ? turns.get(m.turn_id) : undefined
       return <article key={m.id} className={m.role}>
         <h3>{m.role === 'user' ? '你' : 'nasus'}<small>{time(m.created_at)}</small></h3>
-        {m.role === 'assistant'
+        {m.role === 'assistant' && m.test_proposal ? null : m.role === 'assistant'
           ? <div className="taskMarkdown"><Suspense fallback={<p>{m.content}</p>}>
             <MarkdownRenderer content={m.content} /></Suspense></div>
           : <p>{m.content}</p>}
         {m.resources && <ResourceChips items={m.resources} />}
-        {m.requirement_id && <a className="draftLink" href={'#' + m.requirement_id}>查看需求草稿</a>}
+        {m.requirement_id && !m.test_proposal && <a className="draftLink" href={'#' + m.requirement_id}>查看需求草稿</a>}
+        {m.role === 'assistant' && m.test_proposal && <Suspense fallback={<small>正在读取全程测试…</small>}>
+          <ChatTest {...test} project={project} projectId={task.project_id} designs={designs} latest={m === latestTest}
+            chat={{ task_id: task.id, turn_id: m.turn_id, proposal: m.test_proposal }} />
+        </Suspense>}
         {result && <TaskDelivery delivery={result} latest={!next} designs={designs} project={project}
           linkedDraft={link?.turn === m.turn_id ? link.id : undefined}
           disabled={disabled} status={task.status} submit={submit} reply={reply}
@@ -115,8 +122,13 @@ export function TaskPanel({ task, project, projectId, models, config, roleError,
   const form = useRef<HTMLFormElement>(null)
   const [comparing, setComparing] = useState(false)
   const [picking, setPicking] = useState(false)
-  const { mode, design_id, comparison } = options
+  const { mode, design_id, comparison, intent } = options
+  const testing = intent === 'delegate'
   const budget = task?.budget
+  const lastEvent = task?.events.at(-1)
+  const currentProgress = lastEvent?.kind === 'test.progress'
+    ? task?.messages.find(m => m.turn_id === lastEvent.turn_id && m.test_proposal)?.test_proposal?.summary
+    : undefined
   const active = models.find(m => m.active)
   const assignments = roles.map(role => {
     const id = task?.models[role] ?? config?.[role] ?? active?.id
@@ -139,7 +151,12 @@ export function TaskPanel({ task, project, projectId, models, config, roleError,
   const missingDesign = design_id && !linked
   const invalid = resources.length > MAX_RESOURCES || resources.some(item =>
     !projectId || item.kind === 'import' || (item.kind === 'conversation' && item.id === task?.id))
-  const canSend = !disabled && !untested && !missingDesign && !invalid && !!prompt.trim() && (!!task || !!project.trim())
+  const testError = testInputError(options, resources, !!source)
+  const readySource = testing && !!(single || source)
+  const text = (readySource && (!prompt.trim() || (source && prompt.trim() === '请根据所附需求设计测试用例。')))
+    ? '请帮我全程测试。' : prompt.trim()
+  // The server recognizes plain-language test requests and progress questions before chat tools.
+  const canSend = !disabled && !testError && !missingDesign && !invalid && !!text && (!!task || !!project.trim())
   function updateResources(items: Resource[]) {
     setOptions({ ...options, resources: items, design_id: items.some(r => r.kind === 'requirement' && r.id === design_id)
       ? design_id : undefined })
@@ -149,7 +166,7 @@ export function TaskPanel({ task, project, projectId, models, config, roleError,
     requestAnimationFrame(() => form.current?.querySelector('textarea')?.focus())
   }
   const composer = <><form className="composer taskComposer" ref={form} onKeyDownCapture={e => {
-    if (!(e.target instanceof HTMLTextAreaElement) || busy || !project.trim() || e.nativeEvent.isComposing
+    if (!(e.target instanceof HTMLTextAreaElement) || busy || !project.trim() || (testing && source) || e.nativeEvent.isComposing
         || e.repeat || (e.key !== '@' && e.key !== '＠')) return
     // Keep email addresses intact and leave composition events to the IME.
     if (/[a-z0-9._%+-]$/i.test(e.target.value.slice(0, e.target.selectionStart))) return
@@ -159,8 +176,8 @@ export function TaskPanel({ task, project, projectId, models, config, roleError,
     e.preventDefault()
     if (!canSend) return
     const message = {
-      parallel_review: options.parallel_review || undefined,
-      message: prompt.trim(), source_id: source?.id,
+      intent, parallel_review: (!testing && options.parallel_review) || undefined,
+      message: text, source_id: source?.id,
       design_id: source ? undefined : design_id ?? single,
       comparison, document_text: source?.text,
       resources: resources.length ? resources.map(({ kind, id, revision }) => ({ kind, id, revision })) : undefined,
@@ -169,15 +186,19 @@ export function TaskPanel({ task, project, projectId, models, config, roleError,
   }}>
     <fieldset className="taskInputs" disabled={busy}>
       <button type="button" className="resourceTrigger" onClick={() => setPicking(true)} aria-haspopup="dialog"
-        disabled={!project.trim()} title="输入 @ 引用本项目的对话、需求、用例、代码或回归报告">
+        disabled={!project.trim() || (testing && !!source)} title={testing ? '引用本项目的一份需求' : '输入 @ 引用本项目的对话、需求、用例、代码或回归报告'}>
         <i aria-hidden="true">alternate_email</i>引用资料</button>
-      <button type="button" onClick={importFile} disabled={!project.trim()}><i aria-hidden="true">attach_file</i>附加需求文档</button>
-      <button type="button" onClick={() => setComparing(true)} disabled={!project.trim()}>
+      <button type="button" onClick={importFile} disabled={!project.trim() || (testing && !!resources.length)}>
+        <i aria-hidden="true">attach_file</i>附加需求文档</button>
+      <button type="button" onClick={() => setComparing(true)} disabled={!project.trim() || testing}>
         <i aria-hidden="true">account_tree</i>比较范围</button>
-      <button type="button" aria-pressed={!!options.parallel_review}
+      <button type="button" aria-pressed={!!options.parallel_review} disabled={testing}
         title="本轮同时核查需求质量和用例覆盖，会增加模型调用"
         onClick={() => setOptions({ ...options, parallel_review: !options.parallel_review })}>
         <i aria-hidden="true">{options.parallel_review ? 'check_box' : 'check_box_outline_blank'}</i>并行评审</button>
+      <button type="button" aria-pressed={testing} className="testShortcut" title="先准备本轮需求，核对环境并授权后再执行"
+        onClick={() => setOptions({ ...options, intent: testing ? undefined : 'delegate', parallel_review: false })}>
+        <i aria-hidden="true">play_arrow</i>全程测试</button>
       {source && <button type="button" className="fileChip" onClick={removeSource} title="移除需求附件">
         <i aria-hidden="true">description</i>{source.name}<i aria-hidden="true">close</i></button>}
       {comparison && <button type="button" className="fileChip" title={'移除比较范围 · ' + comparison.root_id}
@@ -187,29 +208,33 @@ export function TaskPanel({ task, project, projectId, models, config, roleError,
         引用的需求已失效，点击移除<i aria-hidden="true">close</i></button>}
       <ResourceChips items={resources} remove={item => updateResources(resources.filter(r => resourceKey(r) !== resourceKey(item)))} />
     </fieldset>
+    {testing && <small className="resourceNotice">本轮可输入需求、引用一份需求或附加文档。例如“点击查询后，页面显示可配送”。
+      发送后先核对测试环境，授权后才会调用模型并执行测试，可能产生费用。</small>}
+    {testError && <p className="error" role="alert">{testError}</p>}
     {options.parallel_review && <small className="resourceNotice">仅本轮开启。两名分析员会分别核查需求质量和用例覆盖，将增加模型调用和费用。</small>}
     {invalid && <p className="error" role="alert">请移除无效或多余的引用，最多可选 {MAX_RESOURCES} 份本项目资料。</p>}
-    {!!resources.length && <small className="resourceNotice">发送时将向外部模型提供所选 {resources.length} 份资料的相关内容。</small>}
+    {!testing && !!resources.length && <small className="resourceNotice">发送时将向外部模型提供所选 {resources.length} 份资料的相关内容。</small>}
     {!comparison && resources.filter(r => r.kind === 'code' || r.kind === 'report').length > 1 &&
       <small className="resourceNotice">如需重新分析变更或补测，请在「比较范围」指定要比较的目录或报告。</small>}
     <ChatPromptInput testId="personal-task-prompt" prompt={prompt} setPrompt={setPrompt} busy={disabled}
       disabled={busy} promptHistory={task?.messages.filter(m => m.role === 'user').map(m => m.content)}
-      placeholder={!task ? '描述你的目标，输入 @ 引用项目资料…'
+      placeholder={readySource ? '可以补充操作或预期，也可直接点击“准备全程测试”' : testing ? '描述操作和预期，或输入 @ 引用已保存的需求…'
+        : !task ? '描述你的目标，输入 @ 引用资料，或试试“请帮我全程测试，点击查询后页面显示可配送”'
         : taskPending(task.status) ? '可先写下问题，本轮结束后发送…' : '继续提问，输入 @ 引用项目资料…'}
       runPrompt={() => form.current?.requestSubmit()} />
     <footer>
       <button type="button" className="provider" onClick={settings} aria-label="模型设置" title="模型设置">
-        <i aria-hidden="true">tune</i>{controller.id ? '主控 · ' + controller.name : '配置外部模型'}</button>
-      {!task && <select aria-label="任务模式" value={mode} disabled={busy}
+        <i aria-hidden="true">tune</i>{testing ? '测试模型设置' : controller.id ? '主控 · ' + controller.name : '配置外部模型'}</button>
+      {!task && !testing && <select aria-label="任务模式" value={mode} disabled={busy}
         onChange={e => setOptions({ ...options, mode: e.target.value as TaskMode })}>
         <option value="auto">{modes.auto}</option><option value="staged">{modes.staged}</option>
       </select>}
       <button className="primary" disabled={!canSend}>
-        {task ? '发送新消息' : '开始任务'}<i aria-hidden="true">arrow_upward</i></button>
+        {testing ? '准备全程测试' : task ? '发送新消息' : '开始任务'}<i aria-hidden="true">arrow_upward</i></button>
     </footer>
   </form>
     {picking && <ResourcePicker key={'picker:' + (projectId ?? project)} project={project} projectId={projectId} taskId={task?.id}
-      initial={resources} close={closePicker} choose={items => { updateResources(items); closePicker() }} />}
+      initial={resources} oneRequirement={testing} close={closePicker} choose={items => { updateResources(items); closePicker() }} />}
     {projectId && <CaseSearch key={projectId} projectId={projectId} revision={task?.revision} />}
     {comparing && <Suspense><TaskComparison project={project.trim()} initial={comparison} showCode={showCode}
       close={() => setComparing(false)} choose={scope => {
@@ -222,9 +247,9 @@ export function TaskPanel({ task, project, projectId, models, config, roleError,
     <h1>新建对话<i aria-hidden="true">auto_awesome</i></h1>
     <p className="muted">{boundaries}</p>
     {composer}
-    <p className="muted">开始后，相关项目内容会发送给所选外部模型，可能产生费用。</p>
+    {!testing && <p className="muted">普通对话会将相关项目内容发送给所选外部模型，可能产生费用。</p>}
     {roleError && <div className="error" role="alert">{roleError}<button onClick={reloadRoles}>重新读取模型设置</button></div>}
-    {untested && <button className="codeEntry" onClick={settings}>请先在模型设置中配置主控与分析模型，并完成工具调用测试。</button>}
+    {untested && !testing && <button className="codeEntry" onClick={settings}>普通对话需先配置主控与分析模型并测试工具调用。全程测试可使用支持 JSON 的模型。</button>}
     <button className="codeEntry" disabled={busy || !project.trim()} onClick={showCode}>接入代码或分析变更</button>
   </section>
 
@@ -238,9 +263,10 @@ export function TaskPanel({ task, project, projectId, models, config, roleError,
       <Usage title="已结算调用" used={budget.used_calls} reserved={budget.reserved_calls} />
       <Usage title="已记录 Token" used={budget.used_tokens} reserved={budget.reserved_tokens} />
     </div>
-    <TaskOutput key={task.id} task={task} />
+    {task.messages.some(m => m.test_proposal) && <small>以上用量仅统计对话，未包含全程测试的模型调用。</small>}
+    {!task.messages.at(-1)?.test_proposal && <TaskOutput key={task.id} task={task} />}
     <details className="taskEvents">
-      <summary>执行步骤 · {task.events.length} 条 · {task.events.at(-1)?.text || '尚无记录'}</summary>
+      <summary>执行步骤 · {task.events.length} 条 · {currentProgress || lastEvent?.text || '尚无记录'}</summary>
       <p>{assignments.map(({ role, name, id }) => <span key={role} title={id}>{roleLabels[role]}：{name}</span>)}</p>
       <ol>{task.events.map(event => <li key={event.seq} title={event.kind}>
         <small>{time(event.created_at)}</small> {event.text}</li>)}</ol>
@@ -254,6 +280,7 @@ export function TaskPanel({ task, project, projectId, models, config, roleError,
         form.current?.querySelector('textarea')?.focus()
       }} />}
     <Transcript task={task} designs={designs} project={project} disabled={disabled}
+      test={{ models, config, roleError, reloadRoles, settings, refresh, busy }}
       submit={submit} setDirty={setDirty} reply={question => {
         if (!prompt.trim()) setPrompt('关于“' + question + '”：')
         form.current?.querySelector('textarea')?.focus()

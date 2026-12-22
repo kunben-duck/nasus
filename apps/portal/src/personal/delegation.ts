@@ -1,15 +1,59 @@
 import type { Summary } from './api'
-import type { CycleStatus } from './cycles'
+import type { Action, Candidate, Cycle, CycleStatus } from './cycles'
 import { blankTarget, buildOptions, startAddress, type Target } from './cycleConfig.ts'
 import { loginBinding, type LoginChoice } from './cycleLogin.ts'
 import type { OutputEvent } from './nodeOutput'
+import type { TestProposal } from './tasks'
+import type { ProjectSkill } from './skills'
 
 export type Delegation = {
   design_id: string; design_revision: number; requirement: string
   stage: 'analysis' | 'planning' | 'generation' | 'review' | 'admission' | 'execution'
   summary: string; risks: string[]; criteria: string[]; questions: string[]; answers: string[]
+  clarifications?: { stage: string; questions: string[]; answer: string }[]
+  can_continue?: boolean
+  requires_new_cycle?: boolean
   points: string[]; review: string; history_count: number; code_summary: string
   reused: number; generated: number; issue: string; include_code: boolean
+  p6?: boolean
+  repairs?: string[]
+  coverage?: { criterion: string; checks: { case_id: string; step: number }[] }[]
+}
+
+const clarificationStages: Record<string, string> = {
+  analysis: '需求评估', planning: '测试设计', generation: '用例生成', review: '用例复核', admission: '执行计划核验',
+}
+
+export function clarificationHistory({ answers, clarifications }: Pick<Delegation, 'answers' | 'clarifications'>) {
+  // Upgraded cycles only have question records for their most recent answers.
+  return answers.map((answer, index) => {
+    const record = clarifications?.at(index - answers.length)
+    if (!record || record.answer !== answer) return { answer }
+    return { answer, stage: clarificationStages[record.stage], questions: record.questions }
+  })
+}
+
+export function designContinuation({ status, delegation }: Pick<Cycle, 'status' | 'delegation'>): Omit<Action, 'revision'> | undefined {
+  if (status !== 'blocked' || !delegation || delegation.stage === 'execution' || delegation.requires_new_cycle) return
+  if (delegation.can_continue === true) return { action: 'continue_design' }
+  if (!delegation.questions.length) return { action: 'retry' }
+}
+
+export function designChecks(data: Delegation, cases: Candidate[]) {
+  if (data.stage !== 'execution' || !data.coverage?.length) return
+  const byId = new Map(cases.map(item => [item.case_id, item]))
+  const rows = new Map<string, { number: string; step: number; expected: string }[]>()
+  for (const { criterion, checks } of data.coverage) {
+    const links = rows.get(criterion) ?? []
+    for (const { case_id, step } of checks) {
+      const item = byId.get(case_id)
+      // One original case step may expand into several browser operations.
+      const original = item?.content.steps[step - 1]
+      if (item && original) links.push({ number: item.number, step, expected: original.expected })
+    }
+    rows.set(criterion, links)
+  }
+  return rows
 }
 
 export type ProjectDefaults = Partial<Pick<Target, 'environment' | 'build_path' | 'build_field'
@@ -21,6 +65,17 @@ export type Settings = {
   target: Target; url: string; allow_writes: boolean
   login: LoginChoice
   include_code: boolean; model_planning: boolean; remember: boolean
+}
+
+export function withProjectSkills(settings: Settings, skills: ProjectSkill[] = []) {
+  const disabled = skills.filter(skill => !skill.enabled)
+  const off = new Set(disabled.map(skill => skill.id))
+  const data = {
+    ...settings,
+    include_code: settings.include_code && !off.has('code-analysis'),
+    target: { ...settings.target, parallel_review: settings.target.parallel_review && !off.has('parallel-review') },
+  }
+  return { data, off, disabled }
 }
 
 // Project defaults never carry permission to mutate data or the identity of a past build.
@@ -45,13 +100,26 @@ export function changeAddress(data: Settings, url: string): Settings {
   }
 }
 
-export function requestFor(projectId: string, design: Summary, settings: Settings) {
+export type ChatOrigin = { task_id: string; turn_id: string; proposal: TestProposal }
+
+export function matchesChat(cycle: Cycle, chat: ChatOrigin): cycle is Cycle & { delegation: Delegation } {
+  return cycle.chat?.task_id === chat.task_id && cycle.chat.turn_id === chat.turn_id &&
+    cycle.delegation?.design_id === chat.proposal.design_id &&
+    cycle.delegation.design_revision === chat.proposal.design_revision
+}
+
+export function requestFor(projectId: string, design: Summary, settings: Settings, chat?: ChatOrigin) {
   if (!design.id || !design.revision || design.project_id !== projectId ||
     design.mode === 'imported' || design.mode === 'delegated') throw new Error('请选择当前项目中已保存的需求。')
+  if (chat && (!chat.task_id || !chat.turn_id || chat.proposal.cycle_id ||
+      chat.proposal.design_id !== design.id || chat.proposal.design_revision !== design.revision)) {
+    throw new Error('本轮测试提案已变化，请刷新对话后核对。')
+  }
   const { target, url, allow_writes, include_code, remember, model_planning } = settings
   const { build_path, build_field } = buildOptions(target)
   return {
     design_id: design.id, design_revision: design.revision, url: startAddress(url),
+    ...(chat && { chat: { task_id: chat.task_id, turn_id: chat.turn_id } }),
     ...loginBinding(settings.login, projectId, url),
     authorized: true, browser_authorized: true, allow_writes, include_code, remember, model_planning,
     auto_bug: target.auto_bug, auto_regress: target.auto_regress, parallel_review: target.parallel_review,

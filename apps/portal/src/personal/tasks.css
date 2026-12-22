@@ -3,6 +3,8 @@
 .startLinks { display:flex; align-items:center; justify-content:center; gap:0 12px; flex-wrap:wrap; margin-top:18px }
 .startLinks .codeEntry { margin:0 }
 .taskHistory i { font-size:16px; color:var(--blue) }
+.taskHistory small:is([data-test-status="blocked"],[data-test-status="waiting_login"],[data-test-status="awaiting_issue"]) { color:var(--warn) }
+.taskHistory small:is([data-test-status="queued"],[data-test-status="running"],[data-test-status="awaiting_signoff"]) { color:var(--blue) }
 .taskHistory small[data-status="running"],.taskPanel header [data-status="running"] { color:var(--blue) }
 .taskHistory small:is([data-status="unknown"],[data-status="failed"],[data-status="budget"]),
 .taskPanel header :is([data-status="unknown"],[data-status="failed"],[data-status="budget"]),
@@ -49,6 +51,7 @@
 .taskInputs { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-bottom:10px }
 .taskInputs .taskDesign { flex:1 1 164px; text-overflow:ellipsis }
 .taskInputs button { padding:8px 10px; color:var(--blue); gap:6px }
+.taskInputs .testShortcut[aria-pressed=true] { background:var(--selected); font-weight:550 }
 .taskInputs .fileChip { text-align:left; justify-content:flex-start; line-height:1.5 }
 .taskComposer .good { margin:5px 4px 10px }
 .taskComposer a,.taskDelivery a { font-size:13px; color:var(--blue); text-underline-offset:3px }

@@ -8,7 +8,7 @@ const { renderToStaticMarkup } = portal('react-dom/server')
 
 test('dependency view shows actual concurrency, prerequisites and only the replay prefix', async t => {
   const server = await portal('vite').createServer({
-    root, configFile: false, server: { middlewareMode: true, hmr: false, watch: null },
+    root, configFile: false, server: { middlewareMode: true, hmr: false, ws: false, watch: null },
     optimizeDeps: { noDiscovery: true },
   })
   t.after(() => server.close())

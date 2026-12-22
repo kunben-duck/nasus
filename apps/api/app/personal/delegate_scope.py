@@ -86,7 +86,14 @@ def _code(db, project, history):
     return refs, "。".join(summary) or "暂无已授权且可用的代码画像。"
 
 
-def context(db, project, requirement, include_code):
+def context(db, project, requirement, include_code, *, cycle=None):
+    if cycle and "_skills" in cycle:
+        from . import controller_plan
+        history = (controller_plan.invoke(cycle, "history-search", db, project, requirement)
+                   if "history-search" in cycle["_skills"] else [])
+        refs, summary = (controller_plan.invoke(cycle, "code-analysis", db, project, history)
+                         if include_code else ([], ""))
+        return {"history": history, "code_summary": summary, "_roots": refs}
     history = _history(db, project, requirement)
     refs, summary = _code(db, project, history) if include_code else ([], "")
     return {"history": history, "code_summary": summary, "_roots": refs}

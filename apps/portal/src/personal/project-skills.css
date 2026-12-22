@@ -1,0 +1,24 @@
+.skillDialog { width:min(660px,94vw); max-height:90dvh; overflow-wrap:anywhere }
+.skillDialog[open] { display:flex; flex-direction:column }
+.skillDialog .icon { flex:none }
+.skillDialog .skillNote { color:var(--muted); font-size:13px }
+.skillCatalog { min-height:0; overflow:auto; overscroll-behavior:contain; padding:0 10px 0 2px }
+.skillCatalog:focus-visible { outline:2px solid var(--blue); outline-offset:2px }
+.skillCatalog h3 { position:sticky; top:0; background:var(--raised); padding:9px 0; border-bottom:1px solid var(--line) }
+.skillCatalog ul { margin:0; padding:0 }
+.skillCatalog li { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:start; gap:12px; padding:13px 0 }
+.skillCatalog li + li { border-top:1px solid var(--line) }
+.skillCatalog p { font-size:13px; margin:3px 0 }
+.skillVersion { margin-left:10px; font-size:12px }
+.skillLocked,.skillCatalog [role=switch] { font-size:13px; color:var(--muted); display:flex; align-items:center; gap:7px; padding:6px }
+.skillLocked i { font-size:16px }
+.skillCatalog [role=switch] span { display:flex; width:32px; height:19px; padding:3px; border-radius:16px; background:var(--muted) }
+.skillCatalog [role=switch] span::before { content:''; width:13px; border-radius:50%; background:var(--raised) }
+.skillCatalog [aria-checked=true] { color:var(--blue) }
+.skillCatalog [aria-checked=true] span { justify-content:flex-end; background:var(--blue) }
+.skillDialog footer { justify-content:space-between; margin-top:12px }
+.skillDialog .error { margin-bottom:0; width:100% }
+@media (max-width:500px) {
+  .skillDialog { padding:16px }
+  .skillCatalog li { gap:4px; grid-template-columns:1fr; justify-items:start }
+}

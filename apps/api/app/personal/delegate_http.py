@@ -37,6 +37,10 @@ _RISK = re.compile(
 _FORMAT = "请明确每个请求的方法、相对路径、HTTP 状态码和可选的单个 JSON 字段断言。"
 
 
+class WriteDenied(ValueError):
+    """A scope decision, never a clarification about the business rule."""
+
+
 def _grounded(source, requirement):
     """A verbatim excerpt can still omit a prohibition or a further assertion."""
     for match in re.finditer(re.escape(source.rstrip("。.")), requirement):
@@ -81,6 +85,22 @@ def _assertion(text):
     return dict(status=status, field=field[1], expected=_DECODER.decode(field[2]))
 
 
+def explicit_read(source: str, requirement: str, title: str) -> dict | None:
+    """Draft a missing, self-contained GET example, never infer parameters or writes."""
+    if not re.match(r"^GET\s+/", source, re.I):
+        return None
+    try:
+        request, rest = _request(source)
+        if request["method"] != "GET" or request["body"] is not None:
+            return None
+        step = dict(action="GET " + request["path"], expected=rest.strip(" ，,。."))
+        content = dict(title=title, precondition="", steps=[step])
+        plan(content, source, requirement=requirement)
+        return content
+    except (ValueError, RecursionError):
+        return None
+
+
 def plan(content: dict, source: str, *, allow_writes: bool = False,
          requirement: str | None = None) -> list[dict] | None:
     """Return None for UI only. Ambiguous or mixed API examples cannot fall back to UI."""
@@ -117,6 +137,6 @@ def plan(content: dict, source: str, *, allow_writes: bool = False,
             if actual["method"] not in ("POST", "PUT", "PATCH") or actual["body"] is None:
                 raise ValueError("自主接口测试仅支持 GET 和明确提供 JSON 请求体的 POST、PUT、PATCH。")
             if allow_writes is not True:
-                raise ValueError("本次任务未授权接口写入，未发送任何请求。")
+                raise WriteDenied("本次任务未授权接口写入，未发送任何请求。")
         result.append(actual)
     return result

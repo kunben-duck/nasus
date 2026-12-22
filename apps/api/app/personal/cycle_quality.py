@@ -5,7 +5,7 @@ import html
 import re
 from collections import Counter
 
-from . import cycle_ui
+from . import case_quality, cycle_intent, cycle_runner, cycle_ui, delegate_coverage, delegate_html, delegate_http
 from .storage import Conflict
 
 _STATES = {"pending": "待确认提单", "open": "待处理", "working": "处理中", "fixed": "待验证",
@@ -54,7 +54,7 @@ def _evaluate(cycle, run):
     blockers = []
     delegation = cycle.get("delegation")
     if delegation and (delegation["stage"] != "execution" or delegation["questions"]
-                       or not delegation["review"] or not delegation["criteria"]
+                       or not delegation["review"] or not delegation.get("criteria")
                        or delegation["reused"] + delegation["generated"] != len(current)):
         blockers.append("全程测试尚未完成需求覆盖与用例复核")
     if any(cycle_ui.browser_case(c) for c in cases.values()) and not cycle.get("browser_authorized"):
@@ -226,7 +226,84 @@ def _evidence(assessed, priority):
     return lines
 
 
-def _delegated_scope(cycle):
+def _assertions(cycle, case):
+    """Recheck the frozen plan against the original steps, without operating the target."""
+    plan = case["steps"]
+    try:
+        if case.get("auto_ui") and case.get("plan_source") == "model":
+            suggestions = plan[1:]
+            # The compiler expands hash-only URL checks relative to the entry.
+            for i, step in enumerate(suggestions):
+                if step["action"] == "expect_url" and "#/" in step["path"]:
+                    expected = case["content"]["steps"][step["source_step"] - 1]["expected"]
+                    if step["path"] not in expected:
+                        suggestions[i] = dict(step, path="#" + step["path"].partition("#")[2])
+            original = cycle_intent.validate(case["content"], cycle["entry_path"], suggestions)
+        elif case.get("auto_ui"):
+            original = cycle_intent.plan(case["content"], cycle["entry_path"])
+        elif cycle["delegation"].get("html_probe"):
+            original = delegate_html.plan(cycle, dict(content=case["content"], source=case["basis"]))
+        else:
+            original = delegate_http.plan(case["content"], case["basis"], allow_writes=cycle.get("allow_writes", False))
+    except (ValueError, KeyError, TypeError, IndexError):
+        return {}
+    if not cycle_runner._same(plan, original):
+        return {}
+    indices = {}
+    for index, op in enumerate(plan, 1):
+        if op["method"] != "UI":
+            indices[index] = [index]
+        elif op["action"].startswith("expect_"):
+            indices.setdefault(op["source_step"], []).append(index)
+    return indices
+
+
+def _status(values):
+    if "failed" in values:
+        return "failed"
+    return "passed" if values and all(v == "passed" for v in values) else "unverified"
+
+
+def _coverage(cycle, assessed, blockers):
+    d = cycle.get("delegation")
+    if not d or not (d.get("p6") or "coverage" in d):
+        return None  # Pre-P6 cycles were admitted without a step map.
+    cases = cycle["cases"]
+    rules = d.get("criteria") or []
+    brief = "\n".join([d.get("requirement", ""), *d["answers"]])
+    rows = [dict(source=c.get("basis", ""), content=c["content"]) for c in cases]
+    bindings = delegate_coverage.links(rules, rows)
+    if d.get("html_probe"):
+        probe = delegate_html.probe(cycle)
+        complete = bool(probe and len(cases) == 1 and rules == [probe["source"]])
+    else:
+        complete = delegate_coverage.checklist(brief, rules, answers=d["answers"]) == rules
+    expected = [dict(criterion=rule, checks=[dict(case_id=cases[v["row"]]["case_id"], step=v["step"])
+                                             for v in bound]) for rule, bound in zip(rules, bindings)]
+    if (not rules or not all(case_quality.quoted(rule, brief) for rule in rules)
+            or not cycle_runner._same(expected, d.get("coverage"))
+            or not complete):
+        blockers.append("验收条件与用例步骤的关联缺失或已变化")
+        return [dict(criterion=rule, checks=[], status="unverified") for rule in rules]
+    evidence = {}
+    for case, row, status, _ in assessed:
+        for step, indices in _assertions(cycle, case).items():
+            # Never use a click, the opening frame, an earlier run or a missing
+            # assertion as a positive observation for this source step.
+            actual = row["steps"] if row and status != "unverified" else []
+            values = [actual[i - 1]["status"] if i <= len(actual) else "unverified" for i in indices]
+            observed = [i for i in indices if i <= len(actual)]
+            evidence[case["case_id"], step] = dict(assertions=observed, status=_status(values))
+    for i, rule in enumerate(expected, 1):
+        for check in rule["checks"]:
+            check.update(evidence.get((check["case_id"], check["step"]), dict(assertions=[], status="unverified")))
+        rule["status"] = _status([c["status"] for c in rule["checks"]])
+        if rule["status"] != "passed":
+            blockers.append(f"验收条件 {i} {_STATUS[rule['status']]}")
+    return expected
+
+
+def _delegated_scope(cycle, coverage):
     d = cycle["delegation"]
     lines = ["", "## 需求分析与用例复核", "",
              f"- 需求 {_md(d['design_id'])} · v{d['design_revision']} · 补充 {len(d['answers'])} 次",
@@ -235,18 +312,45 @@ def _delegated_scope(cycle):
     if d["code_summary"]:
         lines.append("- 代码影响 " + _md(d["code_summary"]))
     lines.extend("- 风险 " + _md(item) for item in d["risks"])
+    if coverage is not None:
+        numbers = {c["case_id"]: c["number"] for c in cycle["cases"]}
+        lines.extend(["", "### 验收条件与断言证据", "",
+                      "| 序号 | 验收条件 | 结论 | 用例 | 原步骤 | 本轮断言步骤 | 断言结果 |",
+                      "| --- | --- | --- | --- | --- | --- | --- |"])
+        for i, item in enumerate(coverage, 1):
+            fields = (i, item["criterion"], _STATUS[item["status"]])
+            if not item["checks"]:
+                lines.append(_row(*fields, "无有效关联", "—", "—", "未验证"))
+            for check in item["checks"]:
+                indices = "、".join(map(str, check["assertions"])) or "—"
+                lines.append(_row(*fields, numbers[check["case_id"]], check["step"], indices, _STATUS[check["status"]]))
     lines.extend(["", "| 用例 | 纳入方式 | 原文依据 |", "| --- | --- | --- |"])
     for case in cycle["cases"]:
         origin = "复用" if case["reused"] else "自动生成"
         if prior := case.get("based_on"):
             origin = f"基于 {prior['case_id']} v{prior['revision']} 另建"
-        lines.append(_row(case["number"], origin, case["basis"]))
+        lines.append(_row(case["number"], origin, case.get("basis", "无有效依据")))
+    return lines
+
+
+def _controller(plan):
+    labels = {"done": "完成", "blocked": "受阻", "failed": "失败", "skipped": "跳过",
+              "pending": "待执行", "running": "执行中", "unverified": "未验证"}
+    origin = "主控模型排序" if plan["source"] == "model" else "本机规划"
+    lines = ["", f"## 主控计划 · 第 {plan['revision']} 版", "", origin + " · " + _md(plan["strategy"]), "",
+             "| 任务 | 技能与版本 | 状态 | 说明 |", "| --- | --- | --- | --- |"]
+    for task in plan["tasks"]:
+        lines.append(_row(task["title"], task["skill_name"] + " " + task["version"],
+                          labels[task["status"]], task["reason"] or "—"))
+    lines.append("")
+    lines.extend(f"- 第 {item['revision']} 版 · " + _md(item["reason"]) for item in plan["changes"])
     return lines
 
 
 def make_report(cycle, run):
     """Build a frozen assessment. Model notes and historical passes never enter the gate."""
     assessed, blockers = _evaluate(cycle, run)
+    coverage = _coverage(cycle, assessed, blockers)
     counts = Counter(status for _, _, status, _ in assessed)
     total = len(assessed)
     passed, failed, unverified = counts["passed"], counts["failed"], counts["unverified"]
@@ -280,7 +384,9 @@ def make_report(cycle, run):
     if run.get("reason"):
         lines.extend(["", "本轮原因 " + _md(run["reason"])])
     if cycle.get("delegation"):
-        lines.extend(_delegated_scope(cycle))
+        lines.extend(_delegated_scope(cycle, coverage))
+    if run.get("plan"):
+        lines.extend(_controller(run["plan"]))
     lines.extend(["", *_evidence(assessed, run.get("priority", [])), "", "## 本地缺陷", "",
                   f"累计 {len(cycle['issues'])} 条，尚未关闭 {len(unresolved)} 条。"])
     for issue in cycle["issues"]:
@@ -292,8 +398,11 @@ def make_report(cycle, run):
     if run.get("notes"):
         lines.extend(["", "## 辅助评审意见", "", "以下内容仅供参考，未参与准出判定。", ""])
         lines.extend("- " + _md(note) for note in run["notes"])
-    return dict(id=report_id, passed=passed, failed=failed, unverified=unverified, total=total,
-                eligible=eligible, blockers=blockers, markdown="\n".join(lines) + "\n")
+    report = dict(id=report_id, passed=passed, failed=failed, unverified=unverified, total=total,
+                  eligible=eligible, blockers=blockers, markdown="\n".join(lines) + "\n")
+    if coverage is not None:
+        report["coverage"] = coverage
+    return report
 
 
 def render_report(cycle, run):

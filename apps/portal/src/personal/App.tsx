@@ -3,6 +3,7 @@ import { api, download, errorText, pending, statusLabels, type Design, type Work
 import { Cases } from './Cases'
 import type { DocumentSource } from './FileImport'
 import { codeURL } from './code'
+import { cycleLabels } from './cycles'
 import { TaskPanel } from './TaskPanel'
 import { CaseSearch, Coverage } from './TaskEvidence'
 import {
@@ -11,10 +12,12 @@ import {
 import { ProjectLibrary } from './ProjectLibrary'
 import { MAX_RESOURCES, resourceKey, type Resource } from './resources'
 import { ProjectDialog } from './ProjectDialog'
+import { SkillManager } from './useProjectSkills'
 import './tasks.css'
 import './workspace.css'
 
 const ModelSettings = lazy(() => import('./ModelSettings').then(m => ({ default: m.ModelSettings })))
+const ProjectSkills = lazy(() => import('./ProjectSkills').then(m => ({ default: m.ProjectSkills })))
 const Cycles = lazy(() => import('./TestCycles').then(m => ({ default: m.Cycles })))
 const CodePanel = lazy(() => import('./CodePanel').then(m => ({ default: m.CodePanel })))
 const FileImport = lazy(() => import('./FileImport').then(m => ({ default: m.FileImport })))
@@ -71,6 +74,8 @@ export function App() {
   const [project, setProject] = useState('我的项目')
   const [prompt, setPrompt] = useState('')
   const [settings, setSettings] = useState(false)
+  const [skills, setSkills] = useState(false)
+  const [skillRevision, updateSkills] = useState(0)
   const [busy, setBusy] = useState(false)
   const [editing, setEditing] = useState(false)
   const [scopeDirty, setScopeDirty] = useState(false)
@@ -86,7 +91,9 @@ export function App() {
   const enabled = space.agent_enabled !== false
   const hasJobs = space.designs.some(d => pending(d.status)) || (enabled && (
     space.tasks.some(t => taskPending(t.status)) || taskPending(task?.status)))
-  const needsRoles = taskPath === 'task' || settings || page === 'cycles'
+  const liveTest = enabled && space.tasks.some(t => t.test_status === 'queued' || t.test_status === 'running')
+  const watchingTest = enabled && space.tasks.some(t => t.test_status === 'waiting_fix')
+  const needsRoles = !!taskPath || settings || page === 'cycles'
   const taskProjectId = task?.project_id ?? space.projects.find(p => p.name === project.trim())?.id
   const currentDraft = draftKey(path, project)
   const chats = space.tasks.filter(t => t.project_id === taskProjectId)
@@ -165,15 +172,17 @@ export function App() {
 
   useEffect(() => {
     // Navigation and commands already read back the selected conversation.
-    if (!hasJobs || busy || opening) return
+    if ((!hasJobs && !liveTest && !watchingTest) || busy || opening) return
+    // One background read for the conversation list, regardless of the number of test cycles.
+    const interval = hasJobs ? 1100 : liveTest ? 5000 : 30000
     let stopped = false
-    let timer = window.setTimeout(update, 1100)
+    let timer = window.setTimeout(update, interval)
     async function update() {
-      await poll()
-      if (!stopped) timer = window.setTimeout(update, 1100)
+      if (!document.hidden) await poll()
+      if (!stopped) timer = window.setTimeout(update, interval)
     }
     return () => { stopped = true; window.clearTimeout(timer) }
-  }, [hasJobs, busy, opening])
+  }, [hasJobs, liveTest, watchingTest, busy, opening])
 
   function chatPath(name: string) {
     const previous = lastChats.current.get(name)
@@ -321,7 +330,8 @@ export function App() {
   }
 
   const configProps = { models: space.models, config: roleConfig, roleError, reloadRoles: () => setRoleRequest(n => n + 1) }
-  return <div className={'layout' + (collapsed ? ' compact' : '')}>
+  return <SkillManager value={{ revision: skillRevision, open: () => setSkills(true) }}>
+    <div className={'layout' + (collapsed ? ' compact' : '')}>
     {!collapsed && <aside>
       <div className="brand"><img src="/nasus.png" alt="" />nasus</div>
       <div className="newItems">
@@ -334,7 +344,8 @@ export function App() {
           className="history taskHistory" aria-pressed={taskPath === 'task/' + t.id}
           onClick={() => void navigate('task/' + t.id)} title={t.title}>
           <i aria-hidden="true">chat_bubble</i><span>{titleOf(t.title)}</span>
-          <small data-status={t.status}>{t.status !== 'ready' ? taskLabels[t.status]
+          <small data-status={t.status} data-test-status={t.test_status}>{t.status !== 'ready' ? taskLabels[t.status]
+            : t.test_status ? cycleLabels[t.test_status]
             : t.pending_input ? '待处理 ' + t.pending_input
               : t.pending_review ? '待复核 ' + t.pending_review : ''}</small></button>)}
         {!opening && !chats.length && <p className="muted">本项目暂无对话</p>}
@@ -367,6 +378,8 @@ export function App() {
             onClick={() => showCode(project)}>代码与回归</button>
         </nav>
         <span className="local">个人版</span>
+        <button type="button" className="workspaceSkills" aria-haspopup="dialog" disabled={opening || busy}
+          onClick={() => setSkills(true)}><i aria-hidden="true">extension</i>项目技能</button>
         <button className="workspaceSettings" aria-label="模型设置" title="模型设置" onClick={() => setSettings(true)}>
           <i aria-hidden="true">settings</i></button>
       </header>
@@ -469,6 +482,9 @@ export function App() {
       </section>}
     </main>
     {settings && <Suspense><ModelSettings {...configProps} saved={setRoleConfig} refresh={refresh} close={() => setSettings(false)} /></Suspense>}
+    {skills && <Suspense><ProjectSkills key={taskProjectId ?? project} projectId={taskProjectId} project={project}
+      close={() => { setSkills(false); updateSkills(v => v + 1) }}
+      create={() => { setSkills(false); setNewProject(true) }} /></Suspense>}
     {newProject && <ProjectDialog close={() => setNewProject(false)} created={name => {
       setNewProject(false)
       if (name === project) void reload()
@@ -478,7 +494,7 @@ export function App() {
       onDelegate={delegate && (id => { setImporting(undefined); delegate(id) })}
       onText={file => {
         setSource(file)
-        if (!prompt.trim()) setPrompt('请根据所附需求设计测试用例。')
+        if (!prompt.trim() && !taskOptions.intent) setPrompt('请根据所附需求设计测试用例。')
         setImporting(undefined)
       }}
       onSaved={(id, count) => {
@@ -486,5 +502,6 @@ export function App() {
         setSaved({ id, count })
         void reload()
       }} /></Suspense>}
-  </div>
+    </div>
+  </SkillManager>
 }

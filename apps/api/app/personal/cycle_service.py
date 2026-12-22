@@ -20,6 +20,12 @@ def _read_build(cycle, logins):
     return cycle_runner.read_build(cycle["origin"], cycle["build_path"], cycle["build_field"])
 
 
+def _stop_watch(db, cycle, reason):
+    cycle.update(status="stale", stale_reason=reason, watch_message="", _active=False)
+    store.record(cycle, reason, run_id=cycle["runs"][-1]["id"])
+    store.save(db, cycle)
+
+
 def check_build(cycle, logins=None):
     if cycle["build_path"]:
         actual = _read_build(cycle, logins)
@@ -51,6 +57,14 @@ def _interrupt(db, cycle, message):
         return
     run = cycle["runs"][-1]
     run.update(error=message, finished_at=store.now())
+    if "_skills" in cycle:
+        from . import controller_plan
+        controller_plan.blocked(cycle, message)
+        for task in run["plan"]["tasks"]:
+            if task["status"] == "pending":
+                task.update(status="skipped", reason="运行中断")
+            if task["skill"] == "test-report":
+                task.update(status="done", reason="仅汇总已取得的证据")
     run["report"] = cycle_quality.make_report(cycle, run)
     cycle.update(status="blocked", _active=False)
     store.record(cycle, message, run_id=run["id"])
@@ -166,11 +180,27 @@ class CycleService:
             self.stop.wait(2)
 
     def poll_next(self):
-        with self.ws.transaction() as db:
-            row = db.execute("""SELECT data FROM test_cycles WHERE status='waiting_fix' AND next_check<=?
-                                ORDER BY next_check LIMIT 1""", (time.time(),)).fetchone()
+        # Commit the next slot before loading the cycle. Even a failure to read
+        # or save this watch must leave the other due cycles runnable.
+        with self.ws.transaction(write=True) as db:
+            now = time.time()
+            row = db.execute("""SELECT id,revision FROM test_cycles WHERE status='waiting_fix' AND next_check<=?
+                                ORDER BY next_check LIMIT 1""", (now,)).fetchone()
             if not row:
                 return False
+            db.execute("UPDATE test_cycles SET next_check=? WHERE id=?", (now + WATCH_SECONDS, row["id"]))
+        try:
+            self._poll_cycle(row["id"], row["revision"])
+        except Exception:
+            LOG.exception("Build check deferred for cycle %s", row["id"])
+        return True
+
+    def _poll_cycle(self, identifier, revision):
+        with self.ws.transaction() as db:
+            row = db.execute("""SELECT data FROM test_cycles WHERE id=? AND revision=?
+                                AND status='waiting_fix'""", (identifier, revision)).fetchone()
+            if not row or self.stop.is_set():
+                return
             snapshot = json.loads(row[0])
             reason = store.stale(db, snapshot)
         build, message, expired = "", "", False
@@ -182,28 +212,32 @@ class CycleService:
                 expired = True
             except Conflict as exc:
                 message = str(exc)
+            except Exception:
+                LOG.exception("Build probe failed for cycle %s", identifier)
+                message = f"检查构建时发生异常，将在 {WATCH_SECONDS} 秒后重试。"
         with self.ws.transaction(write=True) as db:
             cycle = store.get(db, snapshot["project_id"], snapshot["id"])
             if cycle["revision"] != snapshot["revision"] or self.stop.is_set():
-                return True
+                return
             if reason or (reason := store.stale(db, cycle)):
-                cycle.update(status="stale", stale_reason=reason)
-                store.record(cycle, reason)
-                store.save(db, cycle)
+                _stop_watch(db, cycle, reason)
             elif expired:
                 _wait_login(db, cycle, "waiting_fix")
                 store.save(db, cycle)
             elif build and not any(r["build"] == build for r in cycle["runs"]):
-                store.queue(cycle, "regression", build, "检测到新构建，自动回归")
-                store.save(db, cycle)
-                self.wake.set()
+                try:
+                    store.queue(cycle, "regression", build, "检测到新构建，自动回归")
+                except Conflict as exc:
+                    _stop_watch(db, cycle, str(exc))
+                else:
+                    store.save(db, cycle)
+                    self.wake.set()
             else:
                 if message != cycle["watch_message"]:
                     cycle["watch_message"] = message
                     store.save(db, cycle, bump=False)
                 db.execute("UPDATE test_cycles SET next_check=? WHERE id=?",
                            (time.time() + WATCH_SECONDS, cycle["id"]))
-        return True
 
     def run_next(self):
         with self.ws.transaction(write=True) as db:

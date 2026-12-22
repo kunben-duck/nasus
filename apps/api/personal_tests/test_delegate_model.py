@@ -3,7 +3,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from apps.api.app.personal import cycle_intent, delegate_model as model, node_output, provider
+from apps.api.app.personal import agent_generation, cycle_intent, delegate_model as model, node_output, provider
 
 
 RULE = '在城市输入框输入“上海”，点击“查询”按钮，页面显示“可配送”。'
@@ -68,6 +68,85 @@ class DelegateModelTests(unittest.TestCase):
         self.assertEqual(model.quality(*self.args, "查询配送"), self.result)
         self.result = dict(summary="存在缺口", issues=["缺少不可配送地区场景"])
         self.assertEqual(model.review(*self.args, RULE, [ROW]), self.result)
+
+    def test_clarifications_link_answers_across_stages_without_replacing_the_full_brief(self):
+        answer = "本轮只查询上海。"
+        brief = RULE + "\n" + answer
+        history = [dict(stage="planning", questions=["是否还需要其他城市？"], answer=answer)]
+        for call, args, reply in (
+            (model.quality, (brief,), QUALITY),
+            (model.plan, (brief, [], {}), PLAN),
+            (model.review, (brief, [ROW]), dict(summary="仅核对明示需求", issues=[])),
+        ):
+            with self.subTest(stage=call.__name__):
+                self.result = reply
+                result = call(*self.args, *args, clarifications=history, feedback="核对回复格式")
+                self.assertEqual(result, reply)
+                self.assertEqual(self.data["clarifications"], history)
+                self.assertEqual(self.data["requirement"], brief)
+                self.assertEqual(self.data["feedback"], "核对回复格式")
+                self.assertNotIn(history[0]["questions"][0], self.system)
+                self.assertIn("clarifications", self.system)
+                self.assertIn("不要重复询问", self.system)
+                self.assertIn("业务矛盾", self.system)
+                self.assertIn("报告样式", self.system)
+                self.assertNotIn("没说明越界结果则先提问", self.system)
+                if call is model.plan:
+                    self.assertNotIn("只处理 question", self.system)
+                    self.assertEqual((self.data["question"], self.data["answer"]), ("", ""))
+                    self.assertIn("逐条规划完整需求", self.system)
+
+    def test_questions_and_auxiliary_history_cannot_supply_an_acceptance_condition(self):
+        question = "点击“查询”按钮后页面显示“免运费”吗？"
+        history = [dict(stage="review", questions=[question], answer="另外显示优惠金额")]
+        for fragment in ("页面显示“免运费”", history[0]["answer"]):
+            with self.subTest(fragment=fragment), self.assertRaises(provider.ModelError):
+                self.result = dict(QUALITY, criteria=[fragment])
+                model.quality(*self.args, RULE, clarifications=history)
+            with self.subTest(fragment=fragment), self.assertRaises(provider.ModelError):
+                self.result = dict(PLAN, points=[dict(POINT, source=fragment)])
+                model.plan(*self.args, RULE, [], {}, clarifications=history)
+        self.result = dict(QUALITY, criteria=[history[0]["answer"]])
+        self.assertEqual(model.quality(*self.args, RULE + "\n" + history[0]["answer"],
+                                       clarifications=history), self.result)
+
+    def test_ordinary_design_still_uses_its_own_single_question_and_boundary_rules(self):
+        self.result = PLAN
+        agent_generation.plan(*self.args, None, requirement="支持查询配送。", history=[], context={},
+                              question="如何查询？", answer=RULE)
+        self.assertEqual(self.data["answer"], RULE)
+        self.assertNotIn("clarifications", self.data)
+        self.assertIn("只处理 question", self.system)
+        self.assertIn("检查临界值和相邻值", self.system)
+        self.assertNotIn("逐条规划完整需求", self.system)
+
+    def test_history_is_bounded_and_does_not_forward_unrelated_fields_or_hidden_text(self):
+        history = [dict(stage="analysis", questions=["核对" * 500] * 10, answer=f"第 {n} 次补充",
+                        authorized=True, url="private-url") for n in range(12)]
+        brief = RULE + "\n" + "\n".join(item["answer"] for item in history)
+        self.result = QUALITY
+        model.quality(*self.args, brief, clarifications=history)
+        self.assertEqual(self.data["requirement"], brief)
+        recent = self.data["clarifications"]
+        self.assertEqual([r["answer"] for r in recent], [r["answer"] for r in history[-4:]])
+        for item in recent:
+            self.assertEqual(set(item), {"stage", "questions", "answer"})
+            self.assertEqual(len(item["questions"]), 5)
+            self.assertLessEqual(max(map(len, item["questions"])), 240)
+        self.send.reset_mock()
+        history[-1]["questions"] = [self.args[1]]
+        with self.assertRaises(provider.ModelError):
+            model.quality(*self.args, brief, clarifications=history)
+        self.send.assert_not_called()
+
+    def test_clarification_does_not_remove_a_remaining_business_conflict(self):
+        history = [dict(stage="analysis", questions=["输入哪个城市？"], answer="上海")]
+        brief = RULE + "\n上海\n上海应显示“不可配送”。"
+        conflict = "上海有两种配送结果，哪一项有效？"
+        self.result = dict(PLAN, questions=[conflict])
+        self.assertEqual(model.plan(*self.args, brief, [], {}, clarifications=history), self.result)
+        self.result = dict(summary="上海的预期矛盾", issues=[conflict])
+        self.assertEqual(model.review(*self.args, brief, [ROW], clarifications=history), self.result)
 
     def test_explicit_api_example_survives_generation_and_source_check(self):
         from apps.api.app.personal import delegate_http

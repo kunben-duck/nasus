@@ -1,11 +1,14 @@
-"""P5 design nodes and the atomic handoff to the existing cycle executor."""
+"""Checkpointed delegated design, verification and atomic handoff to execution."""
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 
-from . import (agent_service, cycle_execution as execution, cycle_store as store,
-               delegate_checks as checks, delegate_model as model, delegate_scope as scope,
+from . import (agent_service, controller_plan, cycle_execution as execution, cycle_store as store,
+               delegate_checks as checks, delegate_clarify, delegate_contract, delegate_coverage, delegate_html,
+               delegate_model as model,
+               delegate_repair as repair, delegate_scope as scope,
                delegate_store as state, node_output, provider)
+from .agent_generation import InvalidResult
 from .storage import Conflict, new_id
 
 
@@ -22,8 +25,8 @@ class Node:
         with self.service.ws.transaction(write=True) as db:
             execution.event(db, self.cycle, *self.ref, kind, text)
 
-    def call(self, function, *args, generator=False):
-        ref = self.cycle["_generator" if generator else "_model"]
+    def call(self, function, *args, generator=False, controller=False):
+        ref = self.cycle["_controller" if controller else "_generator" if generator else "_model"]
         with self.service.ws.transaction() as db:
             config = agent_service.load_model(db, ref)
         key = self.service.ws.model_keys.get(ref)
@@ -37,7 +40,16 @@ class Node:
         recorder.protect(key)
         with recorder.bind():
             try:
-                return function(config, key, *args)
+                feedback = self.cycle["_work"].pop("feedback", "")
+                kwargs = {"feedback": feedback}
+                if function in (model.quality, model.plan, model.review):
+                    kwargs["clarifications"] = self.cycle["delegation"].get("clarifications")
+                return function(config, key, *args, **kwargs)
+            except InvalidResult as exc:
+                text = recorder.safe(str(exc))[:300]
+                self.output(text, "activity.failed")
+                self.cycle["_work"]["requires"] = [self.ref[0]]
+                raise InvalidResult(text, unknown=exc.unknown) from None
             except provider.ModelError as exc:
                 raise provider.ModelError(recorder.safe(str(exc))[:300], unknown=exc.unknown) from None
 
@@ -52,52 +64,106 @@ def _analysis(service, cycle, d, work, brief):
 
     def collect():
         with service.ws.transaction() as db:
-            evidence = scope.context(db, cycle["project_id"], brief, d["include_code"])
+            evidence = scope.context(db, cycle["project_id"], brief, d["include_code"], cycle=cycle)
         context.output(f"找到 {len(evidence['history'])} 条相关已确认用例。" + evidence["code_summary"])
+        context.done("已核对项目内可用依据")
         return evidence
 
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="nasus-coverage") as pool:
-        history = pool.submit(collect)
-        assessment = quality.call(model.quality, brief)
-        evidence = history.result()
+    probe = delegate_html.probe(cycle)
+    if probe:
+        evidence = collect()
+        d["html_probe"] = True
+        assessment = dict(criteria=[probe["source"]], questions=[], risks=[],
+                          summary="已识别单次匿名 GET。检查 HTTP 200、text/html 媒体类型和正文中的 HTML 标记。")
+        repair.note(d, quality, "本机按原文核对可用性。超时 5 秒，不跟随重定向，不重试。仅保留脱敏的开头片段。")
+    elif drafts := delegate_contract.independent(cycle):
+        evidence = collect()
+        rules = [draft["source"] for draft in drafts]
+        work["independent"] = drafts
+        assessment = dict(criteria=rules, questions=[], risks=[],
+                          summary=f"已从原文识别 {len(rules)} 项独立的只读接口和页面检查。接口按状态码和字段判定，页面按可观察结果判定。")
+        quality.output("各项独立执行，直接与原文预期比较。未要求准备数据或推断页面与接口的映射关系。")
+    elif rules := delegate_coverage.explicit_navigation(cycle):
+        evidence = collect()
+        assessment = dict(criteria=rules, questions=[], risks=[],
+                          summary=f"识别到 {len(rules)} 条独立的只读场景。每条从同一授权入口开始，按原文核对页面或控件值。")
+        quality.output("同名链接按各自完整操作与预期分别验证，实际控件无法唯一定位时记为未验证。")
+    elif echo := delegate_coverage.explicit_echo(cycle):
+        evidence = collect()
+        assessment = dict(criteria=[echo], questions=[], risks=[],
+                          summary="按原文依次操作，在最后一次输入或选择后直接核对同一控件的值。未要求提交或刷新。")
+        quality.output("由浏览器定位实际控件，无法唯一识别时标记为未验证。")
+    else:
+        if reason := delegate_html.incompatible(cycle):
+            raise checks.RequiresNewCycle(reason)
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="nasus-coverage") as pool:
+            history = pool.submit(collect)
+            assessment = quality.call(model.quality, brief)
+            evidence = history.result()
+    if d.get("p6") and not probe:
+        rules = delegate_coverage.checklist(brief, assessment["criteria"], answers=d["answers"])
+        if len(rules) > 50:
+            raise checks.NeedsInput("验收条件超过 50 项，请拆分需求后再测试。")
+        added = sum(rule not in assessment["criteria"] for rule in rules)
+        if any(rule not in rules for rule in assessment["criteria"]):
+            repair.note(d, quality, "已按完整场景合并操作与预期，范围说明保留在原需求中。")
+        elif added:
+            repair.note(d, quality, f"从需求原文补回 {added} 条未提取的验收条件。")
+        assessment["criteria"] = rules
     d.update(**assessment, history_count=len(evidence["history"]), code_summary=evidence["code_summary"])
+    d["questions"] = assessment["questions"] = delegate_clarify.pending(d, d["questions"], brief, quality)
     work.update(context=evidence, quality=assessment,
-                requires=[quality.done(assessment["summary"]), context.done("已核对项目内可用依据")])
+                requires=[quality.done(assessment["summary"]), context.ref[0]])
     if not d["questions"]:
         d["stage"] = "planning"
 
 
 def _planning(service, cycle, d, work, brief):
     planner = Node(service, cycle, "generator", "测试点设计与历史复用")
-    plan = planner.call(model.plan, brief, work["context"]["history"],
-                        dict(quality=work["quality"], code=d["code_summary"]), generator=True)
-    d["questions"] = plan["questions"]
-    d["points"] = [point["title"] for point in plan["points"]]
-    rows = checks.historical(plan, work["context"])
-    d["points"].extend(r["point"] for r in rows)
-    d["reused"], d["generated"] = len(plan["reuse"]), len(plan["revisions"])
+    if d.get("html_probe"):
+        row = delegate_html.probe(cycle)
+        if not row:
+            raise Conflict("只读请求的范围已发生变化，请重新核对任务。")
+        d.update(points=[row["point"]], generated=1, stage="review")
+        work.update(rows=[row], requires=[planner.done("按原文生成单次只读请求与完整断言")])
+        return
+    if drafts := work.pop("independent", None):
+        if [row["source"] for row in drafts] != d["criteria"]:
+            raise Conflict("当前验收条件已变化，请重新核对测试范围。")
+        repair.plan_independent(d, work, drafts)
+        planner.output("按原文拆分每个请求和响应断言，保留完整页面操作，并逐项比对历史用例。")
+    else:
+        plan = repair.explicit_ui_plan(d)
+        literal = plan is not None
+        if not literal:
+            plan = planner.call(model.plan, brief, work["context"]["history"],
+                                dict(quality=work["quality"], code=d["code_summary"]), generator=True)
+        else:
+            work.pop("feedback", None)
+            planner.output("已逐项识别完整页面操作和断言，按整组操作比对历史用例。")
+        d["questions"] = plan["questions"] = delegate_clarify.pending(d, plan["questions"], brief, planner)
+        repair.plan(d, work, brief, plan, planner, literal=literal)
     if d["points"]:
         planner.output("、".join(d["points"])[:1500])
-    work.update(rows=rows, points=plan["points"], cursor=0,
-                requires=[planner.done(f"规划 {len(d['points'])} 个测试点 · 复用 {d['reused']} 条")])
+    work["requires"] = [planner.done(f"规划 {len(d['points'])} 个测试点 · 复用 {d['reused']} 条")]
     if not d["questions"]:
-        d["stage"] = "generation" if plan["points"] else "review"
+        d["stage"] = "generation" if work["points"] else "review"
 
 
 def _generation(service, cycle, d, work, brief):
     start = work["cursor"]
-    points = work["points"][start:start + 3]
-    batch = Node(service, cycle, "generator", f"用例生成 · 第 {start // 3 + 1} 批")
+    points = work.get("repair") or work["points"][start:start + 3]
+    label = "局部重新生成" if work.get("repair") else f"用例生成 · 第 {start // 3 + 1} 批"
+    batch = Node(service, cycle, "generator", label)
+    replacing = {(p["title"], p["source"]) for p in work.get("repair", [])}
+    previous = [r["content"]["title"] for r in work["rows"] if (r["point"], r["source"]) not in replacing]
     result = batch.call(model.generate, points,
                         dict(requirement=brief, history=work["context"]["history"],
-                             previous=[r["content"]["title"] for r in work["rows"]]), generator=True)
-    rows = [dict(point=p["title"], source=p["source"], content=case)
-            for p, cases in zip(points, result, strict=True) for case in cases]
-    if len(work["rows"]) + len(rows) > 50:
-        raise checks.NeedsInput("生成范围超过 50 条，请拆分需求或明确本轮范围。")
-    work["rows"].extend(rows)
-    work["cursor"] += len(points)
-    d["generated"] += len(rows)
+                             previous=previous), generator=True)
+    rows = repair.merge(work, points, result)
+    if not work.pop("repair", None):
+        work["cursor"] += len(points)
+    d["generated"] = len(work["rows"]) - d["reused"]
     for row in rows:
         batch.output("已起草 · " + row["content"]["title"])
     work["requires"] = [batch.done(f"本批 {len(rows)} 条，等待独立复核")]
@@ -106,8 +172,30 @@ def _generation(service, cycle, d, work, brief):
 
 
 def _review(service, cycle, d, work, brief):
+    def correct(issues, node):
+        if "_skills" in cycle:
+            if "case-repair" not in cycle["_skills"]:
+                raise checks.RequiresNewCycle("用例复核未通过，本轮未启用「用例修正」。请核对项目技能并重新授权。")
+            controller_plan.invoke(cycle, "case-repair", d, work, issues, node)
+        else:
+            repair.target(d, work, issues, node)
+
     rows = work["rows"]
-    checks.validate_batch(cycle, rows)
+    if d.get("p6"):
+        validator = Node(service, cycle, "analyst", "逐项核对验收条件与断言")
+        if "case-repair" in cycle.get("_skills", {}):
+            controller_plan.require(cycle, "case-repair")
+            if count := repair.split_read_assertions(rows, brief):
+                message = f"已按原文拆分 {count} 条 GET 请求和响应断言，保留请求与预期值，重新核对覆盖。"
+                repair.note(d, validator, message)
+                controller_plan.change(cycle, message)
+        issues = repair.local_issues(d, rows)
+        if issues:
+            correct(issues, validator)
+            return
+        work["requires"] = [validator.done(f"{len(d['criteria'])} 项验收条件已有对应断言")]
+    else:
+        checks.validate_batch(cycle, rows)
     reviewer = Node(service, cycle, "reviewer", "独立用例质量与覆盖复核")
     validator = Node(service, cycle, "analyst", "操作依据与授权核对")
 
@@ -118,11 +206,23 @@ def _review(service, cycle, d, work, brief):
             checks.check_source(cycle, row)
         return validator.done("原文、数据和断言依据已核对")
 
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="nasus-evidence") as pool:
-        validation = pool.submit(local)
-        report = reviewer.call(model.review, brief, rows)
-        prior = validation.result()
-    d.update(review=report["summary"], questions=report["issues"])
+    if d.get("html_probe"):
+        prior = local()
+        if len(rows) != 1 or rows[0] != delegate_html.probe(cycle):
+            raise Conflict("可用性检查的请求或预期与原文不符。")
+        report = dict(summary="本机已复核单次请求、授权入口、响应断言与证据范围。", issues=[])
+    else:
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="nasus-evidence") as pool:
+            validation = pool.submit(local)
+            report = reviewer.call(model.review, brief, rows)
+            prior = validation.result()
+    d.update(review=report["summary"], questions=delegate_clarify.pending(d, report["issues"], brief, reviewer))
+    if report.get("repairs"):
+        if d.get("p6"):
+            issues = [(item["row"] - 1, item["reason"]) for item in report["repairs"]]
+            correct(issues, reviewer)
+            return
+        d["questions"].extend(item["reason"] for item in report["repairs"])
     work.update(requires=[prior, reviewer.done(d["review"])], plans=[])
     if not d["questions"]:
         d["stage"] = "admission"
@@ -133,9 +233,37 @@ def _compile(service, cycle, d, work, brief):
     row = work["rows"][index]
     node = Node(service, cycle, "analyst", f"执行计划核验 · {index + 1}/{len(work['rows'])}")
     plan = checks.compile_case(service.ws, cycle, row, node.output)
+    if "_skills" in cycle:
+        try:
+            controller_plan.require(cycle, controller_plan.action(plan))
+        except Conflict as exc:
+            raise checks.RequiresNewCycle(str(exc)) from None
     work["plans"].append(plan)
     label = "浏览器" if plan["auto_ui"] else "接口"
     work.setdefault("compiled", []).append(node.done(f"{label} · {len(plan['steps'])} 步 · " + row["point"]))
+    if ("_skills" in cycle and cycle["model_planning"] and not controller_plan.serial(cycle)
+            and len(work["plans"]) == len(work["rows"]) > 1):
+        _schedule(service, cycle, work)
+
+
+def _schedule(service, cycle, work):
+    node = Node(service, cycle, "controller", "主控安排独立用例顺序")
+    items = [dict(number=i, title=row["content"]["title"][:120], steps=len(compiled["steps"]),
+                  skill=controller_plan.action(compiled))
+             for i, (row, compiled) in enumerate(zip(work["rows"], work["plans"], strict=True), 1)]
+    try:
+        schedule = node.call(model.schedule, items, controller=True)
+    except InvalidResult as exc:
+        if exc.unknown:
+            raise
+        schedule = None
+    if schedule:
+        work["schedule"] = schedule
+        text = "执行顺序 " + " → ".join(map(str, schedule["order"])) + f" · 最大并行 {schedule['parallelism']} 条"
+    else:
+        text = "主控未返回有效的完整排序，沿用本机调度，不增加或删减用例"
+        controller_plan.change(cycle, text)
+    work["compiled"].append(node.done(text))
 
 
 _HANDLERS = {"analysis": _analysis, "planning": _planning, "generation": _generation,
@@ -151,6 +279,8 @@ def _publish(db, cycle):
     scope.validate(db, cycle["project_id"], work["context"])
     refs = scope.publish(db, cycle["project_id"], d["design_id"], d["design_revision"],
                          state.requirement(cycle), work["rows"], cycle["id"])
+    if d.get("p6"):
+        repair.bind(d, work["rows"], refs)
     store.bind(db, cycle, refs, browser_authorized=cycle["browser_authorized"])
     for case, row, plan in zip(cycle["cases"], work["rows"], work["plans"], strict=True):
         if case["content"] != row["content"]:
@@ -162,6 +292,8 @@ def _publish(db, cycle):
                        version=case["revision"], state="confirmed")
         execution.event(db, cycle, *node, "case.updated", "复用历史用例" if case["reused"] else "nasus 自动纳入", payload)
     run.update(case_ids=[r.case_id for r in refs], admission=node[0])
+    if "_skills" in cycle:
+        controller_plan.bind(cycle)
     d["stage"] = "execution"
     cycle.pop("_work")
     text = f"本需求共 {len(refs)} 条用例 · 新增 {d['generated']} 条 · 复用 {d['reused']} 条"
@@ -189,15 +321,37 @@ def _tick(service, snapshot):
             return cycle
         # Persist the request boundary before any model I/O. An unclean restart
         # must not silently resubmit an in-flight, potentially billable request.
+        stage = d["stage"]
+        skill = controller_plan.begin_step(cycle) if "_skills" in cycle else None
         work["in_flight"] = True
         store.save(db, cycle, bump=False)
-    _HANDLERS[d["stage"]](service, cycle, d, work, state.requirement(cycle))
+    try:
+        args = (service, cycle, d, work, state.requirement(cycle))
+        if skill:
+            controller_plan.invoke(cycle, skill, *args)
+            controller_plan.complete_step(cycle, stage)
+        else:
+            _HANDLERS[stage](*args)
+    except InvalidResult as exc:
+        if skill:
+            if "case-repair" not in cycle["_skills"]:
+                raise
+            controller_plan.require(cycle, "case-repair")
+        if not repair.format_retry(d, work, exc):
+            raise
+        if skill:
+            controller_plan.change(cycle, "输出格式有误，仅重试当前节点，保留已完成的结果")
+        retry = Node(service, cycle, "controller", "自动纠错")
+        repair.note(d, retry, f"自动纠错 · {work['feedback']}")
+        work["requires"] = [retry.done("仅重试当前节点，保留已完成的结果")]
     with service.ws.transaction(write=True) as db:
         current = execution._current(db, cycle)
         work["in_flight"] = False
         current.update(delegation=d, _work=work)
+        if skill:
+            current["runs"][-1]["plan"] = controller_plan.plan(cycle)
         if d["questions"]:
-            state.block(db, current, "需补充信息或核对复核意见，未启动测试。", questions=d["questions"])
+            state.block(db, current, delegate_clarify.reason(d, d["questions"]), questions=d["questions"])
             return None
         store.save(db, current, bump=False)
     return current
@@ -216,6 +370,8 @@ def advance(service, snapshot):
         with service.ws.transaction(write=True) as db:
             current = execution._current(db, snapshot)
             current["stale_reason"] = store.stale(db, current)
+            if isinstance(exc, checks.RequiresNewCycle):
+                current["delegation"]["requires_new_cycle"] = True
             state.block(db, current, current["stale_reason"] or message, unknown=unknown,
-                        questions=[message] if isinstance(exc, checks.NeedsInput) else [])
+                        questions=[message] if isinstance(exc, (checks.NeedsInput, checks.RequiresNewCycle)) else [])
         return None

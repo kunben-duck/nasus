@@ -3,13 +3,17 @@ from __future__ import annotations
 
 import re
 
-from . import case_quality, cycle_planning, cycle_ui, delegate_http, delegate_store
+from . import case_quality, cycle_planning, cycle_ui, delegate_html, delegate_http, delegate_store
 from .design import Case
 from .storage import Conflict
 
 
 class NeedsInput(Conflict):
     pass
+
+
+class RequiresNewCycle(Conflict):
+    """The immutable authorization cannot be changed by answering questions."""
 
 
 def historical(plan, context):
@@ -26,20 +30,25 @@ def historical(plan, context):
     return rows
 
 
+def covers(criterion, rows):
+    fragment = criterion.strip(" \n。；;.")
+    if not fragment:
+        return False
+    remaining = fragment
+    sources = [r["source"].strip(" \n。；;.") for r in rows]
+    for source in sorted(sources, key=len, reverse=True):
+        if fragment in source:
+            return True
+        remaining = remaining.replace(source, "")
+    return not re.sub(r"[\s，。；、,.;]+|并且|以及|且", "", remaining)
+
+
 def coverage(criteria, rows):
     """Require a source for each identified acceptance condition; never silently trim scope."""
     if not 1 <= len(rows) <= 50:
         raise NeedsInput("请将需求拆分为每次 1 至 50 条可独立验证的用例。")
-    sources = [r["source"].strip(" \n。；;.") for r in rows]
     for i, criterion in enumerate(criteria, 1):
-        fragment = criterion.strip(" \n。；;.")
-        remaining = fragment
-        for source in sorted(sources, key=len, reverse=True):
-            if fragment in source:
-                remaining = ""
-                break
-            remaining = remaining.replace(source, "")
-        if not fragment or re.sub(r"[\s，。；、,.；;]+|并且|以及|且", "", remaining):
+        if not covers(criterion, rows):
             raise NeedsInput(f"第 {i} 条验收条件缺少对应的测试点，请补充具体操作与预期。")
 
 
@@ -136,7 +145,12 @@ def compile_case(ws, cycle, row, notify):
     content, source = row["content"], row["source"]
     requirement = delegate_store.requirement(cycle)
     try:
-        steps = delegate_http.plan(content, source, allow_writes=cycle["allow_writes"], requirement=requirement)
+        if cycle["delegation"].get("html_probe"):
+            steps = delegate_html.plan(cycle, row)
+        else:
+            steps = delegate_http.plan(content, source, allow_writes=cycle["allow_writes"], requirement=requirement)
+    except delegate_http.WriteDenied:
+        raise RequiresNewCycle("本周期未授权接口写入，补充文字无法修改权限。请调整为只读需求，或在新周期核对写入授权。") from None
     except ValueError as exc:
         raise NeedsInput(str(exc)[:240]) from None
     if steps is not None:

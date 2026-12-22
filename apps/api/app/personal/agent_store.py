@@ -9,7 +9,7 @@ from pydantic import Field
 
 from .design import Contract, Requirement
 from . import agent_artifacts as artifacts
-from . import node_store, project_context
+from . import chat_cycle, node_store, project_context
 from .storage import Conflict, encode, new_id, one, project_id
 
 SCHEMA = """
@@ -75,7 +75,7 @@ class Inputs(Contract):
     message: Requirement
     # Keep default command payloads compatible with pre-upgrade receipts.
     parallel_review: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
-    intent: Literal["auto", "design", "analyze", "supplement"] = "auto"
+    intent: Literal["auto", "design", "analyze", "supplement", "delegate"] = "auto"
     comparison: artifacts.Comparison | None = None
     design_id: str | None = None
     source_id: str | None = None
@@ -121,16 +121,23 @@ def save_settings(db, config: Settings):
     return settings(db)
 
 
-def model_map(db, cfg):
+def model_map(db, cfg, *, require_tools=True):
     default = db.execute("SELECT id FROM models WHERE active=1").fetchone()
     choices = {role: cfg[role] or (default[0] if default else None) for role in ROLES}
+    if not require_tools and not choices["controller"]:
+        choices["controller"] = choices["analyst"]
     if not all(choices.values()):
         raise Conflict("请先配置外部模型。")
+    if require_tools:
+        _check_tools(choices, cfg)
+    return choices
+
+
+def _check_tools(choices, cfg):
     for role, label in (("controller", "主控"), ("analyst", "分析")):
         cap = cfg["capabilities"].get(choices[role])
         if not cap or not cap["tools"]:
             raise Conflict(f"请在模型设置中完成{label}模型的工具调用测试，或选择已通过测试的模型。")
-    return choices
 
 
 def summaries(db, project=None):
@@ -139,7 +146,9 @@ def summaries(db, project=None):
         i.kind='warning' OR (i.kind='questions' AND json_extract(body,'$.answer')='')
         OR (i.kind='scopes' AND NOT json_extract(body,'$.confirmed')))) AS pending_input,
         (SELECT count(*) FROM agent_items i WHERE i.task_id=agent_tasks.id AND i.kind='drafts'
-          AND json_extract(body,'$.status')='draft') AS pending_review"""
+          AND json_extract(body,'$.status')='draft') AS pending_review,
+        (SELECT json_extract(w.progress,'$.test_proposal.status') FROM agent_work w WHERE w.task_id=agent_tasks.id
+          AND json_type(w.progress,'$.test_proposal.cycle_id')='text' ORDER BY w.rowid DESC LIMIT 1) AS test_status"""
     return [dict(r) for r in db.execute(f"""SELECT {SUMMARY},{counts} FROM agent_tasks{where}
         ORDER BY updated_at DESC,rowid DESC""", args)]
 
@@ -180,7 +189,8 @@ def detail(db, task_id):
     result["messages"] = []
     for row in db.execute("""SELECT m.id,m.turn_id,m.role,m.content,m.created_at,
             CASE WHEN m.role='user' THEN json_extract(w.inputs,'$.resources') END AS refs,
-            CASE WHEN m.role='assistant' THEN json_extract(w.progress,'$.requirement_id') END AS artifact
+            CASE WHEN m.role='assistant' THEN json_extract(w.progress,'$.requirement_id') END AS artifact,
+            CASE WHEN m.role='assistant' THEN json_extract(w.progress,'$.test_proposal') END AS proposal
             FROM agent_messages m LEFT JOIN agent_work w
             ON w.task_id=m.task_id AND w.turn_id=m.turn_id
             WHERE m.task_id=? ORDER BY m.rowid""", (task_id,)):
@@ -190,6 +200,10 @@ def detail(db, task_id):
             message["resources"] = [project_context.label(ref) for ref in json.loads(refs)]
         if identifier := message.pop("artifact"):
             message["requirement_id"] = identifier
+        if proposal := message.pop("proposal"):
+            data = message["test_proposal"] = chat_cycle.refresh(db, result["project_id"], json.loads(proposal))
+            if data.get("summary"):
+                message["content"] = data["summary"]
         result["messages"].append(message)
     result["events"] = events(db, task_id)
     result["delivery"] = artifacts.delivery(db, task_id)
@@ -210,10 +224,13 @@ def dispatch(db, key, command: Start | Message | Action | artifacts.Decision, ta
         if receipt["fingerprint"] != fingerprint:
             raise Conflict("命令标识已用于不同请求，请刷新。")
         return json.loads(receipt["result"])
+    from . import agent_proposal
     turn = new_id()
+    delegate = isinstance(command, Inputs) and agent_proposal.requested(command)
+    answer = None
     if isinstance(command, Start):
         cfg = settings(db)
-        models = model_map(db, cfg)
+        models = model_map(db, cfg, require_tools=not delegate)
         pid = project_id(db, command.project) if project is None else project
         if one(db, "SELECT name FROM projects WHERE id=?", pid)["name"] != command.project.strip():
             raise Conflict("任务与项目不匹配。")
@@ -240,6 +257,11 @@ def dispatch(db, key, command: Start | Message | Action | artifacts.Decision, ta
         elif isinstance(command, Message):
             if task["status"] in ("queued", "running"):
                 raise Conflict("请等本轮结束或先停止。")
+            delegate = delegate or agent_proposal.continuation(db, task, command)
+            if not delegate:
+                answer = chat_cycle.query(db, task, command)
+                if not answer:
+                    _check_tools(task, settings(db))
         else:
             apply_action(db, task, command)
     if isinstance(command, Inputs):
@@ -250,7 +272,15 @@ def dispatch(db, key, command: Start | Message | Action | artifacts.Decision, ta
             state(db, task_id, "queued")
         db.execute("""INSERT INTO agent_messages(id,task_id,turn_id,role,content)
                       VALUES(?,?,?,'user',?)""", (turn, task_id, turn, command.message))
-        event(db, task_id, "queued", "任务已提交")
+        if delegate:
+            answer = agent_proposal.prepare(db, task_id, turn)
+        if answer:
+            db.execute("""INSERT INTO agent_messages(id,task_id,turn_id,role,content)
+                          VALUES(?,?,?,'assistant',?)""", (new_id(), task_id, turn, answer))
+            state(db, task_id, "ready")
+            event(db, task_id, "ready", answer)
+        else:
+            event(db, task_id, "queued", "任务已提交")
     result = {"id": task_id, "turn_id": one(db, "SELECT turn_id FROM agent_tasks WHERE id=?", task_id)[0]}
     db.execute("INSERT INTO commands VALUES(?,?,?)", (command_key, fingerprint, encode(result)))
     return result

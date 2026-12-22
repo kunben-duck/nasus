@@ -15,15 +15,32 @@
 .dgStages [aria-current] span { background:var(--selected) }
 .dgStages:is([data-state=blocked],[data-state=stale],[data-state=paused],[data-state=waiting_login]) [aria-current] { color:var(--cyWaiting) }
 .dgStages:is([data-state=blocked],[data-state=stale],[data-state=paused],[data-state=waiting_login]) [aria-current] span { background:var(--cyAlert) }
-.dgAssessment { padding:10px 0 0; font-size:13px }
-.dgAssessment summary { color:var(--blue) }
+.dgAssessment,.dgHistory { padding:10px 0 0; font-size:13px }
+.dgAssessment summary,.dgHistory summary { color:var(--blue) }
+.dgHistory section + section { margin-top:10px; padding-top:10px; border-top:1px solid var(--line) }
+.dgHistory li,.dgNeed li,.dgBody p,.dgNeed p { white-space:pre-wrap; overflow-wrap:anywhere }
+.dgHistory p,.dgNeed p { margin:6px 0 }
 .dgBody { margin-top:8px; padding:12px 14px; border-radius:12px; background:var(--raised); max-height:46dvh; overflow:auto }
 .dgBody details { border:0; padding:0; margin:0 }
 .dgBody h3 { margin-top:8px; font-size:13px }
-.dgBody ul,.dgNeed ol { padding-left:20px; margin:6px 0 }
-.dgNeed { background:var(--cyAlert); padding:15px; border-radius:12px; font-size:13px; margin-top:12px }
-.dgNeed textarea { background:var(--raised); color:var(--ink); padding:10px; border-radius:9px }
-.dgNeed button { margin-top:12px }
+.dgBody ul,.dgBody ol,.dgNeed ol { padding-left:20px; margin:6px 0 }
+.dgBody .dgChecks { list-style:none; padding-left:10px; border-left:2px solid var(--line); margin:4px 0 10px }
+.dgChecks li { display:flex; flex-wrap:wrap; gap:0 12px; margin:3px 0 }
+.dgChecks span { color:var(--muted); white-space:pre-wrap }
+.dgMissing { display:block; color:var(--cyWaiting) }
+.dgCoverage { margin-top:10px }
+.dgCoverage summary .cyBadge:first-child { margin-left:12px }
+.dgCoverage ol { max-height:42dvh; overflow:auto; margin:0; padding:0 4px 0 28px }
+.dgCoverage ol > li { padding:5px 0 }
+.dgCoverage ol > li > .cyBadge { margin-right:8px }
+.dgCoverage ul { margin:4px 0; padding-left:10px; border-left:2px solid var(--line) }
+.dgCoverage .cyLine { gap:3px 12px; padding:2px 0 }
+.dgNeed { min-width:0; background:var(--cyAlert); padding:15px; border-radius:12px; font-size:13px; margin-top:12px }
+.dgNeed .dgIssue { color:var(--cyWaiting); font-weight:550 }
+.dgNeed li { padding:3px 0 }
+.dgNeed label { display:grid; gap:5px; margin-top:10px }
+.dgNeed textarea { min-width:0; background:var(--raised); color:var(--ink); padding:10px; border-radius:9px }
+.dgNeed .cyLine { margin-top:12px }
 .dgActivity { margin:0 0 14px; padding:10px 14px; border:1px solid var(--line); border-radius:12px; font-size:13px }
 .dgActivity > div { padding:4px 0; display:grid; gap:8px; grid-template-columns:minmax(120px,22%) minmax(0,1fr) auto }
 .dgActivity span { color:var(--muted) }

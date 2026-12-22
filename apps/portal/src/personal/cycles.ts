@@ -58,7 +58,7 @@ export type Start = {
 
 export type Action = {
   revision: number; action: 'pause' | 'resume' | 'retry' | 'regress' | 'file' | 'assign'
-    | 'fixed' | 'sign' | 'return' | 'supplement' | 'clarify' | 'reauth'
+    | 'fixed' | 'sign' | 'return' | 'supplement' | 'clarify' | 'continue_design' | 'reauth'
   login_id?: string; confirm_repeat?: boolean
   issue_id?: string; owner?: string; note?: string; build?: string; name?: string
   report_id?: string; cases?: Binding[]; browser_authorized?: boolean; auto_cases?: CaseRef[]
@@ -74,11 +74,39 @@ export type Result = {
 export type Report = {
   id: string; passed: number; failed: number; unverified: number; total: number; eligible: boolean
   blockers: string[]; markdown: string
+  coverage?: {
+    criterion: string; status: Evidence['status']
+    checks: { case_id: string; step: number; assertions: number[]; status: Evidence['status'] }[]
+  }[]
+}
+
+export function reportCoverage(report: Report, cases: Candidate[]) {
+  if (!report.coverage?.length) return
+  // Count each criterion once, using only the selected run's frozen results.
+  const counts = { passed: 0, failed: 0, unverified: 0 }
+  const numbers = new Map(cases.map(item => [item.case_id, item.number]))
+  const rows = report.coverage.map(({ criterion, status, checks }) => {
+    counts[status]++
+    return { criterion, status, checks: checks.map(check => ({
+      ...check, number: numbers.get(check.case_id) ?? check.case_id,
+    })) }
+  })
+  return { counts, rows }
 }
 export type Run = {
   id: string; build: string; kind: 'initial' | 'regression' | 'retry' | 'supplement'
+  plan?: ControllerPlan
   started_at: string; finished_at: string; case_ids?: string[]; results: Result[]; report: Report | null
   error: string; notes: string[]; priority: string[]; reason: string
+}
+export type ControllerPlan = {
+  revision: number; goal: string; strategy: string; source: 'local' | 'model'
+  tasks: {
+    id: string; title: string; skill: string; skill_name: string; version: string
+    status: 'pending' | 'running' | 'done' | 'blocked' | 'failed' | 'unverified' | 'skipped'
+    depends_on: string[]; reason: string; case_id?: string
+  }[]
+  changes: { revision: number; reason: string }[]
 }
 export type Issue = {
   id: string; case_id: string; step: number; title: string
@@ -86,6 +114,7 @@ export type Issue = {
   history: { at: string; build: string; text: string; run_id: string; kind?: string }[]
 }
 export type Cycle = CycleSummary & {
+  chat?: { task_id: string; turn_id: string }
   delegation?: Delegation
   login_message?: string; login_resume?: '' | 'queued' | 'waiting_fix' | 'awaiting_signoff'
   auto_ui?: boolean; entry_path?: string; model_planning?: boolean; build_source?: 'manual' | 'probe' | 'unknown'
@@ -112,4 +141,18 @@ export const resultLabels: Record<Result['status'], string> = {
 }
 export function cyclePath(projectId: string) {
   return 'projects/' + encodeURIComponent(projectId) + '/cycles'
+}
+
+export function cycleReadDelay({ status, auto_regress }: Pick<Cycle, 'status' | 'auto_regress'>, inline: boolean) {
+  if (status === 'released') return
+  if (status === 'queued' || status === 'running') return 1300
+  if (!inline || (status === 'waiting_fix' && auto_regress)) return 5000
+}
+
+export function latestProblem(cycle: Cycle) {
+  const results = cycle.runs.at(-1)?.results ?? []
+  const row = results.find(r => r.status === 'failed') ?? results.find(r => r.status === 'unverified')
+  if (!row) return
+  const item = cycle.cases.find(c => c.case_id === row.case_id)
+  return [resultLabels[row.status], item?.number || row.case_id, item?.content.title, row.summary].filter(Boolean).join(' · ')
 }

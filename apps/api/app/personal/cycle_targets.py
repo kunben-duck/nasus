@@ -98,37 +98,147 @@ async def _discover(page, step):
     return target
 
 
+async def click(control):
+    """Read the actual link on the same handle we click. Never copy the query or report its URL."""
+    destination = await control.evaluate(r"""element => {
+      const link = element.closest('a[href]');
+      if (!link) return null;
+      const url = new URL(link.getAttribute('href'), document.baseURI);
+      if (url.origin !== location.origin || !url.hash || /^#!?\//.test(url.hash)) return null;
+      return {path: url.pathname, hash: url.hash};
+    }""")
+    await control.click()
+    return destination
+
+
 # Compare rendered lines, not raw HTML, form values, hidden templates or
 # arbitrary substrings. Inline markup must not turn “不<b>可配送</b>” into a pass.
-# Only a boolean leaves the browser. Test text is passed as a value argument.
-_RENDERED_TEXT = r"""(root, expected) => {
+# Return only booleans or fixed outcome codes. No page text enters the evidence.
+_RENDERED_TEXT = r"""(root, request) => {
+  const anchor = typeof request === 'string' ? null : request.anchor;
+  const expected = anchor ? request.expected : request;
   const normalize = s => s.normalize('NFKC').replace(/\s+/g, ' ').trim();
-  const wanted = normalize(expected);
-  if (!wanted) return false;
-  const fragments = [];
   const skip = 'script,style,noscript,template,input,textarea,select,option,button,label,' +
     '[contenteditable],[role=textbox],[role=button],[data-nasus-mask],iframe';
+  function inView(node, rect, text = false) {
+    if (!rect.width || !rect.height) return false;
+    let left = 0, top = 0, right = innerWidth, bottom = innerHeight;
+    for (let parent = node; parent; parent = parent.parentElement) {
+      const style = getComputedStyle(parent);
+      if (style.visibility !== 'visible' || style.display === 'none' ||
+          style.opacity === '0' || style.contentVisibility === 'hidden') return false;
+      if (parent === document.documentElement) break;
+      const box = parent.getBoundingClientRect();
+      if (style.overflowX !== 'visible') {
+        left = Math.max(left, box.left);
+        right = Math.min(right, box.right);
+      }
+      if (style.overflowY !== 'visible') {
+        top = Math.max(top, box.top);
+        bottom = Math.min(bottom, box.bottom);
+      }
+    }
+    if (!text) return Math.max(left, rect.left) < Math.min(right, rect.right) &&
+      Math.max(top, rect.top) < Math.min(bottom, rect.bottom);
+    const x = (rect.left + rect.right) / 2, y = (rect.top + rect.bottom) / 2;
+    return x >= left && x < right && y >= top && y < bottom;
+  }
+  if (anchor) {
+    if (location.pathname !== anchor.path) return 'path';
+    if (location.hash !== anchor.hash) return 'hash';
+    let id = anchor.hash.slice(1);
+    try { id = decodeURIComponent(id); } catch {}
+    const areas = Array.from(document.querySelectorAll('[id]')).filter(el => el.id === id);
+    if (!areas.length) areas.push(...Array.from(document.getElementsByName(id)).filter(el => el.matches('a')));
+    if (!areas.length) return 'missing';
+    if (areas.length > 1) return 'ambiguous';
+    const area = areas[0];
+    if (!inView(area, area.getBoundingClientRect())) return 'area';
+    if (request.action === 'expect_visible') {
+      if (!area.contains(root) || !inView(root, root.getBoundingClientRect())) return 'element';
+      if (!expected) return 'ok';  // A named control, not a text match.
+    } else if (request.action !== 'expect_text') return 'ok';
+    if (root.contains(area)) root = area;
+    if (!area.contains(root) || root.closest(skip)) return 'text';
+  }
+  const wanted = normalize(expected);
+  if (!wanted) return anchor ? 'text' : false;
+  const lines = [[]];
   function walk(element) {
-    if (element.matches(skip)) { fragments.push('\n'); return; }
+    if (element.matches(skip)) { lines.push([]); return; }
     const style = getComputedStyle(element);
     if (style.display === 'none' || style.visibility !== 'visible' ||
         style.opacity === '0' || style.contentVisibility === 'hidden') return;
     const block = !['inline','contents','inline-block'].includes(style.display) ||
       element.matches('br,output,[role=status],[role=alert]');
-    if (block) fragments.push('\n');
+    if (block) lines.push([]);
     for (const child of element.childNodes) {
-      if (child.nodeType === Node.TEXT_NODE) fragments.push(child.data.replace(/\s+/g, ' '));
+      if (child.nodeType === Node.TEXT_NODE) lines[lines.length - 1].push(child);
       else if (child.nodeType === Node.ELEMENT_NODE) walk(child);
     }
-    if (block) fragments.push('\n');
+    if (block) lines.push([]);
   }
   walk(root);
-  return fragments.join('').split('\n').some(line => {
-    const value = normalize(line);
+  let found = false;
+  for (const line of lines) {
+    const value = normalize(line.map(node => node.data).join(''));
     const result = value.replace(/^(?:查询结果|执行结果|结果|状态|提示|消息|result|status|message)\s*:\s*/i, '');
-    return value === wanted || result === wanted || result.replace(/[。.!！]$/, '') === wanted;
-  });
+    const matches = anchor && request.partial ? value.includes(wanted) :
+      value === wanted || result === wanted || result.replace(/[。.!！]$/, '') === wanted;
+    if (!matches) continue;
+    if (!anchor) return true;
+    found = true;
+    // Check the rendered text itself: a tall section can be visible while its
+    // heading is below the fold, even inside a nested overflow container.
+    if (line.filter(node => node.data.trim()).every(node => {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const rects = Array.from(range.getClientRects()).filter(r => r.width && r.height);
+      return rects.length && rects.every(r => inView(node.parentElement, r, true));
+    })) return 'ok';
+  }
+  return anchor ? (found ? 'viewport' : 'text') : false;
 }"""
+
+_ANCHOR_ERRORS = {
+    "path": "点击后的页面路径与链接指向的路径不一致。",
+    "hash": "点击后的页面锚点与链接指向的锚点不一致。",
+    "missing": "未找到链接指向的锚点区域。",
+    "area": "页面已跳转，但锚点目标区域未进入视口。",
+    "text": "锚点目标区域中未找到预期文本。",
+    "viewport": "锚点目标区域内的预期文本未进入视口。",
+    "element": "预期元素未在锚点目标区域内进入视口。",
+}
+
+
+async def anchor_assertion(page, anchor, step, target, *, automatic):
+    """Observe the page after a link click. Do not scroll, refocus or repeat the navigation."""
+    end = monotonic() + runner.ASSERT_SECONDS
+    root = target if step.action in ("expect_text", "expect_visible") else page.locator("body")
+    expected = step.value if step.action == "expect_text" else ""
+    if not automatic and step.action == "expect_text":
+        # Preserve manual plans' visibility and sensitive-field gate before
+        # inspecting a selected element's text.
+        await root.wait_for(state="visible")
+        await _control(root)
+    if automatic and step.action == "expect_visible":
+        controls = _controls(page, step.action, step.selector)
+        if await _count(controls):
+            root = controls
+        else:
+            expected = step.selector
+    args = dict(anchor=anchor, action=step.action, expected=expected, partial=not automatic)
+    while True:
+        if not await _count(root):
+            raise runner._Unavailable("断言所需的目标已失效，无法判定锚点跳转结果。")
+        state = await root.evaluate(_RENDERED_TEXT, args)
+        if state == "ok":
+            return
+        if monotonic() >= end:
+            if state not in _ANCHOR_ERRORS:
+                raise runner._Unavailable("无法唯一确定链接指向的锚点区域。")
+            raise runner._AnchorMismatch(_ANCHOR_ERRORS[state])
+        await asyncio.sleep(0.1)
 
 
 def _url_matches(origin, path, actual):
@@ -199,7 +309,7 @@ async def perform(page, origin: str, step: dict, target):
         else:
             control = await _control(target)
             if action == "click":
-                await control.click()
+                return await click(control)
             elif action == "fill":
                 await control.fill(step["value"])
             elif action == "select":

@@ -1,21 +1,29 @@
 import type { Content, Model } from './api'
 import type { Mode } from './code'
 import type { Resource } from './resources'
+import type { CycleStatus, Report } from './cycles'
+import type { Delegation } from './delegation'
 
 export type TaskStatus = 'queued' | 'running' | 'ready' | 'stopped' | 'failed' | 'unknown'
 export type TaskMode = 'auto' | 'staged'
-export type Intent = 'auto' | 'design' | 'analyze' | 'supplement'
+export type Intent = 'auto' | 'design' | 'analyze' | 'supplement' | 'delegate'
 export type Comparison = {
   root_id?: string; report_id?: string; kind?: Mode; base?: string; target?: string; direct?: boolean
 }
 export type TaskOptions = {
+  intent?: 'delegate'
   parallel_review?: boolean
   mode: TaskMode; design_id?: string; comparison?: Comparison
   resources?: Resource[]
 }
 export const defaultTaskOptions: TaskOptions = { mode: 'auto' }
+export type TestProposal = {
+  design_id: string; design_revision: number; cycle_id?: string
+  stage?: Delegation['stage']; status?: CycleStatus; summary?: string
+  report?: Pick<Report, 'total' | 'passed' | 'failed' | 'unverified' | 'eligible'> | null
+}
 export type TaskSummary = {
-  pending_input?: number; pending_review?: number
+  pending_input?: number; pending_review?: number; test_status?: CycleStatus
   id: string; project_id: string; title: string; status: TaskStatus; revision: number; updated_at: string; mode: TaskMode
 }
 export type Role = 'controller' | 'analyst' | 'generator'
@@ -78,9 +86,9 @@ export type TaskDetail = TaskSummary & {
   turn_id: string
   messages: {
     id: string; turn_id: string; role: 'user' | 'assistant'; content: string; created_at: string
-    resources?: Resource[]; requirement_id?: string
+    resources?: Resource[]; requirement_id?: string; test_proposal?: TestProposal
   }[]
-  events: { seq: number; kind: string; text: string; created_at: string }[]
+  events: { seq: number; turn_id: string; kind: string; text: string; created_at: string }[]
   budget: { used_calls: number; used_tokens: number; reserved_calls: number; reserved_tokens: number }
   models: Record<Role, string>
   error: string | null
@@ -113,6 +121,15 @@ export const roles = Object.keys(roleLabels) as Role[]
 
 export function taskPending(status?: TaskStatus) {
   return status === 'queued' || status === 'running'
+}
+
+export function testInputError(options: TaskOptions, resources: Pick<Resource, 'kind'>[], attached: boolean) {
+  if (options.intent !== 'delegate') return ''
+  if (options.comparison) return '全程测试按一份需求执行，请先移除代码比较范围。'
+  if (resources.some(r => r.kind !== 'requirement') || resources.length + Number(attached) > 1) {
+    return '全程测试只能引用一份已保存的需求或附加一份需求文档，请移除其他资料。'
+  }
+  return ''
 }
 
 export function caseLink(id: string, caseId?: string) {

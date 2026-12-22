@@ -10,6 +10,8 @@
 .workspacePicker { color:var(--muted); gap:5px }
 .workspacePicker select { max-width:clamp(90px,14vw,234px); font-weight:550; text-overflow:ellipsis; color:var(--ink); cursor:pointer }
 .workspacePicker button,.workspaceSettings { padding:7px; color:var(--muted) }
+.workspaceSkills { flex:none; gap:5px; font-size:13px; color:var(--ink); padding:7px 9px; border:1px solid var(--line) }
+.workspaceSkills i { color:var(--blue); font-size:17px }
 .workTabs { margin-left:14px; gap:4px; overflow-x:auto }
 .workTabs button,.codeTabs button { width:auto; justify-content:center; text-align:center; white-space:nowrap; color:var(--muted) }
 .workTabs button[aria-current=page],.codeTabs button[aria-pressed=true] { background:var(--selected); color:var(--blue); font-weight:550 }
@@ -27,7 +29,7 @@
   .workTabs { margin-left:0 }
   .workTabs button { padding:8px 10px }
   .workspaceTop .local { display:none }
-  .workspaceSettings { margin-left:auto }
+  .workspaceSkills { margin-left:auto }
 }
 @media(max-width:1080px) {
   :root { --workspace-bar:104px }
@@ -38,4 +40,9 @@
 }
 @media(max-width:800px) {
   .layout aside { z-index:3 }
+  .workspacePicker { flex:1 }
+  .workspacePicker select { min-width:0 }
+}
+@media(max-width:420px) {
+  .workspaceSkills i { display:none }
 }
