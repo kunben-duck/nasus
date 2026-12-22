@@ -109,6 +109,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(len(self.reserved), len(roles))
         for role, (request, body, active) in zip(roles, self.sent):
             self.assertEqual(active, (role, body))
+            self.assertTrue({"max_tokens", "max_completion_tokens", "max_output_tokens"}.isdisjoint(body))
             self.assertEqual(request.headers["authorization"], "Bearer " + self.keys[role])
             self.assertEqual(request.url.path, "/v1/chat/completions")
             self.assertEqual(body["model"], self.models[role].model)
@@ -200,7 +201,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertTrue(result["tools"])
         self.assertEqual(len(self.sent), 2)
         for request, body, _ in self.sent:
-            self.assertEqual(body["max_tokens"], 1024)
+            self.assertTrue({"max_tokens", "max_completion_tokens", "max_output_tokens"}.isdisjoint(body))
             self.assertEqual(request.url.host, "10.1.2.3")
             self.assertEqual(request.extensions["sni_hostname"], "model.invalid")
         self.assertEqual(names(self.sent[0][1]), {"check_receipt"})

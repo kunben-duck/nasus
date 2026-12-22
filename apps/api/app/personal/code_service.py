@@ -281,7 +281,7 @@ class CodeService:
                 if self.stop.is_set():
                     return
                 db.execute("UPDATE code_advice SET state='sending' WHERE id=?", (job["id"],))
-            reply = provider.request(provider.ModelConfig(**dict(model)), key, impact.PROMPT, payload, 1400)
+            reply = provider.request(provider.ModelConfig(**dict(model)), key, impact.PROMPT, payload)
             try:
                 advice = impact.Advice.model_validate_json(reply.content)
                 if re.search(r"(?i)\bTC[-_]\w+", reply.content):

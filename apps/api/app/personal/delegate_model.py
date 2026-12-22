@@ -127,7 +127,6 @@ def _analysis(config: ModelConfig, key: str, instruction: str, inputs: dict, sch
     body = {
         "messages": [{"role": "system", "content": SYSTEM + instruction},
                      {"role": "user", "content": json.dumps(inputs, ensure_ascii=False, sort_keys=True)}],
-        "max_tokens": 4096,
         "response_format": {"type": "json_object"},
     }
     with node_output.structured():

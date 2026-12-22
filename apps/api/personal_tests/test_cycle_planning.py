@@ -32,6 +32,7 @@ class Planning(unittest.TestCase):
 
     def test_model_only_receives_approved_steps_and_emits_counters_then_reuses_plan(self):
         def answer(url, key, body):
+            self.assertTrue({"max_tokens", "max_completion_tokens", "max_output_tokens"}.isdisjoint(body))
             self.assertTrue(body["stream"])
             self.assertNotIn("tools", body)
             self.assertEqual(json.loads(body["messages"][1]["content"]), {"steps": self.case["content"]["steps"]})

@@ -49,7 +49,9 @@ class ModelEndpointTests(unittest.TestCase):
                 self.assertEqual(request.url.path, "/v1/chat/completions")
                 self.assertEqual(request.headers["host"], endpoint.netloc.decode("ascii"))
                 self.assertEqual(request.headers["accept"], "application/json")
-                self.assertIs(json.loads(request.content)["stream"], False)
+                data = json.loads(request.content)
+                self.assertIs(data["stream"], False)
+                self.assertTrue({"max_tokens", "max_completion_tokens", "max_output_tokens"}.isdisjoint(data))
                 if endpoint.scheme == "https":
                     self.assertEqual(request.extensions["sni_hostname"], endpoint.host)
                 else:
@@ -135,7 +137,7 @@ class ModelEndpointTests(unittest.TestCase):
             self.fail("read past [DONE]")
 
         self.send.return_value = httpx.Response(200, headers={"Content-Type": "application/json"}, content=chunks())
-        reply = provider.request(config, "placeholder", "test", {}, 96)
+        reply = provider.request(config, "placeholder", "test", {})
         self.assertEqual(reply.content, "中文")
         self.send.assert_called_once()
         self.assertTrue(self.send.return_value.is_closed)
@@ -148,7 +150,7 @@ class ModelEndpointTests(unittest.TestCase):
                   'data: {"choices":[{"delta":{"content":"b"},"finish_reason":"stop"}]}\n\n'
                   'data: {"choices":[],"usage":{"total_tokens":5}}\n\n')
         self.send.return_value = httpx.Response(200, text=stream)
-        self.assertEqual(provider.request(config, "placeholder", "test", {}, 96),
+        self.assertEqual(provider.request(config, "placeholder", "test", {}),
                          provider.Reply("ab", {"total_tokens": 5}, "served"))
         self.send.return_value = httpx.Response(200, headers={"Content-Type": "text/event-stream"}, json={
             "choices": [{"message": {"content": '{"ok":true}'}}],
@@ -156,12 +158,32 @@ class ModelEndpointTests(unittest.TestCase):
         provider.test_connection(config, "placeholder")
         self.assertEqual(self.send.call_count, 2)
 
+    def test_uncapped_long_completion_and_gateway_truncation(self):
+        self.dns.return_value = [address("10.1.2.3")]
+        config = provider.ModelConfig(name="test", model="chat", url="https://gateway.invalid/v1")
+        content = json.dumps({"steps": ["检查结果"] * 3000}, ensure_ascii=False)
+        for finish in ("stop", "length"):
+            self.send.return_value = httpx.Response(200, json={
+                "choices": [{"message": {"content": content}, "finish_reason": finish}],
+                "usage": {"completion_tokens": 12000},
+            })
+            if finish == "stop":
+                reply = provider.request(config, "placeholder", "test", {})
+                self.assertEqual(reply.content, content)
+                self.assertEqual(reply.usage["completion_tokens"], 12000)
+            else:
+                with self.assertRaisesRegex(provider.ModelError, "finish_reason=length"):
+                    provider.request(config, "placeholder", "test", {})
+            self.assertTrue({"max_tokens", "max_completion_tokens", "max_output_tokens"}.isdisjoint(
+                json.loads(self.send.call_args.args[0].content)))
+        self.assertEqual(self.send.call_count, 2)
+
     def test_sse_truncation_and_error_are_distinct_from_invalid_json(self):
         self.dns.return_value = [address("10.1.2.3")]
         config = provider.ModelConfig(name="test", model="chat", url="https://gateway.invalid/v1")
         for event, label, unknown in (
             ('{"choices":[{"delta":{"reasoning_content":"private"},"finish_reason":"length"}]}'
-             '\n\ndata: [DONE]', "96", False),
+             '\n\ndata: [DONE]', "finish_reason=length", False),
             ('{"choices":[{"delta":{"content":"private"}}]}', "提前结束", True),
             ('{"error":{"message":"private"}}', "返回了错误", True),
         ):

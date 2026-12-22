@@ -66,7 +66,7 @@ class TaskTests(unittest.TestCase):
     def test_roles_share_reservations_and_recent_stop_is_not_overridden(self):
         tid = self.create()
         task = self.running(tid)
-        body = {"max_tokens": 50}
+        body = {"messages": []}
         with charge(self.ws, task, "controller", body) as controller:
             with charge(self.ws, task, "analyst", body) as analyst:
                 with charge(self.ws, task, "generator", body) as generator:
@@ -94,7 +94,7 @@ class TaskTests(unittest.TestCase):
         task = self.running(unknown)
         self.running(safe)
         with self.ws.transaction(write=True) as db:
-            reserve(db, task, "controller", {"max_tokens": 50})
+            reserve(db, task, "controller", {"messages": []})
         with self.ws.transaction(write=True) as db:
             recover(db)
             recover(db)
@@ -113,7 +113,7 @@ class TaskTests(unittest.TestCase):
         tid = self.create()
 
         def fail(task):
-            with charge(self.ws, task, "controller", {"max_tokens": 50}):
+            with charge(self.ws, task, "controller", {"messages": []}):
                 raise ModelError("等待模型响应头超时。结果未知，可能已计费。不会自动重发。", unknown=True)
 
         with patch.object(self.service, "_turn", side_effect=fail) as turn:
@@ -138,10 +138,45 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(resumed["turn_id"], current["messages"][0]["id"])
         self.assertEqual(self.detail(tid)["status"], "queued")
 
+    def test_uncapped_calls_record_real_usage_without_estimating_unreported_tokens(self):
+        tid = self.create()
+        task = self.running(tid)
+        body = {"messages": [{"role": "user", "content": "统计实际用量"}]}
+        with charge(self.ws, task, "controller", body) as settle:
+            self.assertEqual(self.detail(tid)["budget"]["reserved_tokens"], 0)
+            settle({}, "test")
+        self.assertEqual(self.detail(tid)["budget"]["used_tokens"], 0)
+        with charge(self.ws, task, "generator", body) as settle:
+            settle({"prompt_tokens": 21, "completion_tokens": 8200}, "test")
+        self.assertEqual(self.detail(tid)["budget"]["used_tokens"], 8221)
+        self.assertEqual(self.detail(tid)["budget"]["used_calls"], 2)
+
+    def test_upgrade_replays_previously_settled_capped_calls_only_for_same_input(self):
+        tid = self.create()
+        task = self.running(tid)
+        roles = {"controller": 4096, "analyst": 4096, "generator": 5600}
+        body = {"model": "external", "messages": [{"role": "user", "content": "查订单"}]}
+        for role, old_limit in roles.items():
+            with charge(self.ws, task, role, body | {"max_tokens": old_limit}) as settle:
+                settle.response = {"choices": [{"message": {"content": role, "role": "assistant"}}]}
+                settle({"total_tokens": 10}, "test")
+        with self.ws.transaction(write=True) as db:
+            recover(db)
+            db.execute("UPDATE agent_tasks SET attempt='next' WHERE id=?", (tid,))
+        task = self.running(tid)
+        for role in roles:
+            with charge(self.ws, task, role, body | {"stream": False}) as receipt:
+                self.assertEqual(receipt.replay["choices"][0]["message"]["content"], role)
+        self.assertEqual(self.detail(tid)["budget"]["used_calls"], 3)
+        with charge(self.ws, task, "controller", body | {"messages": []}) as other:
+            self.assertIsNone(other.replay)
+            other({"total_tokens": 1}, "test")
+        self.assertEqual(self.detail(tid)["budget"]["used_tokens"], 31)
+
     def test_durable_reply_can_be_replayed_without_reserving_a_second_call(self):
         tid = self.create()
         task = self.running(tid)
-        body = {"max_tokens": 50}
+        body = {"messages": []}
         with charge(self.ws, task, "controller", body) as settle:
             settle.response = {"choices": [{"message": {"content": "saved", "role": "assistant"}}]}
             settle({"total_tokens": 7}, "test")

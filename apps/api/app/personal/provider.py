@@ -21,6 +21,8 @@ from . import chat_stream
 from .design import Contract, SYSTEM
 
 READ_TIMEOUT_SECONDS = 120
+TRUNCATED_OUTPUT = ("模型输出被截断（finish_reason=length）。nasus 未指定输出上限，"
+                    "请检查模型或网关的默认输出上限和剩余上下文空间。")
 SSE_FIELDS = (b"data:", b"event:", b":", b"id:", b"retry:")
 
 
@@ -314,7 +316,7 @@ def post_chat(url: httpx.URL, key: str, body: dict, *,
         raise _unknown("模型请求传输异常。") from None
 
 
-def request(config: ModelConfig, key: str, instruction: str, data: dict, limit: int) -> Reply:
+def request(config: ModelConfig, key: str, instruction: str, data: dict) -> Reply:
     url = config.chat_url()
     payload = {
         "model": config.model,
@@ -322,7 +324,6 @@ def request(config: ModelConfig, key: str, instruction: str, data: dict, limit: 
             {"role": "system", "content": SYSTEM + instruction},
             {"role": "user", "content": json.dumps(data, ensure_ascii=False)},
         ],
-        "max_tokens": limit,
         "stream": False,
         "response_format": {"type": "json_object"},
     }
@@ -332,7 +333,7 @@ def request(config: ModelConfig, key: str, instruction: str, data: dict, limit: 
     try:
         choice = body["choices"][0]
         if choice.get("finish_reason") == "length":
-            raise ModelError(f"模型输出被截断，本次请求的输出上限为 {limit} 个 Token。")
+            raise ModelError(TRUNCATED_OUTPUT)
         content = choice["message"]["content"]
         if (choice.get("finish_reason") not in (None, "stop") or choice["message"].get("tool_calls")
                 or not isinstance(content, str) or not content.strip()):
@@ -345,7 +346,7 @@ def request(config: ModelConfig, key: str, instruction: str, data: dict, limit: 
 
 
 def test_connection(config: ModelConfig, key: str) -> None:
-    reply = request(config, key, '仅返回 JSON 对象 {"ok":true}。', {"test": True}, 96)
+    reply = request(config, key, '仅返回 JSON 对象 {"ok":true}。', {"test": True})
     try:
         if json.loads(reply.content).get("ok") is True:
             return

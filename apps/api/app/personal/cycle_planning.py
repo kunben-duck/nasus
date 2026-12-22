@@ -31,7 +31,7 @@ def _from_model(ws, reference, content, entry, notify):
     recorder.protect(key)
     body = {"messages": [{"role": "system", "content": _RULES},
                          {"role": "user", "content": encode({"steps": content["steps"]})}],
-            "max_tokens": 4096, "response_format": {"type": "json_object"}}
+            "response_format": {"type": "json_object"}}
     with recorder.bind(), node_output.structured():
         reply = agent_model._complete(model, key, body, role="generator")
     if reply.tool_calls or not reply.text or len(reply.text) > 50000:

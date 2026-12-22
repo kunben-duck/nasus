@@ -16,8 +16,6 @@ from pydantic import PrivateAttr
 from . import node_output, provider
 from .provider import ModelConfig, ModelError
 
-_PROBE_MAX_TOKENS = 1024
-
 
 class _InvalidResponse(ModelError):
     pass
@@ -67,7 +65,7 @@ def _parse_message(data: dict) -> AIMessage:
     try:
         choice = data["choices"][0]
         if choice.get("finish_reason") == "length":
-            raise _InvalidResponse("模型输出被截断，请检查模型和网关的输出限制。")
+            raise _InvalidResponse(provider.TRUNCATED_OUTPUT)
         if choice.get("finish_reason") not in ("stop", "tool_calls", None):
             raise ValueError
         message = choice["message"]
@@ -106,7 +104,7 @@ def probe(config: ModelConfig, key: str) -> dict:
     messages = [{"role": "user", "content": "调用 check_receipt 一次，然后只返回收到的回执原文。"}]
     try:
         first = _complete(config, key, {
-            "messages": messages, "max_tokens": _PROBE_MAX_TOKENS,
+            "messages": messages,
             "tools": [{"type": "function", "function": function}],
         })
         if not first.tool_calls:
@@ -122,7 +120,7 @@ def probe(config: ModelConfig, key: str) -> dict:
         # Keep the call/result history without offering tools again.
         history = [*messages, *convert_to_openai_messages([first]),
                    {"role": "tool", "tool_call_id": call["id"], "content": receipt}]
-        last = _complete(config, key, {"messages": history, "max_tokens": _PROBE_MAX_TOKENS})
+        last = _complete(config, key, {"messages": history})
         if last.tool_calls:
             return unavailable("模型再次请求调用工具，应直接返回回执。")
         if receipt not in last.content:
@@ -159,7 +157,7 @@ class PersonalChatModel(BaseChatModel):
         return self.bind(tools=[convert_to_openai_tool(t) for t in tools], tool_choice=tool_choice)
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):
-        body = {"messages": convert_to_openai_messages(messages), "max_tokens": 4096}
+        body = {"messages": convert_to_openai_messages(messages)}
         if kwargs.get("tools"):
             body["tools"] = kwargs["tools"]
             if kwargs.get("tool_choice"):

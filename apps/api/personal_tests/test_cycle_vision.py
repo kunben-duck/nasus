@@ -48,6 +48,7 @@ class VisionTests(unittest.TestCase):
         self.read.assert_called_once_with("analysis")
         self.assertEqual(self.post.call_count, 1)
         body = self.post.call_args.args[2]
+        self.assertTrue({"max_tokens", "max_completion_tokens", "max_output_tokens"}.isdisjoint(body))
         self.assertEqual(body["model"], "visual")
         self.assertNotIn("tools", body)
         self.assertEqual(body["response_format"], {"type": "json_object"})

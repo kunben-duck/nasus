@@ -65,6 +65,7 @@ class CycleReviewTests(unittest.TestCase):
         self.assertEqual(self.send.call_count, 2)
         self.read.assert_called_once_with("analysis")
         for body in requests:
+            self.assertTrue({"max_tokens", "max_completion_tokens", "max_output_tokens"}.isdisjoint(body))
             self.assertTrue(body["stream"])
             self.assertEqual(body["model"], "reviewer")
             self.assertNotIn("tools", body)

@@ -26,6 +26,7 @@ class DelegateModelTests(unittest.TestCase):
         self.send = self.enterContext(patch("apps.api.app.personal.agent_model.post_chat", side_effect=self.reply))
 
     def reply(self, url, key, body):
+        self.assertTrue({"max_tokens", "max_completion_tokens", "max_output_tokens"}.isdisjoint(body))
         self.assertNotIn("tools", body)
         self.assertNotIn("tool_choice", body)
         self.assertTrue(body["stream"])

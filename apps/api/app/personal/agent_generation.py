@@ -107,7 +107,6 @@ def _request(config, key, meter, instruction, inputs, schema):
             {"role": "system", "content": SYSTEM + _EVIDENCE + instruction},
             {"role": "user", "content": json.dumps(inputs, ensure_ascii=False, sort_keys=True)},
         ],
-        "max_tokens": planning.PROMPTS["batch"][1],
         "response_format": {"type": "json_object"},
     }
     # The ledger must see the actual response, even when its JSON fails validation.

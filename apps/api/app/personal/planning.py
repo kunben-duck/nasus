@@ -26,8 +26,7 @@ BATCH = (
     "严格遵守 JSON：每个 case 只能有 title、precondition、steps 三个键。"
     "expected 只能放在 steps 的每一步内，禁止附加用例级 expected、编号、优先级或其他字段。"
 )
-PROMPTS = {"review": (REVIEW, 1800), "outline": (OUTLINE, 3000),
-           "generate": (GENERATE, 5600), "batch": (BATCH, 5600)}
+PROMPTS = {"review": REVIEW, "outline": OUTLINE, "generate": GENERATE, "batch": BATCH}
 
 
 class ScopePoint(Contract):

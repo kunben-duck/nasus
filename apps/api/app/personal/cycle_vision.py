@@ -121,7 +121,7 @@ def choose(ws, cycle: dict, goal: str, candidates: tuple[Control, ...],
                   {"type": "image_url", "image_url": {"url": layout}}]
         body = {"messages": [{"role": "system", "content": _RULES},
                              {"role": "user", "content": prompt}],
-                "max_tokens": 128, "response_format": {"type": "json_object"}}
+                "response_format": {"type": "json_object"}}
         reference = cycle["_model"]
         with ws.transaction() as db:
             config = agent_service.load_model(db, reference)

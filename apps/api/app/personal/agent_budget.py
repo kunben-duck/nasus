@@ -20,27 +20,35 @@ def check_current(db, task):
         raise AgentPause("failed", "任务引用的代码目录已撤销，不能继续发送旧上下文。请新建任务。")
 
 
+def _fingerprint(body):
+    payload = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(payload).hexdigest()
+
+
 def reserve(db, task, role, body):
     check_current(db, task)
     tid, turn = task["id"], task["turn_id"]
     # Explicitly requesting a non-streamed reply must still match pre-upgrade receipts.
     if body.get("stream") is False:
         body = {k: v for k, v in body.items() if k != "stream"}
-    payload = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
-    digest = hashlib.sha256(payload).hexdigest()
+    digest = _fingerprint(body)
+    # Only for lookup: interrupted tasks may have durable receipts hashed with
+    # the former per-role output cap. Never add it to the outgoing request.
+    legacy = digest
+    if "max_tokens" not in body:
+        legacy = _fingerprint({**body, "max_tokens": 5600 if role == "generator" else 4096})
     # A crash can occur after recording the provider response but before saving the graph.
     prior = db.execute("""SELECT response FROM agent_calls WHERE task_id=? AND turn_id=? AND role=?
-                       AND model_id=? AND fingerprint=? AND attempt<>? AND state='settled'
+                       AND model_id=? AND fingerprint IN (?,?) AND attempt<>? AND state='settled'
                        AND response IS NOT NULL ORDER BY rowid DESC LIMIT 1""",
-                       (tid, turn, role, task[role], digest, task["attempt"])).fetchone()
+                       (tid, turn, role, task[role], digest, legacy, task["attempt"])).fetchone()
     if prior:
         return None, json.loads(prior["response"])
-    # An upper estimate for unknown tokenizers, including the maximum permitted response.
-    tokens = len(payload) + body["max_tokens"]
+    # Count the call immediately. Only add tokens reported by the provider.
     cid = new_id()
     db.execute("""INSERT INTO agent_calls(id,task_id,turn_id,attempt,role,model_id,state,tokens,fingerprint)
-               VALUES(?,?,?,?,?,?,'reserved',?,?)""",
-               (cid, tid, turn, task["attempt"], role, task[role], tokens, digest))
+               VALUES(?,?,?,?,?,?,'reserved',0,?)""",
+               (cid, tid, turn, task["attempt"], role, task[role], digest))
     return cid, None
 
 

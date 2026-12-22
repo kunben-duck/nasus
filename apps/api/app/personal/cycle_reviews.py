@@ -76,7 +76,7 @@ def review(ws, cycle: dict, run: dict, emit: Callable) -> list[str]:
         recorder = node_output.Recorder(identifier, send)
         recorder.protect(key)
         body = {"messages": [{"role": "system", "content": _RULES + instruction},
-                             {"role": "user", "content": summary}], "max_tokens": 768}
+                             {"role": "user", "content": summary}]}
         try:
             with recorder.bind(), node_output.message() as output:
                 reply = agent_model._complete(model, key, body, role="analyst")

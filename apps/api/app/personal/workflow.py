@@ -230,8 +230,7 @@ class Workflow:
                     return True
                 db.execute("UPDATE jobs SET state='sending' WHERE id=?", (job["id"],))
                 transition(db, job["design_id"], "sending")
-            prompt, limit = PROMPTS[job["phase"]]
-            reply = provider.request(config, key, prompt, json.loads(job["input"]), limit)
+            reply = provider.request(config, key, PROMPTS[job["phase"]], json.loads(job["input"]))
         except Exception as exc:
             error = exc if isinstance(exc, provider.ModelError) else provider.ModelError(
                 "请求结果未知，未自动重发。", unknown=True)
