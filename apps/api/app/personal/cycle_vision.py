@@ -136,8 +136,7 @@ def choose(ws, cycle: dict, goal: str, candidates: tuple[Control, ...],
     recorder = node_output.Recorder("vision", lambda **e: notify(e["text"]) if e["kind"] == "progress" else None)
     recorder.protect(key)
     try:
-        # Surface only structured progress counters, never the raw model reply.
-        with recorder.bind(), node_output.structured():
+        with recorder.bind(), node_output.structured("正在根据页面布局选择入口"):
             reply = agent_model._complete(config, key, body, role="generator")
         ref = _decision(reply, candidates)
     except provider.ModelError as error:

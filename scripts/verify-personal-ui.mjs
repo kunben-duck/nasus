@@ -161,6 +161,7 @@ async function verifyGate(api, path, observed = requests) {
       assert.ok(roles.has(role), 'Missing completed P5 node: ' + role)
     }
     assert.ok(log.some(e => e.role === 'generator' && e.kind === 'progress'))
+    assert.ok(!log.some(e => e.kind === 'progress' && e.text.includes('个字符')))
     assert.ok(log.some(e => e.role === 'gate' && e.kind === 'activity.waiting'))
     const fallback = log.find(e => e.label === '验收条件原文回退' && e.kind === 'activity.completed')
     assert.ok(fallback, 'Missing verbatim recovery activity')

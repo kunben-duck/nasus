@@ -63,6 +63,15 @@ test('exploration attaches to a single browser, replay never seeks into a future
   assert.equal(browserSelection(prefix, { decision: 12 }).track, undefined)
 })
 
+test('old layout counters disappear from stored and live paths without shifting replay targets', () => {
+  const text = '已接收 320 个字符，完整接收后校验'
+  const old = { ...decision(2, 'a', 'vision'), text }
+  const next = decision(3, 'a', 'match')
+  const [track] = browserTracks([row(1, 'a', 'activity.started'), old, next], 'r1')
+  assert.equal(readExploration({ ...JSON.parse(old.detail), text }), undefined)
+  assert.deepEqual(track.decisions.map(item => item.seq), [3])
+})
+
 test('discard malformed, duplicate or unrelated events and retain only presentation fields', () => {
   const trace = decision(3, 'a', 'plan', { value: 'hidden-input', url: 'hidden-url' })
   const events = [

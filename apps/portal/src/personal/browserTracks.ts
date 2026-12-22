@@ -1,4 +1,4 @@
-import type { OutputEvent } from './nodeOutput'
+import { isLegacyCounter, type OutputEvent } from './nodeOutput.ts'
 
 export type BrowserTarget = {
   runId: string; caseId: string; step: number; activityId?: string
@@ -35,6 +35,7 @@ export function readExploration(data: Exploration): Exploration | undefined {
   if (!Number.isSafeInteger(data?.step) || data.step < 1 ||
     typeof data.phase !== 'string' || !Object.hasOwn(exploreLabels, data.phase) ||
     typeof data.target !== 'string' || typeof data.text !== 'string') return
+  if (data.phase === 'vision' && isLegacyCounter(data.text)) return
   const { step, phase, target, text, label, count } = data
   return {
     step, phase, target, text, label: typeof label === 'string' ? label : '',

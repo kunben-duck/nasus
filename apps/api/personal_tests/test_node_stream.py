@@ -170,4 +170,5 @@ class NodeStreamTests(unittest.TestCase):
         self.assertTrue(json.loads(self.send.call_args.args[0].content)["stream"])
         self.assertEqual(json.loads(answer.content), {"items": ["private-draft"]})
         self.assertNotIn("private-draft", str(events))
+        self.assertEqual([e["text"] for e in events if e["kind"] == "progress"], ["正在生成结果"])
         self.assertFalse(any(e["kind"].startswith("output.") for e in events))

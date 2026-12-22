@@ -96,7 +96,9 @@ class DelegationTests(unittest.TestCase):
             self.assertEqual(len(list(store.candidates(db, self.pid))), 1)
         self.assertEqual({e["run_id"] for e in log}, {d["runs"][0]["id"]})
         self.assertNotIn("temporary-key", str(log))
-        self.assertTrue(any(e["kind"] == "progress" and "字符" in e["text"] for e in log))
+        progress = [e["text"] for e in log if e["kind"] == "progress"]
+        self.assertIn("正在生成测试用例", progress)
+        self.assertNotIn("个字符", str(progress))
         self.assertTrue(any(e["kind"] == "activity.dependencies" and
                             d["runs"][0]["admission"] in e["detail"] for e in log))
         self.action("return", note="再次验证", report_id=report["id"])

@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { readOutput } from './api'
-import { followOutput, type OutputEvent } from './nodeOutput'
+import { followOutput, visibleOutput, type OutputEvent } from './nodeOutput'
 import { taskPending, type TaskDetail } from './tasks'
 
 const NodeMonitor = lazy(() => import('./NodeMonitor').then(module => ({ default: module.NodeMonitor })))
@@ -41,7 +41,8 @@ export function TaskOutput({ task }: { task: TaskDetail }) {
       const batch = pending
       pending = []
       cursor.current = batch.at(-1)!.seq
-      setEvents(previous => previous.concat(batch))
+      const visible = visibleOutput(batch)
+      if (visible.length) setEvents(previous => previous.concat(visible))
     }
     void followOutput({
       id, active, watch: open, after: cursor.current, signal: control.signal, read: readOutput, status: setConnection,

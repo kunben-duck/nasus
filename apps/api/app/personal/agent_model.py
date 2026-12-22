@@ -42,7 +42,7 @@ def _complete(config: ModelConfig, key: str, body: dict, role: str | None = None
             # Keep transport options out of the ledger fingerprint. A settled
             # non-streamed response can also satisfy this call after a restart.
             if role == "generator":
-                # A generation node may stream counters, never its raw JSON.
+                # Structured requests announce their action without exposing raw JSON.
                 live = node_output.wants_stream(structured=True)
             else:
                 live = (role in ("controller", "analyst") and "response_format" not in body

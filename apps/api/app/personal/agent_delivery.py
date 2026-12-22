@@ -222,8 +222,7 @@ class Delivery:
             try:
                 receipt = self._execute(intent, number, reference, rule)
                 if intent == "requirement":
-                    node_output.publish("artifact.updated", "已将需求草稿保存到需求库，等待核对。",
-                                        detail=f"正文共 {len(rule.strip())} 个字符")
+                    node_output.publish("artifact.updated", "已将需求草稿保存到需求库，等待核对。")
                 return receipt
             except Conflict as exc:
                 raise provider.ModelError(str(exc)) from None

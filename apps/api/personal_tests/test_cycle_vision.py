@@ -62,7 +62,8 @@ class VisionTests(unittest.TestCase):
             self.assertGreater(canvas.width, 600)
             self.assertNotEqual(canvas.getpixel((22, 80)), canvas.getpixel((400, 300)))
             self.assertFalse(canvas.info)
-        self.assertTrue(any("字符" in line for line in self.progress))
+        self.assertEqual(self.progress.count("正在根据页面布局选择入口"), 1)
+        self.assertNotIn("个字符", str(self.progress))
         for text in ("private", "A1001", "处理中", self.message["content"], "订单中心", "配送服务"):
             self.assertNotIn(text, str(body["messages"][0]) + prompt["text"] + str(self.progress))
 

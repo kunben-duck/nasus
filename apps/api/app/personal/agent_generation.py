@@ -110,7 +110,8 @@ def _request(config, key, meter, instruction, inputs, schema):
         "response_format": {"type": "json_object"},
     }
     # The ledger must see the actual response, even when its JSON fails validation.
-    with node_output.structured():
+    action = "正在规划测试点" if schema is _Plan else "正在生成测试用例"
+    with node_output.structured(action):
         reply = agent_model._complete(config, key, body, role="generator", meter=meter)
     if reply.tool_calls:
         raise ModelError("生成模型应只返回 JSON 对象，不能调用工具。")

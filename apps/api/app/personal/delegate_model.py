@@ -132,7 +132,7 @@ def _checked(value):
 
 
 def _analysis(config: ModelConfig, key: str, instruction: str, inputs: dict, schema, meter):
-    """Use the structured transport for character counts, never streamed model JSON."""
+    """Report the current analysis stage without displaying unvalidated model JSON."""
     from . import agent_model
 
     body = {
@@ -140,7 +140,12 @@ def _analysis(config: ModelConfig, key: str, instruction: str, inputs: dict, sch
                      {"role": "user", "content": json.dumps(inputs, ensure_ascii=False, sort_keys=True)}],
         "response_format": {"type": "json_object"},
     }
-    with node_output.structured():
+    action = {
+        _Quality: "正在修正验收条件" if "revise" in inputs else "正在分析需求并提取验收条件",
+        _Semantic: "正在对照需求原文复核验收条件",
+        _Review: "正在复核测试用例的覆盖范围",
+    }[schema]
+    with node_output.structured(action):
         reply = agent_model._complete(config, key, body, role="generator", meter=meter)
     if reply.tool_calls:
         raise ModelError("分析节点不允许发起工具调用。")

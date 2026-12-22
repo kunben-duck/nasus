@@ -59,7 +59,8 @@ class DelegateModelTests(unittest.TestCase):
                          self.result)
         self.assertEqual(self.data, {"requirement": RULE, "cases": [ROW]})
         self.assertEqual(self.send.call_count, 4)
-        self.assertTrue(self.events)
+        self.assertEqual([e["text"] for e in self.events], [
+            "正在分析需求并提取验收条件", "正在规划测试点", "正在生成测试用例", "正在复核测试用例的覆盖范围"])
         self.assertTrue(all(e["kind"] == "progress" for e in self.events))
         self.assertNotIn("never-stream-raw-json", str(self.events))
         self.assertNotIn(RULE, str(self.events))

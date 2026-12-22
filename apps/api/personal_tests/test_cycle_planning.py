@@ -30,7 +30,7 @@ class Planning(unittest.TestCase):
         message = dict(role="assistant", content=json.dumps({"steps": steps}, ensure_ascii=False), **extra)
         return dict(choices=[dict(message=message, finish_reason="stop")])
 
-    def test_model_only_receives_approved_steps_and_emits_counters_then_reuses_plan(self):
+    def test_model_only_receives_approved_steps_and_announces_action_then_reuses_plan(self):
         def answer(url, key, body):
             self.assertTrue({"max_tokens", "max_completion_tokens", "max_output_tokens"}.isdisjoint(body))
             self.assertTrue(body["stream"])
@@ -45,7 +45,8 @@ class Planning(unittest.TestCase):
         self.assertEqual((source, reason), ("model", ""))
         self.assertEqual([s["action"] for s in steps], ["open", "click", "expect_text"])
         self.assertEqual(steps[0]["path"], self.cycle["entry_path"])
-        self.assertIn("字符", str(self.events))
+        self.assertEqual(self.events.count("正在规划浏览器操作步骤"), 1)
+        self.assertNotIn("个字符", str(self.events))
         self.assertNotIn("private-key", str(self.events))
         self.assertNotIn("模型内容", str(self.events))
         self.case.update(steps=steps, plan_source=source)

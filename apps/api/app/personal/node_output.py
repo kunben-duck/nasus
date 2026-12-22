@@ -279,23 +279,20 @@ def message():
 
 
 class _Structured:
-    """Report transport progress only. JSON becomes an artifact after validation."""
+    """Announce the action once on the first delta. Only validated results become artifacts."""
 
-    def __init__(self):
-        self.size = 0
-        self.last = 0.0
+    def __init__(self, action):
+        self.action = action
 
-    def add(self, text):
-        self.size += len(text)
-        now = monotonic()
-        if now - self.last >= 1:
-            publish("progress", f"已接收 {self.size} 个字符，完整接收后校验")
-            self.last = now
+    def add(self, _text):
+        if self.action:
+            publish("progress", self.action)
+            self.action = None
 
 
 @contextmanager
-def structured():
-    token = _message.set(_Structured() if _node.get() else None)
+def structured(action="正在生成结果"):
+    token = _message.set(_Structured(action) if _node.get() else None)
     try:
         yield
     finally:

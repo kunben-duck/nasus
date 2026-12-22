@@ -3,7 +3,7 @@ import { readOutput } from './api'
 import { runLabels, supportsBrowser, type Cycle } from './cycles'
 import { CycleBrowser } from './CycleBrowser'
 import type { BrowserTarget } from './browserTracks'
-import { followOutput, type OutputEvent } from './nodeOutput'
+import { followOutput, visibleOutput, type OutputEvent } from './nodeOutput'
 import { latestActivities } from './delegation'
 
 const NodeMonitor = lazy(() => import('./NodeMonitor').then(module => ({ default: module.NodeMonitor })))
@@ -31,7 +31,8 @@ function CycleWatch({ cycle, mode, target, onClose }: Props & { mode?: Mode; onC
       if (control.signal.aborted || !pending.length) return
       const batch = pending
       pending = []
-      setEvents(previous => previous.concat(batch))
+      const visible = visibleOutput(batch)
+      if (visible.length) setEvents(previous => previous.concat(visible))
     }
     void followOutput({
       id, source: 'cycles', active: true, watch: true, after: 0, signal: control.signal,

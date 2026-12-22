@@ -1,6 +1,6 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
-const { followOutput } = require('../../apps/portal/src/personal/nodeOutput.ts')
+const { followOutput, visibleOutput } = require('../../apps/portal/src/personal/nodeOutput.ts')
 
 const row = seq => ({ seq, task_id: 'abc', text: '用例已生成' })
 const frame = event => 'id: ' + event.seq + '\r\ndata: ' + JSON.stringify(event) + '\r\n\r\n'
@@ -38,6 +38,24 @@ test('live node output handles split UTF-8, heartbeats, repeated seq and gaps', 
   assert.deepEqual(events, [row(2), row(5)])
   assert.deepEqual(paths, ['tasks/abc/output/stream?after=0'])
   assert.equal(states.at(-1), '本轮已结束')
+})
+
+test('hide old counters on replay without dropping business text, errors or the pagination cursor', async () => {
+  const counter = '已接收 345 个字符，完整接收后校验'
+  const first = Array.from({ length: 200 }, (_, i) => ({ ...row(i + 1), kind: 'progress', text: counter }))
+  const next = [
+    { ...row(201), kind: 'progress', text: '已定位 3 项验收条件' },
+    { ...row(202), kind: 'browser.explore', text: counter },
+    { ...row(203), kind: 'artifact.updated', text: '已保存需求', detail: '正文共 100 个字符' },
+    { ...row(204), kind: 'output.delta', text: counter },
+    { ...row(205), kind: 'activity.failed', text: '最多 100 个字符' },
+    { ...row(206), kind: 'activity.blocked', text: counter },
+  ]
+  const { settled, events, paths } = listen(false, n => Response.json(n === 1 ? first : next))
+  await settled
+  assert.equal(paths[1], 'tasks/abc/output?limit=200&after=200')
+  assert.deepEqual(visibleOutput(events), [next[0], { ...next[2], detail: '' }, next[3], next[4], { ...next[5], text: '' }])
+  assert.equal(events[202].detail, next[2].detail)
 })
 
 test('an interrupted stream catches up from the last complete event and reopens once', { timeout: 3000 }, async () => {

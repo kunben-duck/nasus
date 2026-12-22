@@ -85,6 +85,7 @@ class DeliveryOutputTests(unittest.TestCase):
         self.assertEqual(result["status"], "ready", result["error"])
         saved, = self.artifacts()
         self.assertIn("需求库", saved["text"])
+        self.assertEqual(saved["detail"], "")
         self.assertNotIn(fixture.RULE, saved["text"] + saved["detail"])
 
     def test_change_confirmation_publishes_only_the_pending_notice(self):
@@ -113,4 +114,5 @@ class DeliveryOutputTests(unittest.TestCase):
         with self.flow.ws.transaction() as db:
             events = node_store.events(db, self.flow.tid)
         self.assertNotIn("incomplete-title", str(events))
-        self.assertTrue(any(e["role"] == "generator" and f"{len(malformed)} 个字符" in e["text"] for e in events))
+        self.assertIn("正在规划测试点", [e["text"] for e in events if e["role"] == "generator"])
+        self.assertNotIn("个字符", str(events))

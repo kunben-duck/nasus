@@ -26,13 +26,13 @@ def _from_model(ws, reference, content, entry, notify):
     if not key:
         raise ValueError
 
-    # Streaming counters only. Never persist model JSON or allow tool calls.
+    # Never persist model JSON or allow tool calls.
     recorder = node_output.Recorder("plan", lambda **e: notify(e["text"]) if e["kind"] == "progress" else None)
     recorder.protect(key)
     body = {"messages": [{"role": "system", "content": _RULES},
                          {"role": "user", "content": encode({"steps": content["steps"]})}],
             "response_format": {"type": "json_object"}}
-    with recorder.bind(), node_output.structured():
+    with recorder.bind(), node_output.structured("正在规划浏览器操作步骤"):
         reply = agent_model._complete(model, key, body, role="generator")
     if reply.tool_calls or not reply.text or len(reply.text) > 50000:
         raise ValueError

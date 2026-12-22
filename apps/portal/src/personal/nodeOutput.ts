@@ -14,6 +14,32 @@ export type OutputEvent = {
   detail: string
 }
 
+// Older workspaces stored transport counters as progress and visual decisions.
+// Filter after consuming the original sequence numbers so replay cursors stay valid.
+export function isLegacyCounter(text: string) {
+  return /^已接收 \d+ 个字符，完整接收后校验$/.test(text)
+}
+
+export function visibleOutput(batch: OutputEvent[]) {
+  const visible: OutputEvent[] = []
+  for (const row of batch) {
+    if (isLegacyCounter(row.text)) {
+      if (row.kind === 'progress' || row.kind === 'browser.explore') continue
+      // A visual node can copy its last event into its closing status.
+      if (row.kind.startsWith('activity.')) {
+        visible.push({ ...row, text: '' })
+        continue
+      }
+    }
+    if (row.kind === 'artifact.updated' && /^正文共 \d+ 个字符$/.test(row.detail)) {
+      visible.push({ ...row, detail: '' })
+    } else {
+      visible.push(row)
+    }
+  }
+  return visible
+}
+
 export const cycleRoles = {
   cycle: '测试周期', executor: '用例执行', triage: '失败归因', defects: '缺陷跟踪',
   report: '测试报告', gate: '准出评估', release: '人工准出',
