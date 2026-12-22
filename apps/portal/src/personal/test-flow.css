@@ -1,0 +1,134 @@
+.tfOverview,.tfDetail { min-width:0; min-height:0; overflow:auto; overscroll-behavior:contain }
+.nodeMonitor > :is(.tfOverview,.tfDetail):nth-child(2) { grid-row:2 / -1 }
+.tfOverview {
+  background:radial-gradient(var(--line) .7px,transparent .9px) 0 0 / 18px 18px;
+  display:flex; flex-direction:column;
+}
+.tfInner { width:100%; max-width:1376px; padding:16px clamp(14px,2.5vw,36px); margin:auto; align-self:center }
+.tfSummary,.tfTop,.tfStage strong,.tfStreamTitle,.tfBar,.tfTabs,.tfOutputTitle { display:flex; align-items:center; gap:9px }
+.tfSummary { flex-wrap:wrap; margin-bottom:20px; color:var(--muted); gap:6px 16px; font-size:13px }
+.tfSummary h3 { font-size:19px; letter-spacing:-.4px; color:var(--ink) }
+.tfSummary b { margin-left:auto; font-size:13px; font-weight:550; color:var(--blue) }
+.nodeMonitor .tfSummary button { color:var(--blue); background:var(--selected); font-size:13px; padding:5px 10px }
+.tfGrid {
+  --space:clamp(22px,2.35vw,38px);
+  display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:var(--space);
+}
+.tfStage:nth-child(n+6) { grid-row:2 }
+.tfStage:nth-child(6) { grid-column:5 }
+.tfStage:nth-child(7) { grid-column:4 }
+.tfStage:nth-child(8) { grid-column:3 }
+.tfStage:nth-child(9) { grid-column:2 }
+.tfStage:nth-child(10) { grid-column:1 }
+.tfStage:not(:last-child)::after {
+  content:'→'; position:absolute; top:50%; left:100%; transform:translateY(-50%); color:var(--muted);
+  width:calc(var(--space) + 2px); text-align:center; pointer-events:none; font-size:18px;
+}
+.tfStage:nth-child(n+6):not(:last-child)::after { content:'←'; left:auto; right:100% }
+.tfStage:nth-child(5)::after { content:'↓'; top:100%; transform:none; left:0; width:100%; line-height:calc(var(--space) + 2px) }
+[data-tone="idle"] { --tone:var(--muted); --soft:var(--fill) }
+[data-tone="active"] { --tone:var(--blue); --soft:var(--selected) }
+[data-tone="alert"] { --tone:var(--warn); --soft:var(--nmWarnBg) }
+[data-tone="done"] { --tone:var(--nmGreen); --soft:var(--nmTint) }
+.nodeMonitor .tfStage {
+  position:relative; display:flex; flex-direction:column; align-items:stretch; text-align:left;
+  padding:clamp(11px,1.2vw,18px); gap:5px; border:1px solid var(--line); border-radius:14px;
+  box-shadow:0 2px 7px #16264307; background:var(--raised);
+}
+.nodeMonitor .tfStage:is([data-current=true],[data-tone="active"]) { border-color:var(--tone) }
+.nodeMonitor .tfStage[data-tone="active"] { box-shadow:0 0 0 3px var(--selected) }
+.nodeMonitor .tfStage:is(:hover,:focus-visible) {
+  background:var(--raised); border-color:var(--blue); box-shadow:0 0 0 3px var(--selected);
+}
+.tfTop { justify-content:space-between; font-size:12px; line-height:1.6; margin-bottom:5px }
+.tfTop em { font-weight:600; color:var(--muted); font-style:normal; font-variant-numeric:tabular-nums }
+.tfTop span,.tfStatus { background:var(--soft); color:var(--tone); padding:1px 7px; font-size:12px; border-radius:6px }
+.tfStage strong { font-size:16px; letter-spacing:-.2px; gap:7px }
+.tfStage strong i { color:var(--tone); font-size:21px; overflow:hidden; width:21px }
+.tfMeta,.tfSource,.tfStreamTitle span,.tfStream b,.tfStream button span,.tfBar small {
+  font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--muted);
+}
+.tfSource { padding-right:12px; font-size:12px; min-height:19px }
+.tfDrill { position:absolute; right:12px; bottom:9px; color:var(--muted); font-size:18px }
+.tfNote { margin:12px 0; color:var(--muted); font-size:13px }
+.tfStream { border:1px solid var(--line); border-radius:14px; background:var(--raised); padding:4px 10px 7px }
+.tfStreamTitle { padding:9px 8px 8px; border-bottom:1px solid var(--line); margin-bottom:5px }
+.tfStreamTitle strong { flex:none }
+.nodeMonitor .tfStream button {
+  display:grid; width:100%; grid-template-columns:minmax(140px,23%) minmax(0,1fr) auto; gap:15px;
+  padding:5px 8px; text-align:left;
+}
+.tfStream b { color:var(--ink); font-weight:550 }
+.tfStream small { color:var(--tone) }
+.tfDetail { display:grid; grid-template-rows:auto minmax(0,1fr) }
+.tfBar { padding:10px 16px; border-bottom:1px solid var(--line); background:var(--raised); flex-wrap:wrap }
+.tfBar select { max-width:min(25vw,340px); text-overflow:ellipsis; padding:6px 8px; border:1px solid var(--line);
+  border-radius:8px; background:var(--raised); cursor:pointer }
+.tfBar select:first-of-type { font-weight:550 }
+.tfBar button { color:var(--blue) }
+.tfBar small { max-width:26vw }
+.tfTabs { margin-left:auto; padding:3px; background:var(--fill); border-radius:11px; gap:2px }
+.nodeMonitor .tfTabs button { padding:4px 12px; color:var(--muted) }
+.nodeMonitor .tfTabs button[aria-pressed=true] { background:var(--raised); color:var(--blue); box-shadow:0 1px 4px #16284115 }
+.tfSplit { display:grid; grid-template-columns:minmax(0,1fr) clamp(320px,30vw,450px); grid-template-rows:minmax(0,1fr); min-height:0 }
+.tfPath { overflow:auto; min-width:0; scrollbar-width:thin }
+.tfSplit .dgCard[aria-pressed=true] { border-color:var(--blue); box-shadow:0 0 0 3px var(--selected) }
+.tfOutput { --accent:var(--blue); --tint:var(--selected); display:flex; min-width:0; min-height:0;
+  flex-direction:column; border-left:1px solid var(--line); background:var(--raised) }
+.tfOutputTitle { padding:8px 14px; justify-content:space-between; border-bottom:1px solid var(--line); min-height:46px }
+.nodeMonitor .tfOutputTitle button { color:var(--blue); font-size:13px; padding:4px 8px }
+.nodeMonitor .tfFull { color:var(--blue); background:var(--selected); margin:0 12px 12px }
+.tfOutput .nmPaneTitle { padding:12px 14px }
+.tfOutput .nmPaneTitle .nmNumber { font-size:13px; padding:4px; min-width:28px }
+.tfOutput .nmBody { font-size:14px }
+@media (max-width:1000px),(max-height:820px) {
+  .tfInner { padding:14px 18px }
+  .tfGrid { --space:21px }
+  .tfTop { margin-bottom:1px }
+  .tfSummary { margin-bottom:10px }
+  .nodeMonitor .tfStage { padding:10px 12px; gap:3px }
+  .tfNote { margin:10px 0 }
+  .tfBar { gap:6px; padding:8px }
+  .tfBar small { max-width:17vw }
+}
+@media (max-width:880px) {
+  .tfGrid { grid-template-columns:repeat(2,minmax(0,1fr)); --space:20px }
+  .tfGrid .tfStage:nth-child(n) { grid-column:auto; grid-row:auto }
+  .tfGrid .tfStage:nth-child(4n + 3) { grid-column:2 }
+  .tfGrid .tfStage:nth-child(4) { grid-row:2; grid-column:1 }
+  .tfGrid .tfStage:nth-child(8) { grid-row:4; grid-column:1 }
+  .tfGrid .tfStage:not(:last-child)::after { left:100%; right:auto; content:'→'; width:calc(var(--space) + 2px);
+    transform:translateY(-50%); top:50% }
+  .tfGrid .tfStage:nth-child(4n + 3)::after { content:'←'; left:auto; right:100% }
+  .tfGrid .tfStage:nth-child(even):not(:last-child)::after { content:'↓'; left:0; top:100%; width:100%; transform:none;
+    line-height:calc(var(--space) + 2px) }
+  .tfSplit { grid-template-columns:minmax(0,1fr); grid-template-rows:minmax(265px,1.2fr) minmax(230px,1fr);
+    overflow:auto; min-height:0 }
+  .tfOutput { border-top:1px solid var(--line); border-left:0 }
+  .tfOutputTitle { padding:4px 10px; min-height:32px }
+  .tfOutput .nmPaneTitle { padding:5px 10px }
+  .nodeMonitor .tfFull { margin:0 8px 8px; padding:3px 7px }
+  .tfBar select { max-width:44vw }
+  .tfBar small { max-width:43vw }
+  .nodeMonitor .tfBar button { font-size:13px; gap:4px; padding:4px 6px }
+  .tfSummary { font-size:12px; gap:4px 9px }
+  .tfSummary h3 { font-size:16px }
+}
+@media (max-width:550px) {
+  .tfInner { padding:12px }
+  .tfSummary { margin-bottom:12px }
+  .tfSummary button { margin-left:auto }
+  .tfSummary span { font-size:11px }
+  .nodeMonitor .tfStage { padding:8px 9px; gap:2px }
+  .tfTop { font-size:11px }
+  .tfStage strong { font-size:14px; gap:4px }
+  .tfStage strong i { font-size:18px; width:18px }
+  .tfMeta,.tfSource { font-size:12px }
+  .tfSource { min-height:0 }
+  .tfSource:empty { display:none }
+  .tfDrill { bottom:5px }
+  .tfBar { font-size:13px }
+  .tfStreamTitle { flex-wrap:wrap; gap:4px }
+  .nodeMonitor .tfStream button { grid-template-columns:minmax(0,1fr) auto; gap:0 8px }
+  .tfStream button span { grid-row:2; grid-column:1/-1 }
+}

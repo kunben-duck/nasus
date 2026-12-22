@@ -2,7 +2,10 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { activityRole, cycleRoles, type OutputEvent } from './nodeOutput'
 import './dependency-graph.css'
 
-type Props = { events: OutputEvent[]; replay: boolean; onSelect: (activityId: string) => void }
+type Props = {
+  events: OutputEvent[]; replay: boolean; onSelect: (activityId: string) => void
+  members?: Pick<ReadonlySet<string>, 'has'>; selected?: string
+}
 type Activity = {
   id: string; number: number; first: OutputEvent; started: number; ended?: number; status: string
   action: string; requires: Set<string>; products: Set<string>; notices: number; frames: number
@@ -34,7 +37,7 @@ function metadata(detail: string) {
 
 // Fold only events up to the playback cursor. A delegation link describes ownership,
 // never an implicit completion requirement on a still-running parent.
-function layout(events: OutputEvent[]) {
+function layout(events: OutputEvent[], members?: Pick<ReadonlySet<string>, 'has'>) {
   const byId = new Map<string, Activity>()
   const running = new Map<string, Set<Activity>>()
   for (const e of events) {
@@ -78,7 +81,10 @@ function layout(events: OutputEvent[]) {
       n.action = e.text
     }
   }
-  const nodes = [...byId.values()]
+  // Keep the run's original numbering and predecessor states. Only arrange
+  // the selected stage and its real controller on the reduced canvas.
+  const nodes = [...byId.values()].filter(n => !members || members.has(n.id) || n.id === n.first.run_id)
+  const included = new Set(nodes)
   const links: Link[] = []
   const successors = new Map<Activity, Activity[]>()
   const incoming = new Map<Activity, number>()
@@ -87,7 +93,7 @@ function layout(events: OutputEvent[]) {
     if (n.first.parent_activity_id) sources.add(n.first.parent_activity_id)
     for (const id of sources) {
       const from = byId.get(id)
-      if (!from || from === n) continue
+      if (!from || from === n || !included.has(from)) continue
       links.push({ from, to: n, dependency: n.requires.has(id) })
       const next = successors.get(from) ?? []
       next.push(n)
@@ -142,8 +148,8 @@ function path({ from, to, dependency }: Link) {
   return `M${x} ${y} h20 V${dependency ? 15 : 29} H${endX - 15} V${endY} H${endX}`
 }
 
-export function DependencyGraph({ events, replay, onSelect }: Props) {
-  const graph = useMemo(() => layout(events), [events])
+export function DependencyGraph({ events, replay, onSelect, members, selected }: Props) {
+  const graph = useMemo(() => layout(events, members), [events, members])
   const marker = useId()
   const canvas = useRef<HTMLDivElement>(null)
   const [focus, setFocus] = useState('')
@@ -152,6 +158,11 @@ export function DependencyGraph({ events, replay, onSelect }: Props) {
   const active = nodes.filter(n => n.status === '进行中')
   const issues = nodes.filter(n => failed(n) || n.status === '已阻塞')
   const ticking = !replay && active.length > 0
+  const selectedIndex = selected && byId.get(selected)?.number
+  useEffect(() => {
+    if (selectedIndex) canvas.current?.querySelector(`[data-index="${selectedIndex}"]`)
+      ?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }, [selectedIndex])
   useEffect(() => {
     if (!ticking) return
     const timer = window.setInterval(() => setNow(Date.now()), 1000)
@@ -195,10 +206,12 @@ export function DependencyGraph({ events, replay, onSelect }: Props) {
           const parent = byId.get(n.first.parent_activity_id ?? '')
           const relation = upstream.length > 1 ? '汇合' : '依赖'
           const count = n.products.size || n.notices
-          const summary = [n.parallel && '并行', upstream.length && relation + ' #' + upstream.join('、#')]
+          const external = members && [...n.requires].some(id => !members.has(id) && byId.has(id))
+          const summary = [n.parallel && '并行', upstream.length && (external ? '跨阶段' : '') + relation + ' #' + upstream.join('、#')]
             .filter(Boolean).join(' · ')
           return <button type="button" key={n.id} data-index={n.number} className="dgCard"
-            data-state={n.status} style={{ left: n.x, top: n.y, width: cardWidth, height: cardHeight }}
+            data-state={n.status} aria-pressed={selected != null ? selected === n.id : undefined}
+            style={{ left: n.x, top: n.y, width: cardWidth, height: cardHeight }}
             onFocus={() => setFocus(n.id)} onMouseEnter={() => setFocus(n.id)} onClick={() => onSelect(n.id)}>
             <span className="dgMeta"><span>#{n.number} · {activityRole(n.first.role, parent?.first.role, names)}</span>
               <span className="nmBadge" data-state={n.status}>{n.status}</span></span>

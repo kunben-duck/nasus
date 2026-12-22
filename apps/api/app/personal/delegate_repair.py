@@ -73,7 +73,8 @@ def schedule(db, cycle, nodes, target, message, locations):
     repairs.append(note)
     correction = (new_id(), "reviewer", f"自主纠错 · 第 {number} 轮")
     prior = [node[0] for node in nodes] or work.get("requires", [])
-    execution._start(db, cycle, correction, prior, f"{_STAGES[stage]}未通过，返回{_STAGES[target]}。")
+    execution._start(db, cycle, correction, prior, f"{_STAGES[stage]}未通过，返回{_STAGES[target]}。",
+                     target=target)
     execution.event(db, cycle, *correction, "progress", message)
     if target in ("planning", "analysis"):
         # Preserve the original user brief, referenced model and permissions.

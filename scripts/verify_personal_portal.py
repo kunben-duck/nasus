@@ -2,6 +2,7 @@
 import asyncio
 import os
 import sys
+from urllib.parse import quote
 
 from playwright.async_api import Error, async_playwright, expect
 
@@ -17,7 +18,57 @@ async def launch(playwright):
                 raise
 
 
-async def verify(port: int):
+async def verify_graph(page, url: str, project: str, cycle: str):
+    """Read both runs of the signed exploration fixture without starting another test."""
+    await page.goto(f"{url}#workspace/{quote(project, safe='')}/cycles/{quote(cycle, safe='')}")
+    await page.get_by_role("button", name="查看全流程图", exact=True).click()
+    dialog = page.get_by_role("dialog", name="节点实时输出")
+    overview = dialog.get_by_label("测试全流程图", exact=True)
+    detail = dialog.get_by_label("阶段详情", exact=True)
+    path = detail.get_by_label("浏览器探索路径图", exact=True)
+    log = detail.get_by_label("节点实时记录", exact=True)
+    back = dialog.get_by_role("button", name="返回全流程", exact=True)
+    await expect(dialog.get_by_role("button", name="依赖图", exact=True)).to_have_attribute("aria-pressed", "true")
+    # The signed event arrives after the first 200-event stream page.
+    signed = overview.get_by_role("button", name="人工准出 · 已签署", exact=True)
+    await expect(signed).to_be_in_viewport(timeout=15000)
+    await overview.get_by_role("button", name="需求分析").click()
+    await expect(detail.get_by_role("button", name="协作图", exact=True)).to_be_visible()
+    await expect(detail.locator(".dgCard").filter(has_text="历史用例覆盖")).to_be_visible()
+    await expect(detail.locator(".dgCard").filter(has_text="验收语义一致性复核")).to_be_visible()
+    await detail.locator(".dgCard").filter(has_text="需求质量与风险评估").click()
+    await expect(log).to_contain_text("已定位 1 项验收条件")
+    await back.click()
+    await overview.get_by_role("button", name="质量复核").click()
+    await expect(detail.locator(".dgCard").filter(has_text="自主纠错 · 第 2 轮")).to_be_visible()
+    await back.click()
+
+    # The first route hit a dead end. The replacement menu belongs only to the regression.
+    await overview.get_by_role("button", name="测试执行").click()
+    await detail.get_by_role("button", name="探索路径", exact=True).click()
+    await expect(path).to_contain_text("商品配送")
+    await expect(path).not_to_contain_text("物流配送")
+    await path.locator(".epPoint[data-phase=recover]").first.get_by_role("button", name="节点输出").click()
+    await expect(log).to_contain_text("回到入口尝试另一条")
+    await log.get_by_role("button", name="查看完整输出").click()
+    await expect(dialog.get_by_role("log", name="路径调整")).to_contain_text("回到入口尝试另一条")
+    await dialog.get_by_role("button", name="依赖图", exact=True).click()
+    await expect(overview.get_by_role("button", name="回归验证 · 按需执行", exact=True)).to_be_visible()
+    await expect(signed).not_to_be_visible()
+    await dialog.get_by_role("button", name="返回实时", exact=True).click()
+    await expect(signed).to_be_visible()
+    await overview.get_by_role("button", name="回归验证").click()
+    await detail.get_by_role("button", name="探索路径", exact=True).click()
+    await expect(path.locator(".epPoint[data-phase=navigate]")).to_have_count(2)
+    await expect(path).to_contain_text("物流配送")
+    await expect(path).not_to_contain_text("商品配送")
+    await path.locator(".epPoint[data-phase=after]").last.get_by_role("button", name="查看画面").click()
+    browser = dialog.get_by_label("浏览器操作过程", exact=True)
+    await expect(browser).to_contain_text("物流配送 / 配送查询")
+    await expect(browser.get_by_role("img")).to_be_visible()
+
+
+async def verify(port: int, *route: str):
     async with async_playwright() as playwright:
         browser = await launch(playwright)
         try:
@@ -25,6 +76,9 @@ async def verify(port: int):
             page = await browser.new_page()
             page.set_default_timeout(15000)
             await page.route("**/*", lambda r: r.continue_() if r.request.url.startswith(url) else r.abort())
+            if route:
+                await verify_graph(page, url, *route)
+                return
             await page.goto(url)
             await page.wait_for_url("**#workspace/*/task")
             await page.get_by_role("button", name="测试周期", exact=True).click()
@@ -44,4 +98,4 @@ async def verify(port: int):
 
 
 if __name__ == "__main__":
-    asyncio.run(verify(int(sys.argv[1])))
+    asyncio.run(verify(int(sys.argv[1]), *sys.argv[2:]))

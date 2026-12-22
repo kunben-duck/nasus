@@ -1,12 +1,14 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { activityRole, cycleRoles, type OutputEvent } from './nodeOutput'
-import { resultLabels, runLabels, type Run as CycleRun } from './cycles'
+import { resultLabels, runLabels, type Cycle } from './cycles'
 import { BrowserPreview } from './BrowserPreview'
 import { CycleBrowser } from './CycleBrowser'
 import { explorationEvent, exploreLabels, type BrowserFocus, type BrowserTarget, type Exploration } from './browserTracks'
 import { CaseArtifacts } from './CaseArtifacts'
 import { DependencyGraph } from './DependencyGraph'
+import { TestFlow } from './TestFlow'
+import type { StageChoice } from './flowProjection'
 import './node-monitor.css'
 
 const views = { output: '节点输出', graph: '依赖图', cases: '用例表', scripts: '脚本差异', browser: '浏览器' } as const
@@ -19,8 +21,9 @@ const artifacts: Record<string, View> = {
 type Props = {
   events: OutputEvent[]; canStart: boolean; connection: string; currentTurn: string; onClose: () => void
   cycleBrowser?: { initial: boolean; target?: BrowserTarget }
-  cycleRuns?: Pick<CycleRun, 'id' | 'kind' | 'build'>[]
+  cycleData?: Cycle; initialView?: View
 }
+type Destination = { view: View; node?: string; focus?: BrowserFocus }
 type Run = { key: string; turn: number; attempt: number; events: OutputEvent[] }
 type Entry = Pick<OutputEvent, 'seq' | 'created_at' | 'kind' | 'text' | 'detail'> & {
   updates: number; problem?: boolean; decision?: Exploration
@@ -129,6 +132,7 @@ function activitiesAt(events: OutputEvent[], count: number) {
     if (!entry) {
       if (e.kind === 'output.completed' && !e.text && !e.detail) continue
       entry = { seq: e.seq, kind: e.kind, text: e.text, created_at: e.created_at, detail: e.detail, updates: 1 }
+      if (e.kind === 'activity.started' && e.turn_id === e.run_id) entry.detail = ''
       if (e.kind === 'execution.step') Object.assign(entry, stepEvidence(e.detail))
       if (e.kind === 'browser.explore') {
         entry.detail = ''
@@ -317,8 +321,29 @@ function NodeView({ events, count, replay, selected, show }: {
   </div>
 }
 
+function GraphLog({ events, id, replay, open }: {
+  events: OutputEvent[]; id: string; replay: boolean; open: (destination: Destination) => void
+}) {
+  const [history] = useState(() => new Map<string, Reading>())
+  const nodes = useMemo(() => activitiesAt(events, events.length), [events])
+  const node = nodes.get(id)
+  if (!node) return null
+  const memory = JSON.stringify([node.first.run_id, id, replay])
+  return <>
+    <div className="nmPaneTitle"><span className="nmNumber">{node.number}</span>
+      <div><h3 title={node.first.label}>{node.first.label}</h3></div><NodeBadge node={node} /></div>
+    <OutputLog key={memory} node={node} replay={replay} filter="全部" memory={memory} history={history}
+      show={(view, focus) => open({ view, focus, node: id })} />
+    <button type="button" className="tfFull" onClick={() => open({ view: 'output', node: id })}>查看完整输出</button>
+  </>
+}
+
 function RunView({ run, latest, followLatest, freeze, canStart, cycle }: {
-  canStart: boolean; cycle?: { view: View; show: (view: View) => void; browser: boolean; target?: BrowserTarget }
+  canStart: boolean; cycle?: {
+    view: View; show: (view: View) => void; browser: boolean; target?: BrowserFocus
+    data: Cycle; events: OutputEvent[]; jump: (id: string, destination: Destination) => void; node?: string
+    initialStage?: StageChoice
+  }
   run: Run; latest: boolean; followLatest: () => void; freeze: () => void
 }) {
   const [position, setPosition] = useState<number>()
@@ -331,7 +356,8 @@ function RunView({ run, latest, followLatest, freeze, canStart, cycle }: {
     if (next === 'browser') focusOn(nextFocus)
     switchView(next)
   }
-  const [selected, select] = useState<string>()
+  const [selected, select] = useState<string | undefined>(cycle?.node)
+  const [stage, choose] = useState<StageChoice | undefined>(cycle?.initialStage)
   const events = run.events
   const total = events.length
   const cursor = Math.min(total, position ?? total)
@@ -342,6 +368,7 @@ function RunView({ run, latest, followLatest, freeze, canStart, cycle }: {
   const nextIsLast = cursor + 1 === total
   const playback = position !== undefined
   const visible = useMemo(() => cursor === total ? events : events.slice(0, cursor), [events, cursor, total])
+  const browser = cycle && (cycle.browser || visible.some(e => e.role === 'browser'))
   const counts = useMemo(() => {
     const cases = new Set<string>(), scripts = new Set<string>()
     let frames = 0
@@ -356,6 +383,11 @@ function RunView({ run, latest, followLatest, freeze, canStart, cycle }: {
     select(id)
     show('output')
   }
+  function openAt(runId: string, destination: Destination) {
+    if (runId !== current.run_id) return cycle?.jump(runId, destination)
+    select(destination.node)
+    show(destination.view, destination.focus)
+  }
 
   // Advance through stored records only. Compress idle gaps without imposing a
   // new timer on each incoming packet while reviewing a long-running task.
@@ -369,17 +401,22 @@ function RunView({ run, latest, followLatest, freeze, canStart, cycle }: {
   }, [cursor, distance, hasNext, nextIsLast, playing, speed])
   return <>
     <div className="nmViews" role="group" aria-label="运行视图">
-      {(Object.keys(views) as View[]).filter(key => !cycle || cycle.browser || key !== 'browser').map(key => <button type="button" key={key}
+      {(Object.keys(views) as View[]).filter(key => !cycle || browser || key !== 'browser').map(key => <button type="button" key={key}
         aria-pressed={view === key} onClick={() => show(key)}>
         {views[key]}{counts[key] > 0 && <span>{counts[key]}</span>}
       </button>)}
     </div>
     {view === 'output' && <NodeView events={visible} count={cursor} replay={playback}
       selected={selected} show={show} />}
-    {view === 'graph' && <DependencyGraph events={visible} replay={playback} onSelect={openNode} />}
+    {view === 'graph' && (cycle
+      ? <TestFlow cycle={cycle.data} events={cycle.events} cursor={current.seq} replay={playback}
+        choice={stage} choose={choose} browser={(id, focus) => openAt(id, { view: 'browser', focus })}
+        output={(rows, id) => <GraphLog events={rows} id={id} replay={playback || rows[0].run_id !== current.run_id}
+          open={destination => openAt(rows[0].run_id, destination)} />} />
+      : <DependencyGraph events={visible} replay={playback} onSelect={openNode} />)}
     {(view === 'cases' || view === 'scripts') && <CaseArtifacts events={visible} mode={view}
       onMode={show} replay={playback} onSelect={openNode} />}
-    {cycle?.browser && view === 'browser' && <CycleBrowser key={playback ? 'replay' : 'live'}
+    {browser && view === 'browser' && <CycleBrowser key={playback ? 'replay' : 'live'}
       events={visible} runId={current.run_id} replay={playback} focus={focus} onSelect={openNode} />}
     {!cycle && view === 'browser' && <BrowserPreview events={visible} replay={playback}
       canStart={canStart && latest && !playback} onSelect={openNode} />}
@@ -413,19 +450,29 @@ function RunView({ run, latest, followLatest, freeze, canStart, cycle }: {
   </>
 }
 
-export function NodeMonitor({ events, currentTurn, connection, onClose, canStart, cycleRuns, cycleBrowser }: Props) {
+export function NodeMonitor({ events, currentTurn, connection, onClose, canStart, cycleData, cycleBrowser, initialView }: Props) {
   const dialog = useRef<HTMLDialogElement>(null)
   const runs = useMemo(() => runsOf(events), [events])
+  const cycleRuns = cycleData?.runs
   const [selection, pick] = useState<string>()
+  const [destination, aim] = useState<Destination>()
+  const [waitingStage, choose] = useState<StageChoice>()
   // Evidence may be in a later page of the event stream. Never substitute an
   // earlier build's image while the explicitly requested run is still loading.
   const target = selection === undefined ? cycleBrowser?.target : undefined
   const picked = selection ?? (target ? runs.find(r => r.events[0].run_id === target.runId)?.key : '')
   // A new build resets playback but keeps the operator's graph or artifact tab.
-  const [cycleView, setCycleView] = useState<View>(cycleBrowser?.initial ? 'browser' : 'output')
+  const [cycleView, setCycleView] = useState<View>(cycleBrowser?.initial ? 'browser' : initialView ?? 'graph')
   // The first events of an automatic regression can arrive before the cycle summary refresh.
   const latest = cycleRuns ? runs.at(-1) : runs.findLast(r => r.events[0].turn_id === currentTurn)
   const selected = picked === '' ? latest : runs.find(r => r.key === picked)
+  function jump(id: string, next: Destination) {
+    const other = runs.find(r => r.events[0].run_id === id)
+    if (!other) return
+    aim(next)
+    pick(other.key)
+    setCycleView(next.view)
+  }
   function label(run: Run) {
     const info = cycleRuns?.find(item => item.id === run.events[0].run_id)
     if (info) return '第 ' + run.turn + ' 次 · ' + runLabels[info.kind] + ' · ' + info.build
@@ -443,7 +490,7 @@ export function NodeMonitor({ events, currentTurn, connection, onClose, canStart
       <h2>节点实时输出</h2>
       <small role="status">{connection}</small>
       <select aria-label={cycleRuns ? '选择构建和运行记录' : '选择对话轮次和运行记录'}
-        value={picked ?? ''} onChange={e => pick(e.target.value)}>
+        value={picked ?? ''} onChange={e => { aim(undefined); pick(e.target.value) }}>
         <option value="">{cycleRuns ? '跟随最新' + (latest ? ' · ' + label(latest) : '') : '当前轮 · 跟随最新运行'}</option>
         {[...runs].reverse().map(r => <option value={r.key} key={r.key}>
           {label(r)} · {clock(r.events[0].created_at)}
@@ -452,9 +499,13 @@ export function NodeMonitor({ events, currentTurn, connection, onClose, canStart
       <button type="button" onClick={onClose} aria-label="关闭节点实时输出"><i aria-hidden="true">close</i>关闭</button>
     </div>
     {selected ? <RunView key={selected.key} run={selected} canStart={canStart}
-      cycle={cycleRuns && { view: cycleView, show: setCycleView, browser: !!cycleBrowser, target }}
+      cycle={cycleData && { view: cycleView, show: setCycleView, browser: !!cycleBrowser,
+        data: cycleData, events, jump, node: destination?.node, target: target ?? destination?.focus,
+        initialStage: selection === undefined && selected === runs[0] ? waitingStage : undefined }}
       latest={selected === latest && !picked}
-      freeze={() => pick(selected.key)} followLatest={() => pick('')} />
+      freeze={() => pick(selected.key)} followLatest={() => { aim(undefined); pick('') }} />
+      : cycleData && cycleView === 'graph' ? <TestFlow cycle={cycleData} events={[]} replay={false}
+        choose={choose} choice={waitingStage} cursor={0} browser={() => {}} output={() => null} />
       : cycleRuns ? <div className="nmEmpty">等待本周期的运行记录</div>
       : <div className="nmEmpty">当前轮暂无节点记录。{runs.length ? '可以切换查看以往运行。' : '历史任务可能只保留了执行步骤。'}</div>}
   </dialog>, document.body)

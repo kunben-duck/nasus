@@ -83,7 +83,8 @@ def _manual_event(db, cycle, action):
     else:
         node_id, role, label = new_id(), "controller", "调度操作"
     text = cycle["history"][-1]["text"]
-    cycle_execution.event(db, cycle, node_id, role, label, "activity.started", "已收到人工操作")
+    decision = {"action": action} if role == "gate" else None
+    cycle_execution.event(db, cycle, node_id, role, label, "activity.started", "已收到人工操作", decision)
     if action == "sign":
         cycle_execution.event(db, cycle, node_id, role, label, "release.signed", text)
     if action in ("file", "assign", "fixed"):
@@ -216,7 +217,7 @@ class CycleService:
             cycle.update(status="running", _active=True, stale_reason=store.stale(db, cycle))
             run["started_at"] = run["started_at"] or store.now()
             cycle_execution.event(db, cycle, run["id"], "controller", "nasus", "activity.started",
-                                  "开始执行 · " + run["build"])
+                                  "开始执行 · " + run["build"], {"run_kind": run["kind"]})
             store.save(db, cycle)
         try:
             if delegate_store.preparing(cycle):

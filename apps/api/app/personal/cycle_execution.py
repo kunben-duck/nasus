@@ -18,9 +18,16 @@ def event(db, cycle, node, role, label, kind, text="", payload=None):
                         detail=node_output.safe_json(payload) if payload else "")
 
 
-def _start(db, cycle, node, requires, text):
-    source = {"id": node[0], "source": "playwright"} if node[1] == "browser" else None
-    event(db, cycle, *node, "activity.started", text, source)
+def _start(db, cycle, node, requires, text, *, target=None):
+    # Capture the checkpoint before the next transition. During replay the
+    # current cycle summary may already describe a later attempt or build.
+    detail = {"id": node[0], "source": "playwright"} if node[1] == "browser" else {}
+    stage = (cycle.get("delegation") or {}).get("stage")
+    if stage and stage != "execution":
+        detail["stage"] = stage
+        if target:
+            detail["target"] = target
+    event(db, cycle, *node, "activity.started", text, detail)
     if requires:
         event(db, cycle, *node, "activity.dependencies", f"关联 {len(requires)} 项前置活动",
               {"requires": requires})

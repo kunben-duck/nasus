@@ -9,7 +9,7 @@ import { latestActivities } from './delegation'
 const NodeMonitor = lazy(() => import('./NodeMonitor').then(module => ({ default: module.NodeMonitor })))
 
 type Props = { cycle: Cycle; target?: BrowserTarget }
-type Mode = 'browser' | 'output'
+type Mode = 'graph' | 'browser' | 'output'
 const labels: Record<string, string> = {
   'activity.completed': '已完成', 'activity.started': '进行中', 'activity.failed': '失败',
   'activity.unknown': '待核实', 'activity.blocked': '已阻塞', 'activity.waiting': '等待中',
@@ -61,7 +61,7 @@ function CycleWatch({ cycle, mode, target, onClose }: Props & { mode?: Mode; onC
   }
   if (!mode) return <CycleBrowser key={latest} compact events={events} runId={latest} connection={connection} />
   return <Suspense fallback={<small>正在打开周期节点记录…</small>}>
-    <NodeMonitor events={events} currentTurn={latest} cycleRuns={cycle.runs}
+    <NodeMonitor events={events} currentTurn={latest} cycleData={cycle} initialView={mode}
       cycleBrowser={supportsBrowser(cycle) ? { initial: mode === 'browser', target } : undefined}
       connection={connection} canStart={false} onClose={onClose} />
   </Suspense>
@@ -79,6 +79,7 @@ export function CycleOutput({ cycle, target }: Props) {
     <div className="taskAction">
       <span>{latest ? runLabels[latest.kind] + ' · ' + latest.build + ' · 共 ' + cycle.runs.length + ' 次运行'
         : '等待首个运行节点'}</span>
+      <button type="button" aria-haspopup="dialog" onClick={() => open('graph')}>查看全流程图</button>
       {browser && <button type="button" aria-haspopup="dialog" onClick={() => open('browser')}>查看浏览器</button>}
       <button type="button" aria-haspopup="dialog" onClick={() => open('output')}>
         {active ? '查看实时输出' : '查看节点回放'}

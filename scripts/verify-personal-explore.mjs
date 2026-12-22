@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 const requirement = '查询上海的配送范围，页面显示“可配送”。'
+const project = '配送范围自主探索'
 
 function site() {
   const fixture = { version: 1, visits: [], queries: [] }
@@ -160,7 +161,6 @@ async function checkRun(api, path, fixture, verifyFrame) {
 }
 
 async function initial(api, fixture, importRequirement, verifyFrame) {
-  const project = '配送范围自主探索'
   const { id } = await api('projects', { name: project })
   const base = 'projects/' + id + '/cycles'
   const command = await importRequirement(api, base, project, fixture.origin + '/', requirement)
@@ -200,19 +200,26 @@ async function regression(api, fixture, { path, detail }, verifyFrame, sign, han
     'P7 preserved source evidence, corrected test case and review history through regression and signoff')
 }
 
-export async function verifyExplore({ launch, handoff, importRequirement, verifyFrame, sign }) {
+export async function verifyExplore({ launch, handoff, importRequirement, verifyFrame, verifyPortal, sign }) {
   const fixture = site()
   const home = mkdtempSync(join(tmpdir(), 'nasus UI 验收-'))
+  async function finish(api, port, record) {
+    await regression(api, fixture, record, verifyFrame, sign, handoff)
+    await verifyPortal(port, project, record.detail.id)
+    assert.deepEqual(fixture.visits, [], 'Inspecting the workflow must not rerun the business actions')
+    console.log('Passed', process.platform, handoff ? 'executable' : 'source',
+      'cycle graph: stage dependencies, node output and separate initial and regression browser paths')
+  }
   try {
     fixture.server.listen(0, '127.0.0.1')
     await once(fixture.server, 'listening')
     fixture.origin = 'http://127.0.0.1:' + fixture.server.address().port
-    const task = await launch(home, true, async api => {
+    const task = await launch(home, true, async (api, port) => {
       const record = await initial(api, fixture, importRequirement, verifyFrame)
-      if (!handoff) await regression(api, fixture, record, verifyFrame, sign, handoff)
+      if (!handoff) await finish(api, port, record)
       return record
     })
-    if (handoff) await launch(home, false, api => regression(api, fixture, task, verifyFrame, sign, handoff))
+    if (handoff) await launch(home, false, (api, port) => finish(api, port, task))
   } finally {
     fixture.server.close()
     fixture.server.closeAllConnections()

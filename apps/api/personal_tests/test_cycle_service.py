@@ -184,6 +184,10 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(report["passed"], 2)
         rows = self.client.get(self.events).json()
         frames = [row for row in rows if row["kind"] == "browser.frame"]
+        browsers = [row for row in rows if row["role"] == "browser" and row["kind"] == "activity.started"]
+        self.assertEqual(len(browsers), 2)
+        for row in browsers:
+            self.assertEqual(json.loads(row["detail"]), {"id": row["activity_id"], "source": "playwright"})
         self.assertEqual(len(frames), 8)
         self.assertEqual(len({r["activity_id"] for r in frames}), 2)
         self.assertEqual(len({r["run_id"] for r in frames}), 2)
@@ -246,6 +250,13 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.client.get(self.url.replace(self.pid, "another")).status_code, 409)
         rows = self.client.get(self.events).json()
         self.assertEqual(len({r["run_id"] for r in rows}), 4)
+        starts = [r for r in rows if r["kind"] == "activity.started"]
+        self.assertEqual([(r["run_id"], json.loads(r["detail"])) for r in starts if r["activity_id"] == r["run_id"]],
+                         [(item["id"], {"run_kind": item["kind"]}) for item in completed["runs"]])
+        self.assertEqual([(r["activity_id"], json.loads(r["detail"])) for r in starts
+                          if r["role"] == "gate" and r["detail"]],
+                         [(last["gate_id"], {"action": "return"}), (run["gate_id"], {"action": "sign"})])
+        self.assertEqual([r["run_id"] for r in rows if r["kind"] == "release.signed"], [run["id"]])
         self.assertTrue({"execution.step", "issue.updated", "report.created", "release.signed"} <= {r["kind"] for r in rows})
         self.assertFalse(self.worker.run_next())
 
@@ -257,6 +268,9 @@ class ServiceTests(unittest.TestCase):
         self.act("retry")
         retry = self.run_once("blocked")
         self.assertFalse(retry["runs"][-1]["results"])
+        roots = [r for r in self.client.get(self.events).json()
+                 if r["kind"] == "activity.started" and r["activity_id"] == r["run_id"]]
+        self.assertEqual([json.loads(r["detail"]) for r in roots], [{"run_kind": "initial"}, {"run_kind": "retry"}])
         self.assertEqual(self.qa.calls.count(("GET", "/drift")), 1)
 
     def test_unverified_and_unapproved_defects(self):

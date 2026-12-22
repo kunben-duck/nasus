@@ -1,0 +1,76 @@
+.epPath {
+  --epWait: light-dark(#935400,#edc381);
+  min-width:0; container-type:inline-size; font-size:13px; overflow-wrap:anywhere;
+}
+.epControls,.epRoute,.epCaption,.epLinks { display:flex; align-items:center; flex-wrap:wrap; gap:6px 10px }
+.epControls { padding:10px 14px; background:var(--raised); border-bottom:1px solid var(--line) }
+@media (min-height:640px) {
+  .epControls { position:sticky; top:0; z-index:1 }
+  .epPoint { scroll-margin-top:96px }
+}
+.epControls select {
+  flex:1 1 180px; min-width:0; max-width:100%; cursor:pointer; padding:6px 8px; text-overflow:ellipsis;
+  background:var(--raised); border-radius:8px; border:1px solid var(--line);
+}
+.nodeMonitor .epPath button { padding:4px 7px; font-size:13px; color:var(--blue); border-radius:6px }
+.epRoute { gap:6px 0; padding:12px 14px 2px }
+.nodeMonitor .epRoute button {
+  position:relative; background:var(--selected); max-width:100%; white-space:normal; text-align:left;
+}
+.nodeMonitor .epRoute button:is([data-phase=recover],[data-phase=replan]) { color:var(--epWait); background:var(--fill) }
+.nodeMonitor .epRoute button[data-phase=stop] { color:var(--warn); background:var(--nmWarnBg) }
+.nodeMonitor .epRoute button:hover { box-shadow:inset 0 0 0 1px currentColor }
+.nodeMonitor .epRoute button + button { margin-left:22px; max-width:calc(100% - 22px) }
+.epRoute button + button::before {
+  content:'→'; position:absolute; right:100%; width:22px; text-align:center; color:var(--muted); pointer-events:none;
+}
+.epFlow { margin:0; padding:12px 14px; list-style:none }
+.epPoint { --epAccent:var(--blue); position:relative; padding:0 0 12px 23px; outline:none }
+.epPoint[data-result=passed] { --epAccent:var(--nmGreen) }
+.epPoint:is([data-result=adjust],[data-result=unverified]) { --epAccent:var(--epWait) }
+.epPoint:is([data-result=stop],[data-result=failed]) { --epAccent:var(--warn) }
+.epPoint:not(:last-child)::before {
+  content:''; position:absolute; top:18px; bottom:-16px; left:6px; border-left:2px solid var(--line);
+}
+.epPoint::after {
+  content:''; position:absolute; top:12px; left:2px; width:6px; height:6px; border-radius:50%;
+  border:2px solid var(--epAccent); background:var(--raised);
+}
+.epStep { display:block; padding:6px 0; color:var(--muted); font-weight:600; font-variant-numeric:tabular-nums }
+.epPoint:has(.epStep)::after { background:var(--epAccent) }
+.epCard {
+  display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:4px 12px;
+  border:1px solid var(--line); border-radius:10px; background:var(--raised); padding:8px 11px;
+}
+.epPoint:focus-within .epCard { border-color:var(--epAccent); box-shadow:0 0 0 2px var(--selected) }
+.epPoint[data-result=adjust] .epCard { margin-left:18px; border-left:3px solid var(--epAccent) }
+.epPoint[data-result=adjust] .epCard::before {
+  content:''; position:absolute; left:12px; width:26px; top:16px; border-top:1px dashed var(--epAccent);
+}
+.epPoint:has(.epStep)[data-result=adjust] .epCard::before { display:none }
+.epCaption { gap:4px 9px }
+.epCaption strong,.epCaption b { color:var(--epAccent); font-weight:600 }
+.epNote { grid-column:1; color:var(--muted) }
+.epLinks { grid-column:2; grid-row:1 / span 2; gap:2px; justify-content:flex-end }
+.epLinks small { font-variant-numeric:tabular-nums; font-size:12px; margin-right:5px }
+@container (max-width:650px) {
+  .epCard { grid-template-columns:minmax(0,1fr) }
+  .epLinks { grid-column:1; grid-row:auto }
+  .epLinks small { margin-right:auto }
+}
+@container (max-width:420px) {
+  .epControls { gap:4px; padding:7px 9px }
+  @media (min-height:640px) {
+  .epControls { position:sticky; top:0; z-index:1 }
+  .epPoint { scroll-margin-top:96px }
+}
+.epControls select { flex-basis:100% }
+  .epControls small { margin-right:auto; font-size:12px }
+  .epRoute { padding:8px 9px 0 }
+  .epFlow { padding:8px 9px }
+  .epPoint { padding:0 0 8px 17px }
+  .epPoint[data-result=adjust] .epCard { margin-left:10px }
+  .epPoint[data-result=adjust] .epCard::before { width:12px }
+  .epCard { padding:6px 8px }
+  .nodeMonitor .epLinks button { padding:3px 4px }
+}

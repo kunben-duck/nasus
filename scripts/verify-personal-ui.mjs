@@ -258,6 +258,12 @@ async function launch(home, fixture, verify) {
   }
 }
 
+async function verifyPortal(port, ...route) {
+  const check = spawn(python, ['-m', 'scripts.verify_personal_portal', port, ...route],
+    { stdio: 'inherit', windowsHide: true })
+  assert.equal((await once(check, 'exit'))[0], 0, 'Personal portal browser check failed')
+}
+
 const home = mkdtempSync(join(tmpdir(), 'nasus UI 验收-'))
 const isolated = mkdtempSync(join(tmpdir(), 'nasus UI 验收-'))
 try {
@@ -267,8 +273,7 @@ try {
   await launch(home, false, async (api, port) => {
     await verifyOriginal(api, url)
     if (withExplore) {
-      const check = spawn(python, ['-m', 'scripts.verify_personal_portal', port], { stdio: 'inherit', windowsHide: true })
-      assert.equal((await once(check, 'exit'))[0], 0, 'Browser failed to load the personal portal')
+      await verifyPortal(port)
       console.log('Passed', process.platform, mode, 'P6 personal UI startup and browser exploration controls')
     }
   })
@@ -282,7 +287,7 @@ try {
   }
   if (withLogin) await verifyLogin({ launch, handoff, page, importRequirement, verifyGate, sign, explore: withExplore })
   if (withExplore) {
-    const checks = { launch, handoff, importRequirement, verifyFrame, sign }
+    const checks = { launch, handoff, importRequirement, verifyFrame, verifyPortal, sign }
     await verifyExplore(checks)
     await verifyWorkflow(checks)
   }

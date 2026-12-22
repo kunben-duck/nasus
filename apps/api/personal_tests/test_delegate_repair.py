@@ -73,9 +73,18 @@ class RevisionTests(unittest.TestCase):
         f.visit.assert_called_once()
         with f.ws.transaction() as db:
             log = cycle_events.events(db, f.id, limit=1000)
-        fixes = [e for e in log if "自主纠错" in e["label"] and e["kind"] == "activity.started"]
+        starts = [e for e in log if e["kind"] == "activity.started"]
+        stages = [json.loads(e["detail"]) for e in starts if e["role"] in ("analyst", "generator", "reviewer")]
+        self.assertEqual([entry["stage"] for entry in stages], [
+            "analysis", "analysis", "semantic", "planning", "generation", "generation", "generation",
+            "review", "review", "review", "planning", "generation", "review", "review", "admission", "admission",
+        ])
+        self.assertTrue(all(not e["detail"] for e in starts if e["role"] in ("executor", "triage", "report", "gate")))
+        fixes = [e for e in starts if "自主纠错" in e["label"]]
         dependencies = [json.loads(e["detail"])["requires"] for e in log if e["kind"] == "activity.dependencies"]
-        self.assertEqual(len(fixes), 2)
+        self.assertEqual([json.loads(e["detail"]) for e in fixes], [
+            {"stage": "generation", "target": "generation"}, {"stage": "review", "target": "planning"},
+        ])
         for fix in fixes:
             self.assertTrue(any(fix["activity_id"] in refs for refs in dependencies))
         self.assertNotIn("temporary-key", str(log))
