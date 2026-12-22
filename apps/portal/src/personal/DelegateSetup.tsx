@@ -144,7 +144,8 @@ function DelegateForm({ projectId, project, initialId, designs, models, config, 
           : analyst && generator
           ? <p>分析 · {analyst.name} · 用例生成 · {generator.name}</p>
           : <p className="csWarn">请先在模型设置中添加并启用支持 JSON 输出的模型。</p>}
-        <p>将向所选外部模型发送需求、补充说明和相关已确认用例{include_code && '，含项目代码分析摘要'}。多次模型调用可能计费。</p>
+        <p>将向所选外部模型发送需求、补充说明和相关已确认用例{include_code && '，含项目代码分析摘要'}。</p>
+        <p>nasus 会按需复核验收条件与原文的语义一致性，测试准备阶段最多自动修正两轮。复核和修正可能产生额外模型费用。模型调用超时或结果未知时不会自动重发。</p>
         {data.visual_assist && <p>本次任务及其回归已允许模型根据控件布局辅助选路。</p>}
         <p>nasus 将自动纳入复核通过的用例（最多 50 条），使用隔离浏览器或按需求中明确的接口执行测试，并在本机保存证据与截图。最终准出由你签署。</p>
         {data.login !== 'off' && <p>{authenticated

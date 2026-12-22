@@ -13,6 +13,10 @@ _STATES = {"pending": "待确认提单", "open": "待处理", "working": "处理
 _STATUS = {"passed": "通过", "failed": "失败", "unverified": "未验证"}
 _RUNS = {"initial": "初测", "regression": "回归", "retry": "重试", "supplement": "补测"}
 _ACTIVE = {"open", "working", "reopened"}
+_TRACE_INVALID = "验收条件、原文证据或用例关联未通过核对，不能准出"
+_VERIFIED = {"exact": "原文一致", "normalized": "排版规范化后匹配", "semantic": "语义复核通过"}
+_STAGES = {"analysis": "需求分析", "semantic": "语义复核", "planning": "测试设计",
+           "generation": "用例生成", "review": "质量复核", "admission": "执行计划核验"}
 
 
 def _result(case, result):
@@ -68,6 +72,41 @@ def _explored(case, row):
     return bool(expected) and observed == expected
 
 
+def _valid_trace(cycle):
+    """Recheck the frozen source and its links at triage and signoff, without calling a model."""
+    from . import delegate_checks, delegate_evidence
+
+    d, cases = cycle["delegation"], cycle["cases"]
+    if "acceptance" not in d:
+        # Legacy snapshots had neither evidence records nor per-case references.
+        return not any("criterion_ids" in case for case in cases)
+    try:
+        items = d["acceptance"]
+        if not isinstance(items, list) or not items or [item["description"] for item in items] != d["criteria"]:
+            return False
+        # Recompute links on temporary rows. This rechecks every character range
+        # against the frozen brief and answers, without repairing the snapshot.
+        rows = [{"source": case["basis"]} for case in cases]
+        delegate_checks.check_plan_coverage(cycle, rows)
+        for index, item in enumerate(items, 1):
+            mode, spans = item["verification"], item["evidence"]
+            if item["id"] != f"AC-{index:03d}" or not item["description"].strip():
+                return False
+            if mode == "semantic":
+                if item.get("verdict") != "supported":
+                    return False
+            elif len(spans) != 1:
+                return False
+            elif mode == "exact" and item["description"] != spans[0]["text"]:
+                return False
+            elif mode == "normalized" and not delegate_evidence.normalized_match(item["description"], spans[0]["text"]):
+                return False
+        return all(row["criterion_ids"] and row["criterion_ids"] == case["criterion_ids"]
+                   for row, case in zip(rows, cases, strict=True))
+    except (Conflict, AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
 def _evaluate(cycle, run):
     # Iterate the authorized scope, not the available results. Duplicates,
     # unknown cases and missing evidence must never inflate the pass rate.
@@ -82,6 +121,8 @@ def _evaluate(cycle, run):
                        or not delegation["review"] or not delegation["criteria"]
                        or delegation["reused"] + delegation["generated"] != len(current)):
         blockers.append("全程测试尚未完成需求覆盖与用例复核")
+    if delegation and not _valid_trace(cycle):
+        blockers.append(_TRACE_INVALID)
     if any(cycle_ui.browser_case(c) for c in cases.values()) and not cycle.get("browser_authorized"):
         blockers.append("缺少浏览器操作授权")
     if counts != Counter(current):
@@ -285,7 +326,27 @@ def _routes(assessed):
     return lines
 
 
-def _delegated_scope(cycle):
+def _acceptance_trace(cycle):
+    items = cycle["delegation"].get("acceptance")
+    if not items:
+        return []
+    lines = ["", "### 验收条件与原文证据", "", "| 编号 | 验收条件 | 核验方式 | 关联用例 |",
+             "| --- | --- | --- | --- |"]
+    for item in items:
+        numbers = [case["number"] for case in cycle["cases"] if item["id"] in case["criterion_ids"]]
+        mode = _VERIFIED[item["verification"]]
+        if item["verification"] == "semantic" and item.get("reason"):
+            mode += " · " + item["reason"]
+        lines.append(_row(item["id"], item["description"], mode, "、".join(numbers)))
+    lines.extend(["", "原文位置按需求正文和依次追加的补充说明计算，各段用换行连接。字符从 0 起计，结束位置不计入。",
+                  "", "| 编号 | 片段 | 开始 | 结束 | 原文 |", "| --- | --- | --- | --- | --- |"])
+    for item in items:
+        for index, span in enumerate(item["evidence"], 1):
+            lines.append(_row(item["id"], index, span["start"], span["end"], span["text"]))
+    return lines
+
+
+def _delegated_scope(cycle, trace_valid):
     d = cycle["delegation"]
     lines = ["", "## 需求分析与用例复核", "",
              f"- 需求 {_md(d['design_id'])} · v{d['design_revision']} · 补充 {len(d['answers'])} 次",
@@ -294,12 +355,20 @@ def _delegated_scope(cycle):
     if d["code_summary"]:
         lines.append("- 代码影响 " + _md(d["code_summary"]))
     lines.extend("- 风险 " + _md(item) for item in d["risks"])
-    lines.extend(["", "| 用例 | 纳入方式 | 原文依据 |", "| --- | --- | --- |"])
+    if trace_valid:
+        lines.extend(_acceptance_trace(cycle))
+    if d.get("repairs"):
+        lines.extend(["", "### 自主纠错记录", "", "| 轮次 | 发现问题 | 重新执行 | 原因 |",
+                      "| --- | --- | --- | --- |"])
+        for repair in d["repairs"][-2:]:
+            lines.append(_row(repair["round"], _STAGES.get(repair["stage"], "测试准备"),
+                              _STAGES.get(repair["target"], "测试准备"), repair["reason"]))
+    lines.extend(["", "### 用例纳入依据", "", "| 用例 | 纳入方式 | 原文依据 |", "| --- | --- | --- |"])
     for case in cycle["cases"]:
         origin = "复用" if case["reused"] else "自动生成"
         if prior := case.get("based_on"):
             origin = f"基于 {prior['case_id']} v{prior['revision']} 另建"
-        lines.append(_row(case["number"], origin, case["basis"]))
+        lines.append(_row(case["number"], origin, case.get("basis", "无原文依据")))
     return lines
 
 
@@ -339,7 +408,7 @@ def make_report(cycle, run):
     if run.get("reason"):
         lines.extend(["", "本轮原因 " + _md(run["reason"])])
     if cycle.get("delegation"):
-        lines.extend(_delegated_scope(cycle))
+        lines.extend(_delegated_scope(cycle, _TRACE_INVALID not in blockers))
     if cycle.get("explore"):
         lines.extend(_routes(assessed))
     lines.extend(["", *_evidence(assessed, run.get("priority", [])), "", "## 本地缺陷", "",

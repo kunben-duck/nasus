@@ -1,11 +1,40 @@
 import { useState } from 'react'
 import type { Action, Cycle } from './cycles'
-import { position, stages } from './delegation'
+import { evidenceLocator, position, repairLabel, stages, type Delegation } from './delegation'
 import './delegation.css'
 
 type Controls = {
   cycle: Cycle; disabled: boolean
   send: (body: Omit<Action, 'revision'>) => Promise<boolean>
+}
+
+const verification = {
+  exact: '原文一致', normalized: '格式归一后匹配', semantic: '语义一致', pending: '待语义复核',
+}
+
+function Criteria({ data, cases }: { data: Delegation; cases: Cycle['cases'] }) {
+  if (!data.acceptance?.length) return data.criteria.length > 0 && <section>
+    <h3>验收条件 · {data.criteria.length}</h3>
+    <ul>{data.criteria.map((text, i) => <li key={i}>{text}</li>)}</ul>
+  </section>
+  const locate = evidenceLocator(data)
+  return <section aria-label="验收条件与原文证据">
+    <h3>验收条件与原文证据 · {data.acceptance.length}</h3>
+    {data.acceptance.map(item => {
+      const links = cases.filter(c => c.criterion_ids?.includes(item.id)).map(c => c.number)
+      return <details key={item.id} className="dgCriterion">
+        <summary>
+          <strong>{item.id}</strong> {item.description}
+          <small>{verification[item.verification]} · {item.evidence.length} 段原文</small>
+        </summary>
+        {item.evidence.map((span, index) => <blockquote key={index}>
+          <small>{locate(span)}</small>
+          <p>{span.text}</p>
+        </blockquote>)}
+        {links.length > 0 && <p className="cyHint">关联用例 · {links.join('、')}</p>}
+      </details>
+    })}
+  </section>
 }
 
 export function DelegateProgress({ cycle, ...controls }: Controls) {
@@ -21,14 +50,15 @@ export function DelegateProgress({ cycle, ...controls }: Controls) {
         </li>)}
     </ol>
     <details className="dgAssessment">
-      <summary>需求分析与测试设计 · v{data.design_revision} · {data.criteria.length} 项验收条件 · {data.risks.length} 项风险</summary>
+      <summary>需求分析与测试设计 · v{data.design_revision} · {data.acceptance?.length || data.criteria.length} 项验收条件 · {data.risks.length} 项风险</summary>
       <div className="dgBody">
         <details><summary>需求原文与补充说明</summary>
           <p>{data.requirement}</p>
           {data.answers.map((answer, i) => <p key={i}>补充 {i + 1} · {answer}</p>)}
         </details>
         {data.summary && <p>{data.summary}</p>}
-        {([['验收条件', data.criteria], ['风险', data.risks], ['测试点', data.points]] as const)
+        <Criteria data={data} cases={cycle.cases} />
+        {([['风险', data.risks], ['测试点', data.points]] as const)
           .map(([name, values]) => values.length > 0 && <section key={name}><h3>{name} · {values.length}</h3>
             <ul>{values.map((text, i) => <li key={i}>{text}</li>)}</ul></section>)}
         <p>参考历史用例 {data.history_count} 条 · 复用 {data.reused} 条 · 生成 {data.generated} 条</p>
@@ -36,6 +66,15 @@ export function DelegateProgress({ cycle, ...controls }: Controls) {
         {data.review && <p>交叉复核 · {data.review}</p>}
       </div>
     </details>
+    {!!data.repairs?.length && <details className="dgAssessment">
+      <summary>自动修正记录 · {data.repairs.length} 轮</summary>
+      <ol className="dgBody dgRepairs">
+        {data.repairs.map((row, i) => <li key={i}>
+          <strong>第 {row.round} 轮 · {repairLabel(row)}</strong>
+          <p>{row.reason}</p>
+        </li>)}
+      </ol>
+    </details>}
     {needsInput && <Decision key={cycle.revision} cycle={cycle} {...controls} />}
   </section>
 }
@@ -52,8 +91,8 @@ function Decision({ cycle, disabled, send }: Controls) {
       <label>补充说明<textarea rows={3} maxLength={1000} value={answer}
         placeholder="请补充具体业务规则、测试数据或预期结果" onChange={e => reply(e.target.value)} /></label>
     </>}
-    <p>{clarify ? '说明将发送给已选模型。' : '如上次调用结果未知，重试可能重复计费。'}
-      继续后将按原授权自动执行，模型调用可能计费。{cycle.allow_writes && '本次任务允许写入或删除数据。'}</p>
+    {data.unknown === true && <p className="cyWarn">上次模型调用结果未知，重试可能重复计费。请先核对调用记录。</p>}
+    <p>{clarify && '说明将发送给已选模型。'}继续后将按原授权自动执行，模型调用可能计费。{cycle.allow_writes && '本次任务允许写入或删除数据。'}</p>
     <button type="button" className="primary" disabled={clarify && !answer.trim()}
       onClick={() => void send(clarify ? { action: 'clarify', note: answer.trim() } : { action: 'retry' })}>
       {clarify ? '提交并继续' : '授权重试测试准备'}

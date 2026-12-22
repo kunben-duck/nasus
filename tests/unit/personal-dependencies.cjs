@@ -15,6 +15,38 @@ async function renderer(t) {
   return server
 }
 
+test('delegated acceptance separates summaries and evidence and distinguishes billing uncertainty', async t => {
+  const server = await renderer(t)
+  const { DelegateProgress } = await server.ssrLoadModule('/src/personal/DelegateProgress.tsx')
+  function render(fields) {
+    const delegation = {
+      stage: 'semantic', design_revision: 2, criteria: ['查询订单状态'], risks: [], points: [],
+      questions: [], requirement: '订单 A01', answers: ['已发货'], ...fields,
+    }
+    const cycle = { delegation, status: 'blocked', cases: [
+      { number: 'C-9', criterion_ids: ['AC-001'] }, { number: 'C-8', criterion_ids: ['AC-002'] },
+    ] }
+    return renderToStaticMarkup(createElement(DelegateProgress, { cycle }))
+  }
+  const legacy = render({})
+  assert.match(legacy, /查询订单状态/)
+  assert.doesNotMatch(legacy, /语义一致|重复计费/)
+  assert.match(render({ unknown: true }), /重试可能重复计费/)
+  assert.match(render({ questions: ['请确认订单号'] }), /提交并继续/)
+  const verified = render({
+    unknown: false,
+    acceptance: [{ id: 'AC-001', description: '订单 A01 已发货', verification: 'semantic', evidence: [
+      { text: '订单 A01', start: 0, end: 6 }, { text: '已发货', start: 7, end: 10 },
+    ] }],
+    repairs: [{ stage: 'review', target: 'generation', round: 1, reason: '补全预期' }],
+  })
+  assert.match(verified, /AC-001.*订单 A01 已发货.*语义一致 · 2 段原文/)
+  assert.match(verified, /需求原文 · 第 1–6 字.*补充 1 · 第 1–3 字/)
+  assert.match(verified, /关联用例 · C-9/)
+  assert.match(verified, /第 1 轮 · 用例复核 → 返回用例生成.*补全预期/)
+  assert.doesNotMatch(verified, /重复计费|C-8|查询订单状态/)
+})
+
 test('dependency view shows actual concurrency, prerequisites and only the replay prefix', async t => {
   const server = await renderer(t)
   const { DependencyGraph } = await server.ssrLoadModule('/src/personal/DependencyGraph.tsx')

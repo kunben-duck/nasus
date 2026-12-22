@@ -32,7 +32,7 @@ def _validate_input(text):
 
 
 def _initial():
-    return dict(stage="analysis", summary="", risks=[], criteria=[], questions=[], points=[],
+    return dict(stage="analysis", summary="", risks=[], criteria=[], acceptance=[], unknown=False, questions=[], points=[],
                 review="", history_count=0, code_summary="", reused=0, generated=0, issue="")
 
 
@@ -48,7 +48,8 @@ def start(db, cycle, command):
     if not all(models):
         raise Conflict("请先在模型设置中配置分析和用例生成模型，可共用启用模型。")
     cycle.update(browser_authorized=True, _model=models[0], _generator=models[1], _work={},
-                 delegation=dict(_initial(), design_id=command.design_id, design_revision=command.design_revision,
+                 delegation=dict(_initial(), repairs=[], repair_calls=0,
+                                 design_id=command.design_id, design_revision=command.design_revision,
                                  requirement=text, answers=[], include_code=command.include_code))
     cycle["title"] = command.title.strip() or "全程测试 · " + " ".join(text.split())[:70]
     if command.remember:
@@ -92,6 +93,7 @@ def continue_design(cycle, command):
         note = "已补充需求，将重新评估并复核覆盖"
     elif command.action == "retry" and not d["questions"]:
         d["issue"] = ""
+        d["unknown"] = False
         note = "已确认重试，从未完成的设计节点继续"
     else:
         raise Conflict("请核对待答问题或从未完成的节点重试。")
@@ -101,7 +103,7 @@ def continue_design(cycle, command):
 
 def block(db, cycle, message, *, questions=(), unknown=False):
     d = cycle["delegation"]
-    d.update(issue=message, questions=list(questions))
+    d.update(issue=message, questions=list(questions), unknown=unknown)
     cycle.update(status="stale" if cycle["stale_reason"] else "blocked", _active=False)
     rid = cycle["runs"][-1]["id"]
     kind = "activity.unknown" if unknown else "activity.blocked"

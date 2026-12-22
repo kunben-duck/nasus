@@ -37,7 +37,7 @@ export type Step = HttpStep | UIStep
 export type CaseRef = Pick<Candidate, 'case_id' | 'revision' | 'design_revision'>
 export type Binding = CaseRef & { steps: Step[] }
 type TestCase = Candidate & Binding & {
-  reused?: boolean; basis?: string
+  reused?: boolean; basis?: string; criterion_ids?: string[]
   auto_ui?: boolean; plan_error?: string; plan_source?: '' | 'local' | 'model' | 'goal' | 'workflow' | 'unresolved'
 }
 

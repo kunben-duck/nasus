@@ -23,34 +23,49 @@ def respond(url, key, body, *, on_delta=None):
     workflow = f"{submit}，页面显示“待审批”；{approve}，页面显示“已通过”。"
     if user == {"test": True}:
         result = {"ok": True}
+    elif "验收语义一致性" in system and user.get("requirement") == goal:
+        if [c["id"] for c in user["acceptance"]] != ["AC-001"]:
+            raise AssertionError("The reviewer must receive the pending criterion")
+        result = dict(checks=[dict(id="AC-001", verdict="supported", reason="条件与原文一致")])
     elif "需求质量评估" in system and user["requirement"] == ui + "\n" + api:
         result = dict(summary="可验证", risks=[], questions=[], criteria=[ui, api])
     elif "需求质量评估" in system and user["requirement"] == goal:
-        result = dict(summary="有业务预期", risks=[], questions=[], criteria=[goal])
+        result = dict(summary="有业务预期", risks=[], questions=[], criteria=[
+            dict(description="上海配送范围查询后应显示“可配送”", sourceEvidence=["查询上海的配送范围，", "页面显示“可配送”。"])])
     elif "需求质量评估" in system and user["requirement"] == workflow:
         result = dict(summary="有中间状态和最终预期", risks=[], questions=[], criteria=[workflow])
     elif "revisable_ids" in user and user["requirement"] == workflow:
         result = dict(questions=[], points=[dict(title="工单提交与审批", source=workflow)], reuse=[], revisions=[])
     elif "revisable_ids" in user and user["requirement"] == goal:
-        result = dict(questions=[], points=[dict(title="配送范围查询", source=goal)], reuse=[], revisions=[])
+        repair = user["context"].get("repair") or {}
+        title = "上海配送范围查询" if repair.get("stage") == "review" else "配送范围查询"
+        result = dict(questions=[], points=[dict(title=title, source=goal)], reuse=[], revisions=[])
     elif "revisable_ids" in user:
         result = dict(questions=[], points=[dict(title="配送查询", source=ui), dict(title="配送接口", source=api)],
                       reuse=[], revisions=[])
+    elif "points" in user and user["points"][0]["source"] == goal:
+        # Deliberately invent a result once. Only a corrected batch or a new
+        # design following explicit review feedback may restore the literal.
+        title = user["points"][0]["title"]
+        repair = user["context"].get("repair") or {}
+        corrected = title == "上海配送范围查询" or repair.get("stage") == "generation"
+        case = dict(title=title, precondition="", steps=[
+            dict(action="查询上海的配送范围", expected="页面显示“可配送”" if corrected else "页面显示“当日达”")])
+        result = dict(items=[dict(number=1, cases=[case])])
     elif "points" in user:
         cases = {
             # The model knows neither the menu nor the tab that exposes the second action.
             workflow: dict(title="工单提交与审批", precondition="", steps=[
                 dict(action=submit, expected="页面显示“待审批”"),
                 dict(action=approve, expected="页面显示“已通过”")]),
-            # Supply neither navigation instructions nor the names of controls.
-            goal: dict(title="配送范围查询", precondition="", steps=[
-                dict(action="查询上海的配送范围", expected="页面显示“可配送”")]),
             ui: dict(title="配送查询", precondition="", steps=[
                 dict(action="在城市输入框输入“上海”，点击“查询”按钮", expected="页面显示“可配送”")]),
             api: dict(title="配送接口", precondition="", steps=[
                 dict(action="GET /availability", expected="HTTP 200，available = true")]),
         }
         result = dict(items=[dict(number=p["number"], cases=[cases[p["source"]]]) for p in user["points"]])
+    elif "用例质量复核" in system and user["requirement"] == goal and user["cases"][0]["point"] == "配送范围查询":
+        result = dict(summary="测试点标题缺少业务范围", issues=["请在测试点标题中注明上海，保留原查询及完整预期。"])
     elif "用例质量复核" in system:
         result = dict(summary="覆盖完整", issues=[])
     else:

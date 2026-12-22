@@ -457,6 +457,7 @@ function Results({ cycle, run, focus, inspect }: {
           <small>{run.priority.includes(row.case_id) ? '优先回归 · ' : ''}{row.duration_ms} ms</small>
         </summary>
         <p>{row.summary}</p>
+        {!!item?.criterion_ids?.length && <p className="cyHint">关联验收条件 · {item.criterion_ids.join('、')}</p>}
         <RecordedPath result={row} replay={(step, record) => inspect({
           runId: run.id, caseId: row.case_id, activityId: run.activities?.[row.case_id], step, record,
         })} />
@@ -507,6 +508,7 @@ function Plan({ cycle }: { cycle: Cycle }) {
         ? item.plan_error ? '未生成计划' : '待生成计划'
         : item.steps.length + ' 个' + (item.steps[0]?.method === 'UI' ? '浏览器' : '接口') + '步骤'}</small></summary>
       <h3>需求与测试点</h3>
+      {!!item.criterion_ids?.length && <p>关联验收条件 · {item.criterion_ids.join('、')}</p>}
       {item.basis && <p>本次需求依据 · {item.basis}</p>}
       <p>{item.requirement}</p><p>{item.point}</p>
       {item.content.precondition && <p>前置条件 · {item.content.precondition}</p>}

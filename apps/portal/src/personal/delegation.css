@@ -20,6 +20,14 @@
 .dgBody { margin-top:8px; padding:12px 14px; border-radius:12px; background:var(--raised); max-height:46dvh; overflow:auto }
 .dgBody details { border:0; padding:0; margin:0 }
 .dgBody h3 { margin-top:8px; font-size:13px }
+.dgBody .dgCriterion { border-top:1px solid var(--line); padding:8px 0; overflow-wrap:anywhere }
+.dgCriterion summary { color:var(--ink); line-height:1.65 }
+.dgCriterion strong { color:var(--blue); font-variant-numeric:tabular-nums }
+.dgCriterion summary small { display:block; margin-left:15px }
+.dgCriterion blockquote { margin:8px 0 4px 15px; padding:6px 12px; border-left:3px solid var(--blue); background:var(--panel) }
+.dgRepairs { list-style:none; overflow-wrap:anywhere }
+.dgRepairs li + li { border-top:1px solid var(--line); padding-top:8px; margin-top:8px }
+.dgRepairs p { color:var(--muted) }
 .dgBody ul,.dgNeed ol { padding-left:20px; margin:6px 0 }
 .dgNeed { background:var(--cyAlert); padding:15px; border-radius:12px; font-size:13px; margin-top:12px }
 .dgNeed textarea { background:var(--raised); color:var(--ink); padding:10px; border-radius:9px }

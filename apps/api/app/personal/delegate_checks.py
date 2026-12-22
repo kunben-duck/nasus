@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import re
 
-from . import case_quality, cycle_goal, cycle_planning, cycle_ui, cycle_workflow, delegate_http, delegate_store
+from . import (case_quality, cycle_goal, cycle_planning, cycle_ui, cycle_workflow,
+               delegate_binding, delegate_http, delegate_store)
 from .design import Case
 from .storage import Conflict
 
@@ -41,6 +42,19 @@ def coverage(criteria, rows):
             remaining = remaining.replace(source, "")
         if not fragment or re.sub(r"[\s，。；、,.；;]+|并且|以及|且", "", remaining):
             raise NeedsInput(f"第 {i} 条验收条件缺少对应的测试点，请补充具体操作与预期。")
+
+
+def check_plan_coverage(cycle, rows):
+    """Verify plan and draft coverage independently, including reused and revised cases."""
+    data = cycle["delegation"]
+    if "acceptance" not in data:
+        return coverage(data["criteria"], rows)
+    if not 1 <= len(rows) <= 50:
+        raise NeedsInput("请将需求拆分为每次 1 至 50 条可独立验证的用例。")
+    try:
+        delegate_binding.bind(data["acceptance"], delegate_store.requirement(cycle), rows)
+    except ValueError as exc:
+        raise NeedsInput(str(exc)) from None
 
 
 def _positive(source, text):
@@ -148,7 +162,8 @@ def compile_case(ws, cycle, row, notify):
             if stages:
                 notify(f"已核对 {len(content['steps'])} 个业务阶段的原始操作、写入授权和逐步预期。每个阶段核验后再继续。")
                 return dict(auto_ui=True, steps=stages, plan_source="workflow")
-            steps = cycle_goal.plan(content, source, requirement, cycle["entry_path"])
+            goal, brief = delegate_binding.query_text(row, requirement)
+            steps = cycle_goal.plan(content, goal, brief, cycle["entry_path"])
         except ValueError as exc:
             raise NeedsInput(str(exc)[:200]) from None
         if steps:
@@ -165,7 +180,7 @@ def compile_case(ws, cycle, row, notify):
 
 
 def validate_batch(cycle, rows):
-    coverage(cycle["delegation"]["criteria"], rows)
+    check_plan_coverage(cycle, rows)
     try:
         if cycle.get("explore"):
             cycle_workflow.check_scope(delegate_store.requirement(cycle), rows)

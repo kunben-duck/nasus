@@ -56,7 +56,7 @@ export async function monitor(api, path) {
   const runId = cycle.runs.at(-1).id
   const stream = await api('cycles/' + cycle.id + '/output/stream')
   const current = []
-  let live = false, buffer = ''
+  let live = false, liveRepair = false, buffer = ''
   for await (const chunk of stream) {
     const lines = (buffer + chunk).split('\n')
     buffer = lines.pop()
@@ -65,10 +65,42 @@ export async function monitor(api, path) {
       const event = JSON.parse(line.slice(6))
       if (event.run_id !== runId) continue
       current.push(event)
+      if (!liveRepair && event.label.includes('自主纠错')) liveRepair = (await api(path)).status === 'running'
       if (!live && event.kind === 'browser.explore') live = (await api(path)).status === 'running'
     }
   }
-  return { current, live }
+  return { current, live, liveRepair }
+}
+
+function verifyAcceptance(detail, events, liveRepair) {
+  const { acceptance, repairs } = detail.delegation
+  assert.equal(acceptance.length, 1)
+  const [criterion] = acceptance
+  assert.equal(criterion.id, 'AC-001')
+  assert.equal(criterion.description, '上海配送范围查询后应显示“可配送”')
+  assert.equal(criterion.verification, 'semantic')
+  assert.deepEqual(criterion.evidence.map(e => e.text), ['查询上海的配送范围，', '页面显示“可配送”。'])
+  for (const { start, end, text } of criterion.evidence) assert.equal(requirement.slice(start, end), text)
+  assert.deepEqual(repairs.map(r => [r.round, r.stage, r.target]), [
+    [1, 'generation', 'generation'], [2, 'review', 'planning'],
+  ])
+  assert.deepEqual(detail.cases[0].criterion_ids, [criterion.id])
+  assert.equal(detail.cases[0].content.title, '上海配送范围查询')
+  assert.equal(detail.cases[0].content.steps[0].expected, '页面显示“可配送”')
+  const started = events.filter(e => e.kind === 'activity.started')
+  const fixes = started.filter(e => e.label.includes('自主纠错'))
+  if (detail.runs.at(-1).kind === 'regression') {
+    assert.equal(fixes.length, 0, 'Regression must use the verified cases without another preparation')
+    return
+  }
+  assert.ok(liveRepair, 'Correction was not observable while the cycle was running')
+  assert.equal(fixes.length, 2)
+  assert.equal(started.filter(e => e.label === '验收语义一致性复核').length, 1)
+  assert.equal(started.filter(e => e.label === '独立用例质量与覆盖复核').length, 2)
+  for (const fix of fixes) {
+    assert.ok(events.some(e => e.activity_id === fix.activity_id && e.kind === 'activity.completed'))
+    assert.ok(events.some(e => e.kind === 'activity.dependencies' && JSON.parse(e.detail).requires.includes(fix.activity_id)))
+  }
 }
 
 // Only consider the activity that produced the result. A paused login may
@@ -90,7 +122,7 @@ export function verifyExplorationNodes(run, events) {
 
 async function checkRun(api, path, fixture, verifyFrame) {
   const first = fixture.version === 1
-  const { current, live } = await monitor(api, path)
+  const { current, live, liveRepair } = await monitor(api, path)
   const detail = await api(path)
   const run = detail.runs.at(-1)
   const actions = current.filter(e => e.kind === 'browser.explore').map(e => JSON.parse(e.detail))
@@ -100,6 +132,7 @@ async function checkRun(api, path, fixture, verifyFrame) {
   assert.equal(detail.signature, null)
   assert.equal(detail.cases.length, 1)
   assert.equal(detail.cases[0].plan_source, 'goal')
+  verifyAcceptance(detail, current, liveRepair)
   assert.equal(run.report.eligible, !first)
   assert.equal(run.report.failed, first ? 1 : 0)
   assert.equal(run.report.passed, first ? 0 : 1)
@@ -143,6 +176,7 @@ async function initial(api, fixture, importRequirement, verifyFrame) {
   await api(path + '/actions', { action: 'sign', revision: detail.revision, name: '测试签署人',
     note: '缺陷尚未关闭', report_id: detail.runs[0].report.id }, 409)
   console.log('Passed', process.platform, 'P6 source: goal-only input, dead-end recovery, live route, assertion and defect')
+  console.log('Passed', process.platform, 'P7 source: multi-part evidence, semantic review and two corrections over live SSE')
   return { path, detail }
 }
 
@@ -156,10 +190,14 @@ async function regression(api, fixture, { path, detail }, verifyFrame, sign, han
   assert.equal(fresh.runs.length, 2)
   assert.equal(fresh.runs[1].kind, 'regression')
   assert.deepEqual(fresh.cases[0].steps, detail.cases[0].steps, 'Regression changed the approved business goal')
+  assert.deepEqual(fresh.delegation.acceptance, detail.delegation.acceptance)
+  assert.deepEqual(fresh.delegation.repairs, detail.delegation.repairs)
   assert.equal(fresh.issues[0].id, detail.issues[0].id)
   await sign(api, path, fresh, 'P6')
   console.log('Passed', process.platform, handoff ? 'executable' : 'source',
     'P6 changed navigation, input-to-select adaptation, frozen goal, issue closure and human gate')
+  console.log('Passed', process.platform, handoff ? 'executable' : 'source',
+    'P7 preserved source evidence, corrected test case and review history through regression and signoff')
 }
 
 export async function verifyExplore({ launch, handoff, importRequirement, verifyFrame, sign }) {

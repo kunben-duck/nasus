@@ -97,6 +97,10 @@ class ModelError(Exception):
         super().__init__(message)
 
 
+class DraftError(ModelError):
+    """A completed reply failed a local content check. Never a transport failure."""
+
+
 @dataclass(frozen=True)
 class Reply:
     content: str

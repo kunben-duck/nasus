@@ -4,10 +4,18 @@ import { blankTarget, buildOptions, startAddress, type Target } from './cycleCon
 import { loginBinding, type LoginChoice } from './cycleLogin.ts'
 import type { OutputEvent } from './nodeOutput'
 
+type EvidenceSpan = { text: string; start: number; end: number }
+export type Acceptance = {
+  id: string; description: string; evidence: EvidenceSpan[]
+  verification: 'exact' | 'normalized' | 'semantic' | 'pending'
+}
+type Repair = { round: number; stage: string; target: string; reason: string }
+
 export type Delegation = {
   design_id: string; design_revision: number; requirement: string
-  stage: 'analysis' | 'planning' | 'generation' | 'review' | 'admission' | 'execution'
+  stage: 'analysis' | 'semantic' | 'planning' | 'generation' | 'review' | 'admission' | 'execution'
   summary: string; risks: string[]; criteria: string[]; questions: string[]; answers: string[]
+  acceptance?: Acceptance[]; repairs?: Repair[]; unknown?: boolean
   points: string[]; review: string; history_count: number; code_summary: string
   reused: number; generated: number; issue: string; include_code: boolean
 }
@@ -70,13 +78,46 @@ export const stages = ['需求评估', '测试设计', '用例复核', '测试�
 
 export function position(stage: Delegation['stage'], status: CycleStatus, resume?: CycleStatus | '') {
   if (status === 'waiting_login' && resume) status = resume
-  if (stage === 'analysis') return 0
+  if (stage === 'analysis' || stage === 'semantic') return 0
   if (stage === 'planning' || stage === 'generation') return 1
   if (stage === 'review' || stage === 'admission') return 2
   if (status === 'released') return 6
   if (status === 'awaiting_signoff') return 5
   if (status === 'waiting_fix' || status === 'awaiting_issue' || status === 'returned') return 4
   return 3
+}
+
+const stageLabels = new Map([
+  ['analysis', '需求评估'], ['semantic', '语义复核'], ['planning', '测试点设计'],
+  ['generation', '用例生成'], ['review', '用例复核'], ['admission', '执行计划核验'],
+])
+
+export function repairLabel(repair: Repair) {
+  const from = stageLabels.get(repair.stage) ?? '测试准备'
+  const to = stageLabels.get(repair.target) ?? '测试准备'
+  return from === to ? '重新进行' + to : from + ' → 返回' + to
+}
+
+// Backend offsets refer to Unicode code points in the frozen requirement and
+// its newline-delimited answers. Count astral characters once, as Python does.
+export function evidenceLocator(data: Pick<Delegation, 'requirement' | 'answers'>) {
+  const chars: string[] = []
+  const parts = [data.requirement, ...data.answers].map((text, index) => {
+    if (index) chars.push('\n')
+    const start = chars.length
+    chars.push(...text)
+    return { start, end: chars.length, label: index ? '补充 ' + index : '需求原文' }
+  })
+  return ({ start, end, text }: EvidenceSpan) => {
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start >= end ||
+        end > chars.length || chars.slice(start, end).join('') !== text) return '原文位置待核对'
+    const first = parts.find(part => part.start <= start && start < part.end)
+    const last = parts.find(part => part.start < end && end <= part.end)
+    if (!first || !last) return '原文位置待核对'
+    const a = start - first.start + 1, b = end - last.start
+    if (first !== last) return first.label + '第 ' + a + ' 字至' + last.label + '第 ' + b + ' 字'
+    return first.label + ' · 第 ' + a + (a === b ? '' : '–' + b) + ' 字'
+  }
 }
 
 export function latestActivities(events: OutputEvent[], runId: string) {

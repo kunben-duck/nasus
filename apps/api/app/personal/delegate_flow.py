@@ -1,11 +1,11 @@
-"""P5 design nodes and the atomic handoff to the existing cycle executor."""
+"""Evidence-backed preparation, bounded corrections and atomic execution handoff."""
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 
 from . import (agent_service, cycle_execution as execution, cycle_store as store,
-               delegate_checks as checks, delegate_model as model, delegate_scope as scope,
-               delegate_store as state, node_output, provider)
+               delegate_binding, delegate_checks as checks, delegate_model as model, delegate_scope as scope,
+               delegate_store as state, delegate_repair as repair, node_output, provider)
 from .storage import Conflict, new_id
 
 
@@ -15,6 +15,7 @@ class Node:
         self.service = service
         self.cycle = cycle
         self.ref = (new_id(), role, title)
+        cycle.setdefault("_attempt_nodes", []).append(self.ref)
         with service.ws.transaction(write=True) as db:
             execution._start(db, cycle, self.ref, cycle["_work"].get("requires", []), title)
 
@@ -22,7 +23,7 @@ class Node:
         with self.service.ws.transaction(write=True) as db:
             execution.event(db, self.cycle, *self.ref, kind, text)
 
-    def call(self, function, *args, generator=False):
+    def call(self, function, *args, generator=False, **options):
         ref = self.cycle["_generator" if generator else "_model"]
         with self.service.ws.transaction() as db:
             config = agent_service.load_model(db, ref)
@@ -37,8 +38,11 @@ class Node:
         recorder.protect(key)
         with recorder.bind():
             try:
-                return function(config, key, *args, explore=bool(self.cycle.get("explore")))
+                return function(config, key, *args, explore=bool(self.cycle.get("explore")),
+                                repair=self.cycle["_work"].get("repair"), **options)
             except provider.ModelError as exc:
+                if isinstance(exc, provider.DraftError) and not exc.unknown:
+                    raise provider.DraftError(recorder.safe(str(exc))[:300]) from None
                 raise provider.ModelError(recorder.safe(str(exc))[:300], unknown=exc.unknown) from None
 
     def done(self, text):
@@ -54,17 +58,52 @@ def _analysis(service, cycle, d, work, brief):
         with service.ws.transaction() as db:
             evidence = scope.context(db, cycle["project_id"], brief, d["include_code"])
         context.output(f"找到 {len(evidence['history'])} 条相关已确认用例。" + evidence["code_summary"])
-        return evidence
+        return evidence, context.done("已核对项目内可用依据")
 
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="nasus-coverage") as pool:
         history = pool.submit(collect)
-        assessment = quality.call(model.quality, brief)
-        evidence = history.result()
+        assessment = quality.call(model.quality, brief, linked=True)
+        evidence, context_id = history.result()
+    if work.get("required_evidence") and not assessment["questions"]:
+        try:
+            delegate_binding.retain(brief, assessment["acceptance"], work["required_evidence"])
+        except ValueError as exc:
+            raise provider.DraftError(str(exc)) from None
     d.update(**assessment, history_count=len(evidence["history"]), code_summary=evidence["code_summary"])
+    pending = sum(item["verification"] == "pending" for item in d["acceptance"])
+    quality.output(f"已定位 {len(d['acceptance'])} 项验收条件的原文证据，其中 {pending} 项需独立语义复核。")
     work.update(context=evidence, quality=assessment,
-                requires=[quality.done(assessment["summary"]), context.done("已核对项目内可用依据")])
+                requires=[quality.done(assessment["summary"]), context_id])
     if not d["questions"]:
+        d["stage"] = "semantic" if pending else "planning"
+
+
+def _semantic(service, cycle, d, work, brief):
+    reviewer = Node(service, cycle, "reviewer", "验收语义一致性复核")
+    pending = [a for a in d["acceptance"] if a["verification"] == "pending"]
+    batch = pending[:8]
+    reviewer.output("逐项核对原文证据、否定条件和输入输出 · " + "、".join(a["id"] for a in batch))
+    verdicts = reviewer.call(model.semantic, brief, batch)
+    questions, problems = [], []
+    for item in batch:
+        key = item["id"]
+        result = verdicts[key]
+        reason = result["reason"][:300]
+        if result["verdict"] == "clarify":
+            questions.append(key + " " + reason)
+        elif result["verdict"] == "unsupported":
+            problems.append(key + " " + reason)
+        else:
+            item.update(verification="semantic", verdict="supported", reason=reason)
+            reviewer.output(key + " · 原文证据支持该验收条件")
+    if questions:
+        d["questions"] = questions
+    elif problems:
+        raise repair.Revise("analysis", "验收条件与证据不一致，请重新提取。" + "；".join(problems))
+    elif len(pending) == len(batch):
         d["stage"] = "planning"
+    work["quality"]["acceptance"] = d["acceptance"]
+    work["requires"] = [reviewer.done("需核对业务规则" if questions else f"已复核 {len(batch)} 项验收条件")]
 
 
 def _planning(service, cycle, d, work, brief):
@@ -78,6 +117,11 @@ def _planning(service, cycle, d, work, brief):
     d["reused"], d["generated"] = len(plan["reuse"]), len(plan["revisions"])
     if d["points"]:
         planner.output("、".join(d["points"])[:1500])
+    if not d["questions"]:
+        try:
+            checks.check_plan_coverage(cycle, [*rows, *[dict(source=p["source"]) for p in plan["points"]]])
+        except checks.NeedsInput as exc:
+            raise repair.Revise("planning", str(exc)) from None
     work.update(rows=rows, points=plan["points"], cursor=0,
                 requires=[planner.done(f"规划 {len(d['points'])} 个测试点 · 复用 {d['reused']} 条")])
     if not d["questions"]:
@@ -107,7 +151,10 @@ def _generation(service, cycle, d, work, brief):
 
 def _review(service, cycle, d, work, brief):
     rows = work["rows"]
-    checks.validate_batch(cycle, rows)
+    try:
+        checks.validate_batch(cycle, rows)
+    except checks.NeedsInput as exc:
+        raise repair.Revise("planning", str(exc)) from None
     reviewer = Node(service, cycle, "reviewer", "独立用例质量与覆盖复核")
     validator = Node(service, cycle, "analyst", "操作依据与授权核对")
 
@@ -120,9 +167,21 @@ def _review(service, cycle, d, work, brief):
 
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="nasus-evidence") as pool:
         validation = pool.submit(local)
-        report = reviewer.call(model.review, brief, rows)
-        prior = validation.result()
-    d.update(review=report["summary"], questions=report["issues"])
+        report = reviewer.call(model.review, brief, rows, acceptance=d.get("acceptance"))
+        try:
+            prior = validation.result()
+        except checks.NeedsInput as exc:
+            raise repair.Revise("planning", str(exc)) from None
+    d.update(review=report["summary"], questions=report.get("questions", []))
+    if report.get("missingEvidence") and not d["questions"]:
+        gaps = report["missingEvidence"]
+        if any(brief.count(quote) != 1 for quote in gaps):
+            raise provider.DraftError("复核提出的遗漏内容无法唯一定位，请逐字引用完整的原文。")
+        locations = [(brief.index(quote), brief.index(quote) + len(quote)) for quote in gaps]
+        ranges = "、".join(f"第 {start+1} 至 {end} 字" for start, end in locations)
+        raise repair.Revise("analysis", f"验收条件遗漏原文 {ranges}。请保留已有覆盖并补全。", locations)
+    if report["issues"] and not d["questions"]:
+        raise repair.Revise("planning", "；".join(report["issues"]))
     work.update(requires=[prior, reviewer.done(d["review"])], plans=[])
     if not d["questions"]:
         d["stage"] = "admission"
@@ -138,7 +197,7 @@ def _compile(service, cycle, d, work, brief):
     work.setdefault("compiled", []).append(node.done(f"{label} · {len(plan['steps'])} 步 · " + row["point"]))
 
 
-_HANDLERS = {"analysis": _analysis, "planning": _planning, "generation": _generation,
+_HANDLERS = {"analysis": _analysis, "semantic": _semantic, "planning": _planning, "generation": _generation,
              "review": _review, "admission": _compile}
 
 
@@ -156,6 +215,8 @@ def _publish(db, cycle):
         if case["content"] != row["content"]:
             raise Conflict("纳入内容已变化，请重新核对。")
         case.update(plan, basis=row["source"], reused=bool(row.get("case_id")))
+        if row.get("criterion_ids"):
+            case["criterion_ids"] = row["criterion_ids"]
         if row.get("based_on"):
             case["based_on"] = row["based_on"]
         payload = dict(**case["content"], id=case["case_id"], number=case["number"], point=row["point"],
@@ -189,9 +250,22 @@ def _tick(service, snapshot):
             return cycle
         # Persist the request boundary before any model I/O. An unclean restart
         # must not silently resubmit an in-flight, potentially billable request.
+        repair.reserve(d, work)
         work["in_flight"] = True
         store.save(db, cycle, bump=False)
-    _HANDLERS[d["stage"]](service, cycle, d, work, state.requirement(cycle))
+    stage = d["stage"]
+    try:
+        _HANDLERS[stage](service, cycle, d, work, state.requirement(cycle))
+    except (repair.Revise, provider.DraftError) as exc:
+        if isinstance(exc, provider.ModelError) and exc.unknown:
+            raise
+        target = exc.target if isinstance(exc, repair.Revise) else stage
+        with service.ws.transaction(write=True) as db:
+            # Rewind from the last durable checkpoint. Discard partially written
+            # model drafts, never a user's concurrent pause or newer revision.
+            current = execution._current(db, cycle)
+            return repair.schedule(db, current, cycle.get("_attempt_nodes", []), target, str(exc),
+                                   getattr(exc, "locations", ()))
     with service.ws.transaction(write=True) as db:
         current = execution._current(db, cycle)
         work["in_flight"] = False

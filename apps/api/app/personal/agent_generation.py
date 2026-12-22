@@ -9,13 +9,20 @@ from . import agent_model, node_output, planning
 from .case_quality import checks, group_readback, normalized as _normalized, quoted as _quoted, scenario as _scenario
 from .case_quality import joint_outcome_missing, outcome_hint
 from .design import SYSTEM, Case, Contract, Text
-from .provider import ModelConfig, ModelError
+from .provider import DraftError, ModelConfig, ModelError
 
 _EVIDENCE = (
     "只把用户明确给出的结果作为预期。历史、问题中的示例、代码和变更报告只供比对，"
     "不是需求，不用它们补全缺失的结果、角色、阈值、提示文案或异常规则。"
     "比对全部 history，包括未绑定、导入和未确认的用例。按前置条件、输入与操作判断场景，"
     "不能仅比较标题或编号。已确认不代表已执行。"
+)
+_PLAN_SOURCE = "source 必须逐字摘录 requirement 或 answer 中包含条件和预期的连续原文，不拼接、不改写。"
+_ACCEPTANCE_SOURCE = (
+    "仅本轮全程测试可用 context.quality.acceptance 中已核验的编号作为 source，例如 AC-001。"
+    "编号会还原成原文，不使用 description 作为依据。相邻多段共同描述一个场景时优先用编号。"
+    "跨段有其他内容或涉及不同场景时，为各独立场景分别逐字引用含操作和预期的完整连续原文。"
+    "覆盖每项条件的每段 evidence，不能拼接操作、忽略限制或新增原文以外的数据与预期。"
 )
 _PLAN = (
     '返回 {"questions":["需要澄清的问题"],"points":[{"title":"新增测试点","source":"用户原文"}],'
@@ -24,7 +31,7 @@ _PLAN = (
     '"content":{"title":"用例标题","precondition":"前置条件",'
     '"steps":[{"action":"操作","expected":"预期"}]}}]}。四个数组都必须有，无内容返回 []。'
     "明确部分立即规划；仅针对预期缺失或有歧义的部分提问，最多 5 问，不阻塞其他独立场景。"
-    "source 必须逐字摘录 requirement 或 answer 中包含条件和预期的连续原文，不拼接、不改写。"
+    + _PLAN_SOURCE +
     "同一场景只选择一个历史版本，优先已确认用例。预期一致则 reuse；同场景已确认的预期"
     "与新需求冲突时必须对原 case_id 输出 revisions 草稿，不可复用旧预期或另建同场景测试点。"
     "只有未确认历史且预期冲突时提请用户核对，不可修订未确认版本。"
@@ -113,9 +120,9 @@ def _request(config, key, meter, instruction, inputs, schema):
     except ValidationError as exc:
         if any(e["loc"][:1] == ("revisions",) and e["loc"][-1] == "content"
                for e in exc.errors(include_input=False)):
-            raise ModelError("模型的修订建议缺少完整用例内容，未修改历史版本。请重试生成。") from None
+            raise DraftError("模型的修订建议缺少完整用例内容，未修改历史版本。请重试生成。") from None
         fields = "questions、points、reuse、revisions" if schema is _Plan else "items、number、cases"
-        raise ModelError(f"生成模型回复不符合 JSON 格式，请检查 {fields} 及用例步骤、预期。") from None
+        raise DraftError(f"生成模型回复不符合 JSON 格式，请检查 {fields} 及用例步骤、预期。") from None
 
 
 def _history(rows):
@@ -132,45 +139,53 @@ def _history(rows):
 def _unique(values, label):
     keys = [_normalized(value) for value in values]
     if len(keys) != len(set(keys)):
-        raise ModelError(f"生成模型返回了重复的{label}，请合并相同场景。")
+        raise DraftError(f"生成模型返回了重复的{label}，请合并相同场景。")
 
 
 def _check_expectations(case, source, previous=None):
     problems = checks(case.model_dump())
     if problems:
-        raise ModelError(problems[0] + "，请明确预期后重新生成。")
+        raise DraftError(problems[0] + "，请明确预期后重新生成。")
     changed = False
     for i, step in enumerate(case.steps):
         if previous and step.expected == previous.steps[i].expected:
             continue
         changed = True
         if not _quoted(step.expected, source):
-            raise ModelError("用例预期缺少对应的用户原文依据，请明确预期后再生成。")
+            raise DraftError("用例预期缺少对应的用户原文依据，请明确预期后再生成。")
     if not changed:
-        raise ModelError("修订草稿未改变原用例预期，请复用历史用例。")
+        raise DraftError("修订草稿未改变原用例预期，请复用历史用例。")
     if joint_outcome_missing(source, case.model_dump()["steps"]):
-        raise ModelError("用例预期遗漏并列结果，请核对拒绝后的状态或不变条件。")
+        raise DraftError("用例预期遗漏并列结果，请核对拒绝后的状态或不变条件。")
 
 
 def plan(config: ModelConfig, key: str, meter, *, requirement: str, answer: str, question: str,
-         history: list, context: dict, execution_guide: str = "") -> dict:
+         history: list, context: dict, execution_guide: str = "", acceptance: list | None = None) -> dict:
     """Plan only the current question on follow-up; never apply a historical edit."""
     cases, records = _history(history)
     inputs = {"requirement": requirement, "question": question, "answer": answer,
               "history": records, "revisable_ids": [cid for cid, case in cases.items() if case.confirmed],
               "context": context}
-    result = _request(config, key, meter, _PLAN + (_FOLLOW_UP if question or answer else "") + execution_guide,
+    guide = _PLAN.replace(_PLAN_SOURCE, _ACCEPTANCE_SOURCE) if acceptance else _PLAN
+    result = _request(config, key, meter, guide + (_FOLLOW_UP if question or answer else "") + execution_guide,
                       inputs, _Plan)
     if not (result.questions or result.points or result.reuse or result.revisions):
-        raise ModelError("生成模型未提供测试点、澄清问题或历史用例处理建议。")
+        raise DraftError("生成模型未提供测试点、澄清问题或历史用例处理建议。")
     _unique(result.questions, "问题")
     _unique((p.title for p in result.points), "测试点")
-    for item in [*result.points, *result.revisions, *(r for r in result.reuse if r.source)]:
+    items = [*result.points, *result.revisions, *(r for r in result.reuse if r.source)]
+    if acceptance:
+        from . import delegate_binding
+        try:
+            delegate_binding.resolve_references(acceptance, requirement, items)
+        except ValueError as exc:
+            raise DraftError(str(exc)) from None
+    for item in items:
         if not _quoted(item.source, requirement) and not _quoted(item.source, answer):
-            raise ModelError("测试点或修订依据必须逐字摘录需求或澄清回答原文，不能引用问题、历史或报告。")
+            raise DraftError("测试点或修订依据必须逐字摘录需求或澄清回答原文，不能引用问题、历史或报告。")
     revised_sources = {item.source for item in result.revisions}
     if any(point.source in revised_sources for point in result.points):
-        raise ModelError("同一原文依据同时用于新增和修订，请分别明确各场景的范围。")
+        raise DraftError("同一原文依据同时用于新增和修订，请分别明确各场景的范围。")
     decided = set()
     for item in [*result.reuse, *result.revisions]:
         if item.case_id not in cases:
@@ -178,13 +193,13 @@ def plan(config: ModelConfig, key: str, meter, *, requirement: str, answer: str,
         record = cases[item.case_id]
         scenario = _scenario(record.content)
         if scenario in decided:
-            raise ModelError("同一历史场景不能重复复用或修订。")
+            raise DraftError("同一历史场景不能重复复用或修订。")
         decided.add(scenario)
         if isinstance(item, _Revision):
             if not record.confirmed:
                 raise ModelError("只能对已确认的历史用例提出修订，请先核对未确认版本。")
             if _scenario(item.content) != scenario:
-                raise ModelError("修订草稿改变了原用例的前置条件或操作，请核对是否为同一场景。")
+                raise DraftError("修订草稿改变了原用例的前置条件或操作，请核对是否为同一场景。")
             _check_expectations(item.content, item.source, record.content)
     return result.model_dump(exclude_none=True)
 
@@ -208,18 +223,18 @@ def generate(config: ModelConfig, key: str, meter, *, points: list, context: dic
     batch = _request(config, key, meter, planning.BATCH + _BATCH + execution_guide, inputs, planning.Batch)
     numbered = {item.number: item.cases for item in batch.items}
     if len(numbered) != len(batch.items) or set(numbered) != set(range(1, len(selected) + 1)):
-        raise ModelError("生成模型必须为本批每个测试点返回一组用例，编号不能缺失、重复或越界。")
+        raise DraftError("生成模型必须为本批每个测试点返回一组用例，编号不能缺失、重复或越界。")
     titles = {_normalized(row.content.title) for row in cases.values()}
     scenarios = {_scenario(row.content) for row in cases.values()}
     groups = []
     for number, point in enumerate(selected, 1):
         group = [group_readback(case) for case in numbered[number]]
         if len(group) > 3:
-            raise ModelError("每个测试点只允许生成 1 到 3 条用例。")
+            raise DraftError("每个测试点只允许生成 1 到 3 条用例。")
         for case in group:
             title, scenario = _normalized(case.title), _scenario(case)
             if title in titles or scenario in scenarios:
-                raise ModelError("用例标题或场景与历史或本批重复。同场景请复用，预期冲突请修订原用例。")
+                raise DraftError("用例标题或场景与历史或本批重复。同场景请复用，预期冲突请修订原用例。")
             _check_expectations(case, point.source)
             titles.add(title)
             scenarios.add(scenario)

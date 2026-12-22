@@ -1,7 +1,7 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const {
-  fromDefaults, changeAddress, requestFor, position, latestActivities, stages,
+  fromDefaults, changeAddress, requestFor, position, latestActivities, stages, evidenceLocator,
 } = require('../../apps/portal/src/personal/delegation.ts')
 const { supportsBrowser } = require('../../apps/portal/src/personal/cycles.ts')
 
@@ -57,7 +57,7 @@ test('changing the target drops write permission and requires a new build probe'
 
 test('workflow retains the blocked stage and reserves completion for an actual release', () => {
   for (const [stage, status, label] of [
-    ['analysis', 'blocked', '需求评估'], ['planning', 'paused', '测试设计'],
+    ['analysis', 'blocked', '需求评估'], ['semantic', 'running', '需求评估'], ['planning', 'paused', '测试设计'],
     ['generation', 'running', '测试设计'], ['review', 'blocked', '用例复核'],
     ['admission', 'running', '用例复核'], ['execution', 'running', '测试执行'],
     ['execution', 'waiting_fix', '缺陷与报告'], ['execution', 'returned', '缺陷与报告'],
@@ -65,6 +65,17 @@ test('workflow retains the blocked stage and reserves completion for an actual r
   ]) assert.equal(stages[position(stage, status)], label)
   assert.equal(position('execution', 'released'), stages.length)
   assert(position('execution', 'stale') < stages.length)
+})
+
+test('acceptance citations refer to the exact code points of the frozen source and each clarification', () => {
+  const locate = evidenceLocator({ requirement: '📦订单', answers: ['已提交', '不得删除'] })
+  assert.equal(locate({ start: 1, end: 3, text: '订单' }), '需求原文 · 第 2–3 字')
+  assert.equal(locate({ start: 4, end: 5, text: '已' }), '补充 1 · 第 1 字')
+  assert.equal(locate({ start: 8, end: 12, text: '不得删除' }), '补充 2 · 第 1–4 字')
+  assert.match(locate({ start: 1, end: 7, text: '订单\n已提交' }), /需求原文.*补充 1/)
+  for (const [start, end] of [[-1, 2], [1, 2], [1, 15], [2, 2], [1.2, 3]]) {
+    assert.equal(locate({ start, end, text: '订单' }), '原文位置待核对')
+  }
 })
 
 test('a delegated cycle keeps the node view until there is an actual browser case', () => {

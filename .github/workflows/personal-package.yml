@@ -11,11 +11,14 @@ on:
       - scripts/verify-personal-explore.mjs
       - scripts/verify-personal-workflow.mjs
       - apps/api/personal_tests/test_cycle_*.py
+      - apps/api/personal_tests/test_delegate_*.py
       - scripts/verify_personal_delegate.py
       - scripts/verify_personal_portal.py
       - scripts/personal.spec
       - scripts/personal_entry.py
       - apps/api/app/personal/delegate*.py
+      - apps/api/app/personal/agent_generation.py
+      - apps/api/app/personal/case_quality.py
       - apps/api/app/personal/cycle_*.py
       - apps/api/app/personal/launcher.py
       - apps/portal/src/personal/**/*
@@ -72,8 +75,10 @@ jobs:
             apps.api.personal_tests.test_cycle_navigation apps.api.personal_tests.test_cycle_perception `
             apps.api.personal_tests.test_cycle_explore apps.api.personal_tests.test_cycle_explore_visual `
             apps.api.personal_tests.test_cycle_service apps.api.personal_tests.test_cycle_auto `
-            apps.api.personal_tests.test_cycle_runner apps.api.personal_tests.test_delegate_http
-      - name: Test Windows startup, P7 workflows, login, regression and signoff
+            apps.api.personal_tests.test_cycle_runner
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -v -s apps/api/personal_tests -p "test_delegate_*.py"
+      - name: Test Windows startup, P7 evidence and corrections, browser workflows, login and signoff
         if: runner.os == 'Windows'
         env:
           NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}
@@ -84,7 +89,7 @@ jobs:
         env:
           NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}
         run: node scripts/personal.mjs package
-      - name: Test Windows executable startup, login renewal, P7 workflows and signoff
+      - name: Test Windows executable startup, login renewal, P7 evidence, regression and signoff
         if: runner.os == 'Windows'
         env:
           NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}
