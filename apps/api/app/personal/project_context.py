@@ -203,7 +203,7 @@ def _requirement_roots(db, project, ids):
         (project, encode(sorted(ids)))))
 
 
-def attach(db, project, tid, inputs, refs):
+def attach(db, project, tid, inputs, refs, *, batch=False):
     """Freeze actual data at submission. Keep code authorization live across task boundaries."""
     if len({(r.kind, r.id) for r in refs}) != len(refs):
         raise Conflict("请勿重复引用同一份资料。")
@@ -211,6 +211,10 @@ def attach(db, project, tid, inputs, refs):
         raise Conflict("当前对话已包含在上下文中，请选择其他对话。")
     roots = set()
     items = [_resolve(db, project, ref, roots) for ref in refs]
+    if batch:
+        # Local proposals read each brief by its pinned revision. Never concatenate
+        # the requirements or expand the ordinary chat model's context budget.
+        items = [label(item) for item in items]
     if len(encode(items)) > 32000:
         raise Conflict("引用的项目资料过长，请减少选择后重试。")
     designs = {r.id for r in refs if r.kind == "requirement"}
@@ -226,6 +230,8 @@ def attach(db, project, tid, inputs, refs):
     if not items:
         return
     inputs["resources"] = items
+    if batch:
+        return
     # Only selected requirement text can supply verbatim evidence for new cases.
     if not (inputs.get("design_id") or inputs.get("source_id")):
         texts = [r["data"]["requirement"] for r in items if r["kind"] in ("requirement", "scope")]

@@ -107,7 +107,7 @@ def _case(service, cycle, case, requires):
         if db.execute("SELECT status FROM test_cycles WHERE id=?", (cycle["id"],)).fetchone()[0] != "running":
             return None
         # The approved version may have changed while the planner was running.
-        changed = store.stale(db, cycle) if case.get("auto_ui") else ""
+        changed = store.stale(db, cycle) if case.get("auto_ui") or cycle.get("batch_id") else ""
         _start(db, cycle, node, requires, case["content"]["title"])
         data = dict(**case["content"], id=cid, number=case["number"], point=case["point"],
                     state="confirmed", version=case["revision"])

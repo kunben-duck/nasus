@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { ChatPromptInput } from '../shared/ui/chat-composer/ChatPromptInput'
 import type { Summary } from './api'
+import { batchLimit } from './batchPlan'
 import type { DocumentSource } from './FileImport'
 import { modes as comparisonModes } from './code'
 import { TaskDelivery } from './TaskDelivery'
@@ -149,10 +150,12 @@ export function TaskPanel({ task, project, projectId, models, config, roleError,
   const requirements = resources.filter(r => r.kind === 'requirement' || r.kind === 'scope')
   const single = requirements.length === 1 && requirements[0].kind === 'requirement' ? requirements[0].id : undefined
   const missingDesign = design_id && !linked
-  const invalid = resources.length > MAX_RESOURCES || resources.some(item =>
+  const limit = testing ? batchLimit : MAX_RESOURCES
+  const invalid = resources.length > limit || resources.some(item =>
     !projectId || item.kind === 'import' || (item.kind === 'conversation' && item.id === task?.id))
   const testError = testInputError(options, resources, !!source)
-  const readySource = testing && !!(single || source)
+  const batch = testing && requirements.length > 1
+  const readySource = testing && !!(single || source || batch)
   const text = (readySource && (!prompt.trim() || (source && prompt.trim() === '请根据所附需求设计测试用例。')))
     ? '请帮我全程测试。' : prompt.trim()
   // The server recognizes plain-language test requests and progress questions before chat tools.
@@ -178,7 +181,7 @@ export function TaskPanel({ task, project, projectId, models, config, roleError,
     const message = {
       intent, parallel_review: (!testing && options.parallel_review) || undefined,
       message: text, source_id: source?.id,
-      design_id: source ? undefined : design_id ?? single,
+      design_id: source || requirements.length > 1 ? undefined : design_id ?? single,
       comparison, document_text: source?.text,
       resources: resources.length ? resources.map(({ kind, id, revision }) => ({ kind, id, revision })) : undefined,
     }
@@ -186,7 +189,7 @@ export function TaskPanel({ task, project, projectId, models, config, roleError,
   }}>
     <fieldset className="taskInputs" disabled={busy}>
       <button type="button" className="resourceTrigger" onClick={() => setPicking(true)} aria-haspopup="dialog"
-        disabled={!project.trim() || (testing && !!source)} title={testing ? '引用本项目的一份需求' : '输入 @ 引用本项目的对话、需求、用例、代码或回归报告'}>
+        disabled={!project.trim() || (testing && !!source)} title={testing ? '引用本项目的一份或多份需求' : '输入 @ 引用本项目的对话、需求、用例、代码或回归报告'}>
         <i aria-hidden="true">alternate_email</i>引用资料</button>
       <button type="button" onClick={importFile} disabled={!project.trim() || (testing && !!resources.length)}>
         <i aria-hidden="true">attach_file</i>附加需求文档</button>
@@ -208,17 +211,19 @@ export function TaskPanel({ task, project, projectId, models, config, roleError,
         引用的需求已失效，点击移除<i aria-hidden="true">close</i></button>}
       <ResourceChips items={resources} remove={item => updateResources(resources.filter(r => resourceKey(r) !== resourceKey(item)))} />
     </fieldset>
-    {testing && <small className="resourceNotice">本轮可输入需求、引用一份需求或附加文档。例如“点击查询后，页面显示可配送”。
-      发送后先核对测试环境，授权后才会调用模型并执行测试，可能产生费用。</small>}
+    {testing && <small className="resourceNotice">{batch
+      ? '已选 ' + requirements.length + ' 条需求。每条独立执行，请直接准备批量测试。补充说明请写入对应需求。'
+      : '本轮可输入需求、用 @ 多选需求或附加需求文档。'}
+      核对环境并授权后才会调用模型并执行测试，可能产生费用。</small>}
     {testError && <p className="error" role="alert">{testError}</p>}
     {options.parallel_review && <small className="resourceNotice">仅本轮开启。两名分析员会分别核查需求质量和用例覆盖，将增加模型调用和费用。</small>}
-    {invalid && <p className="error" role="alert">请移除无效或多余的引用，最多可选 {MAX_RESOURCES} 份本项目资料。</p>}
+    {invalid && <p className="error" role="alert">请移除无效或多余的引用，最多可选 {limit} 份本项目资料。</p>}
     {!testing && !!resources.length && <small className="resourceNotice">发送时将向外部模型提供所选 {resources.length} 份资料的相关内容。</small>}
     {!comparison && resources.filter(r => r.kind === 'code' || r.kind === 'report').length > 1 &&
       <small className="resourceNotice">如需重新分析变更或补测，请在「比较范围」指定要比较的目录或报告。</small>}
     <ChatPromptInput testId="personal-task-prompt" prompt={prompt} setPrompt={setPrompt} busy={disabled}
       disabled={busy} promptHistory={task?.messages.filter(m => m.role === 'user').map(m => m.content)}
-      placeholder={readySource ? '可以补充操作或预期，也可直接点击“准备全程测试”' : testing ? '描述操作和预期，或输入 @ 引用已保存的需求…'
+      placeholder={batch ? '直接点击“准备批量测试”，无需重复输入需求' : readySource ? '可以补充操作或预期，也可直接点击“准备全程测试”' : testing ? '描述操作和预期，或输入 @ 引用已保存的需求…'
         : !task ? '描述你的目标，输入 @ 引用资料，或试试“请帮我全程测试，点击查询后页面显示可配送”'
         : taskPending(task.status) ? '可先写下问题，本轮结束后发送…' : '继续提问，输入 @ 引用项目资料…'}
       runPrompt={() => form.current?.requestSubmit()} />
@@ -230,11 +235,11 @@ export function TaskPanel({ task, project, projectId, models, config, roleError,
         <option value="auto">{modes.auto}</option><option value="staged">{modes.staged}</option>
       </select>}
       <button className="primary" disabled={!canSend}>
-        {testing ? '准备全程测试' : task ? '发送新消息' : '开始任务'}<i aria-hidden="true">arrow_upward</i></button>
+        {batch ? '准备批量测试' : testing ? '准备全程测试' : task ? '发送新消息' : '开始任务'}<i aria-hidden="true">arrow_upward</i></button>
     </footer>
   </form>
     {picking && <ResourcePicker key={'picker:' + (projectId ?? project)} project={project} projectId={projectId} taskId={task?.id}
-      initial={resources} oneRequirement={testing} close={closePicker} choose={items => { updateResources(items); closePicker() }} />}
+      initial={resources} requirementsOnly={testing} close={closePicker} choose={items => { updateResources(items); closePicker() }} />}
     {projectId && <CaseSearch key={projectId} projectId={projectId} revision={task?.revision} />}
     {comparing && <Suspense><TaskComparison project={project.trim()} initial={comparison} showCode={showCode}
       close={() => setComparing(false)} choose={scope => {

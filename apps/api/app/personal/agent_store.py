@@ -5,7 +5,7 @@ import hashlib
 import json
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from .design import Contract, Requirement
 from . import agent_artifacts as artifacts
@@ -80,7 +80,14 @@ class Inputs(Contract):
     design_id: str | None = None
     source_id: str | None = None
     document_text: Requirement | None = None
-    resources: list[project_context.ResourceRef] = Field(default_factory=list, max_length=8)
+    resources: list[project_context.ResourceRef] = Field(default_factory=list, max_length=20)
+
+    @field_validator("resources")
+    @classmethod
+    def limit_references(cls, refs):
+        if len(refs) > 8 and any(ref.kind != "requirement" for ref in refs):
+            raise ValueError("混合引用每次最多 8 份。")
+        return refs
 
 
 class Start(Inputs):
@@ -147,10 +154,22 @@ def summaries(db, project=None):
         OR (i.kind='scopes' AND NOT json_extract(body,'$.confirmed')))) AS pending_input,
         (SELECT count(*) FROM agent_items i WHERE i.task_id=agent_tasks.id AND i.kind='drafts'
           AND json_extract(body,'$.status')='draft') AS pending_review,
-        (SELECT json_extract(w.progress,'$.test_proposal.status') FROM agent_work w WHERE w.task_id=agent_tasks.id
-          AND json_type(w.progress,'$.test_proposal.cycle_id')='text' ORDER BY w.rowid DESC LIMIT 1) AS test_status"""
-    return [dict(r) for r in db.execute(f"""SELECT {SUMMARY},{counts} FROM agent_tasks{where}
-        ORDER BY updated_at DESC,rowid DESC""", args)]
+        (SELECT json_extract(w.progress,'$.test_proposal.status','$.test_proposal.batch_id')
+          FROM agent_work w WHERE w.task_id=agent_tasks.id
+          AND (json_type(w.progress,'$.test_proposal.cycle_id')='text'
+               OR json_type(w.progress,'$.test_proposal.batch_id')='text')
+          ORDER BY w.rowid DESC LIMIT 1) AS latest_test"""
+    tasks = []
+    for row in db.execute(f"""SELECT {SUMMARY},{counts} FROM agent_tasks{where}
+                              ORDER BY updated_at DESC,rowid DESC""", args):
+        item = dict(row)
+        latest = item.pop("latest_test")
+        status, batch = json.loads(latest) if latest else (None, None)
+        if batch:
+            status = chat_cycle.refresh(db, item["project_id"], dict(status=status, batch_id=batch))["status"]
+        item["test_status"] = status
+        tasks.append(item)
+    return tasks
 
 
 def event(db, task_id, kind, text):
@@ -266,7 +285,10 @@ def dispatch(db, key, command: Start | Message | Action | artifacts.Decision, ta
             apply_action(db, task, command)
     if isinstance(command, Inputs):
         # A draft in this conversation still has the revision the user selected.
-        artifacts.record_input(db, task_id, turn, command)
+        batch = delegate and len(command.resources) > 1 and all(r.kind == "requirement" for r in command.resources)
+        if not batch and len(command.resources) > 8:
+            raise Conflict("普通对话每次最多引用 8 份资料。批量测试请只选择需求并发起全程测试。")
+        artifacts.record_input(db, task_id, turn, command, batch=batch)
         if isinstance(command, Message):
             db.execute("UPDATE agent_tasks SET turn_id=? WHERE id=?", (turn, task_id))
             state(db, task_id, "queued")

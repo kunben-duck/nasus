@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 
-from . import case_quality, case_search, cycle_runner, cycle_store, project_context
+from . import case_quality, case_search, cycle_runner, cycle_store, delegate_batch, project_context
 from .design import Case
 from .storage import Conflict, encode, insert_case, new_id
 
@@ -91,6 +91,7 @@ def context(db, project, requirement, include_code, *, cycle=None):
         from . import controller_plan
         history = (controller_plan.invoke(cycle, "history-search", db, project, requirement)
                    if "history-search" in cycle["_skills"] else [])
+        history = delegate_batch.outside_batch(db, cycle, history)
         refs, summary = (controller_plan.invoke(cycle, "code-analysis", db, project, history)
                          if include_code else ([], ""))
         return {"history": history, "code_summary": summary, "_roots": refs}

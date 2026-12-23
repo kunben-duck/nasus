@@ -9,16 +9,18 @@ from .storage import Conflict, encode, new_id, one
 
 _PREVIOUS = r"(?:上文|上面|上述|前面|刚才|上一(?:轮|条|次|个))(?:我)?(?:说|发|提供|提交)?的?"
 _OBJECT = r"(?:需求文档|需求|文档|附件|内容|说明)"
-_TARGET = (rf"(?:{_PREVIOUS}(?:这[份个条])?{_OBJECT}?|"
+_MULTIPLE = (r"(?:这|所选|选中|以下|上述|本次|全部|所有|所附|附带)?的?"
+             r"(?:些|批|组|[ \t]*(?:几|多|[两二三四五六七八九十\d]{1,3})[ \t]*[份个条])需求(?:文档)?")
+_TARGET = (rf"(?:{_PREVIOUS}(?:这[份个条])?{_OBJECT}?|{_MULTIPLE}|"
            rf"(?:这|该|当前|以下|下列|下面|所选|选中|附带|所附|上传|附件[里中])?的?(?:一?[份个条])?{_OBJECT})")
 _REFERENCE = rf"(?:按(?:照)?|基于|根据|对|用|针对|为)?{_TARGET}"
 _RUN = r"(?:进行|做|跑|发起|开启|启动|开始|安排|完成|执行|运行|走)"
 _CHANNEL = r"(?:(?:web[ \t]*)?ui|api|e2e|接口|浏览器|页面|界面)"
-_END_TO_END = r"(?:全程|全流程|端到端)"
+_END_TO_END = r"(?:全程|全流程|端到端|(?:批量|一次性)(?:全程|全流程)?)"
 _KIND = (rf"(?:{_END_TO_END}[ \t]*)?"
          rf"(?:{_CHANNEL}[ \t]*(?:[/+和与及、][ \t]*{_CHANNEL}[ \t]*)?)?(?:自动化[ \t]*)?")
 _ACTION = (
-    rf"(?:(?:重新|再次|再)?{_RUN}[ \t]*(?:一[遍次轮下个][ \t]*)?{_KIND}测试(?:用例)?"
+    rf"(?:(?:重新|再次|再)?(?:批量)?{_RUN}[ \t]*(?:一[遍次轮下个][ \t]*)?{_KIND}测试(?:用例)?"
     rf"|{_END_TO_END}[ \t]*{_KIND}测试"
     rf"|(?:请|麻烦|帮我|给我|替我|重新|再次|再)[ \t]*{_KIND}测试"
     r"|测试一[遍次轮下]|重新测|重测|再测)"
@@ -31,15 +33,15 @@ _LITERAL = re.compile(cycle_intent._QUOTE.pattern + r"|~~~[\s\S]*?~~~|`{3}[\s\S]
 # text are never scanned for instructions.
 _REQUEST = re.compile(
     rf"(?:^|(?<=[，,。；;！!\n]))[ \t]*(?:请|麻烦)?(?:帮我|替我|给我)?"
-    rf"(?:{_REFERENCE}[，, ]*)?(?:请)?(?:帮我|替我|给我)?(?:现在|直接|自动|立即|开始|继续|完整)?"
-    rf"{_ACTION}(?:一[下遍轮次])?(?:[，, ]*{_REFERENCE})?"
-    r"(?:[，, ]*(?:并|并且|完成后)?(?:生成|输出|给出|反馈|汇报)(?:测试)?(?:报告|(?:进度和)?结果))?"
+    rf"(?:(?:一次性)?{_REFERENCE}[，, ]*)?(?:请)?(?:帮我|替我|给我)?(?:现在|直接|自动|立即|开始|继续|完整)?"
+    rf"(?:一次性|一起|分别)?{_ACTION}(?:闭环)?(?:一[下遍轮次])?(?:[，, ]*{_REFERENCE})?"
+    r"(?:[，, ]*(?:并|并且|完成后)?(?:生成|输出|给出|反馈|汇报)(?:汇总)?(?:测试)?(?:报告|(?:进度和)?结果))?"
     rf"(?:吧|一下)?(?=$|[，,。；;！!：:\s]|https?://|{_SUBJECT}(?=$|[，,。；;！!：:\s]))", re.I
 )
 _DECLINE = re.compile(
     r"(?:^|[，,。；;！!\n])[ \t]*(?:但是?|请|我|现在|暂时|先|还是|目前|这次)*"
     r"(?:(?:不要|不用|不必|不需要|别|无需|禁止|暂不|先不|取消|停止|不想|不)(?:再|重新|直接|自动|实际|真的)?"
-    rf"(?:{_RUN}(?=$|[，,。；;！!\s]|(?:实际|任何|这些|所有)?(?:{_KIND}测试|用例))"
+    rf"(?:(?:批量|一次性)?{_RUN}(?=$|[，,。；;！!\s]|(?:实际|任何|这些|所有)?(?:{_KIND}测试|用例))"
     rf"|{_KIND}测试(?!其他|额外)|重测)"
     r"|(?:仅|只)(?:需|要|用)?(?:帮我)?(?:分析|设计|生成|写|出|规划|讨论|整理|评审|检查)"
     rf"(?=$|[，,。；;！!\s]|{_KIND}(?:测试|用例)|需求|方案|报告|计划))", re.I
@@ -54,8 +56,8 @@ _RULE = re.compile(
     r".{0,150}(?:返回|响应|状态码|HTTP\s*[1-5]\d\d|显示|展示|提示|跳转|进入|拒绝|保持|应|必须|不允许|预期)"
     r"|(?:预期(?:结果)?|验收条件|验收标准)\s*[:：]\s*\S+"
 )
-_MISSING = "请在下一条消息中直接补充要验证的操作和预期结果，或引用本项目的一条需求、附上一份需求文档。我会据此准备待授权的全程测试提案。"
-_SINGLE = "全程测试每次只能使用一条需求或一份需求文档。请移除其他引用和比较范围，或先将内容整理为一条需求。"
+_MISSING = "请在下一条消息中直接补充要验证的操作和预期结果，或引用本项目的需求、附上需求文档。我会据此准备待授权的全程测试提案。"
+_MIXED = "全程测试请仅引用本项目的需求，移除其他资料和比较范围。批量测试时，请将补充内容保存到对应需求再发起。"
 _PRIVATE = "请移除需求里的完整网址和登录凭据。测试入口与登录信息请在本轮授权区单独填写。"
 
 
@@ -108,8 +110,8 @@ def continuation(db, task, command) -> bool:
         return False
     refs = command.resources
     if refs:
-        return (len(refs) == 1 and refs[0].kind == "requirement" and not command.source_id
-                and command.design_id in (None, refs[0].id))
+        return (all(ref.kind == "requirement" for ref in refs) and not command.source_id
+                and (not command.design_id or len(refs) == 1 and command.design_id == refs[0].id))
     if command.design_id or command.document_text:
         return True
     if command.source_id or not plain.strip("□ \n\t"):
@@ -155,12 +157,12 @@ def _check(text):
 def _source(db, project, inputs, body):
     refs = inputs.get("resources", [])
     if "comparison" in inputs or len(refs) > 1 or any(r["kind"] != "requirement" for r in refs):
-        raise Conflict(_SINGLE)
+        raise Conflict(_MIXED)
     design, revision = inputs.get("design_id"), inputs.get("design_revision")
     source = inputs.get("source_id")
     if refs:
         if (design and design != refs[0]["id"]) or (source and not design):
-            raise Conflict(_SINGLE)
+            raise Conflict(_MIXED)
         design, revision = refs[0]["id"], refs[0]["revision"]
     if design:
         text, source = delegate_scope._brief(db, project, design, revision)
@@ -182,6 +184,8 @@ def _previous(db, project, task_id, rowid):
     turn, message = row
     inputs, progress = agent_artifacts.work(db, task_id, turn)
     if proposal := progress.get("test_proposal"):
+        if proposal.get("requirements"):
+            raise Conflict("上轮包含多条需求，请用 @ 重新选择本轮的需求范围。")
         pin = {key: proposal[key] for key in ("design_id", "design_revision")}
         text, source = delegate_scope._brief(db, project, **pin)
         return text, source, pin
@@ -234,9 +238,24 @@ def prepare(db, task_id, turn_id) -> str:
             WHERE s.task_id=? AND (r.active=0 OR r.project_id<>?)""", (task_id, project)).fetchone():
         raise Conflict("对话引用的代码目录已撤销，请新建对话并重新提供需求。")
     body, previous = _parse(message)
+    refs = inputs.get("resources", [])
+    if len(refs) > 1:
+        if (previous or body or any(key in inputs for key in ("comparison", "design_id", "source_id"))
+                or any(r["kind"] != "requirement" for r in refs)):
+            return _MIXED
+        pins = [{"design_id": ref["id"], "design_revision": ref["revision"]} for ref in refs]
+        for pin in pins:
+            text = delegate_scope.requirement(db, project, **pin)
+            _check(text)
+            delegate_store._validate_input(text)
+        # Keep single-proposal display fields for old clients. Both authorization
+        # endpoints verify the type and the entire selection before granting access.
+        progress["test_proposal"] = pins[0] | {"requirements": pins}
+        db.execute("UPDATE agent_work SET progress=? WHERE task_id=? AND turn_id=?", (encode(progress), task_id, turn_id))
+        return f"已准备 {len(pins)} 条需求的批量全程测试提案，尚未执行。请核对全部需求、测试环境与权限后统一授权。"
     if previous:
         if any(key in inputs for key in ("resources", "comparison", "design_id", "source_id")):
-            return _SINGLE
+            return _MIXED
         try:
             text, source, pin = _previous(db, project, task_id, rowid)
             if not text:

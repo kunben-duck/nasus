@@ -3,6 +3,7 @@ import type { Mode } from './code'
 import type { Resource } from './resources'
 import type { CycleStatus, Report } from './cycles'
 import type { Delegation } from './delegation'
+import type { RequirementRef } from './batchPlan'
 
 export type TaskStatus = 'queued' | 'running' | 'ready' | 'stopped' | 'failed' | 'unknown'
 export type TaskMode = 'auto' | 'staged'
@@ -19,6 +20,7 @@ export type TaskOptions = {
 export const defaultTaskOptions: TaskOptions = { mode: 'auto' }
 export type TestProposal = {
   design_id: string; design_revision: number; cycle_id?: string
+  requirements?: RequirementRef[]; batch_id?: string
   stage?: Delegation['stage']; status?: CycleStatus; summary?: string
   report?: Pick<Report, 'total' | 'passed' | 'failed' | 'unverified' | 'eligible'> | null
 }
@@ -123,12 +125,13 @@ export function taskPending(status?: TaskStatus) {
   return status === 'queued' || status === 'running'
 }
 
-export function testInputError(options: TaskOptions, resources: Pick<Resource, 'kind'>[], attached: boolean) {
+export function testInputError(options: TaskOptions, resources: Pick<Resource, 'kind' | 'id'>[], attached: boolean) {
   if (options.intent !== 'delegate') return ''
-  if (options.comparison) return '全程测试按一份需求执行，请先移除代码比较范围。'
-  if (resources.some(r => r.kind !== 'requirement') || resources.length + Number(attached) > 1) {
-    return '全程测试只能引用一份已保存的需求或附加一份需求文档，请移除其他资料。'
+  if (options.comparison) return '全程测试请先移除代码比较范围。'
+  if (resources.some(r => r.kind !== 'requirement') || (resources.length && attached)) {
+    return '全程测试请只引用已保存的需求。需要一起测试附件时，请先把附件保存到需求库。'
   }
+  if (new Set(resources.map(r => r.id)).size !== resources.length) return '请勿重复选择同一需求。'
   return ''
 }
 

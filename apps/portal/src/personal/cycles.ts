@@ -5,6 +5,7 @@ export type CycleStatus = 'queued' | 'running' | 'paused' | 'blocked' | 'awaitin
   | 'waiting_fix' | 'waiting_login' | 'awaiting_signoff' | 'returned' | 'released' | 'stale'
 
 export type CycleSummary = {
+  batch_id?: string
   design_id?: string; stage?: Delegation['stage']
   login_required?: boolean
   id: string; project_id: string; title: string; environment: string; build: string
@@ -36,7 +37,7 @@ export type Step = HttpStep | UIStep
 export type CaseRef = Pick<Candidate, 'case_id' | 'revision' | 'design_revision'>
 export type Binding = CaseRef & { steps: Step[] }
 type TestCase = Candidate & Binding & {
-  reused?: boolean; basis?: string
+  reused?: boolean; basis?: string; batch_source_cycle_id?: string
   auto_ui?: boolean; plan_error?: string; plan_source?: '' | 'local' | 'model' | 'unresolved'
 }
 

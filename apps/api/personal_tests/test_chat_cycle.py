@@ -162,6 +162,8 @@ class ChatCycleTests(unittest.TestCase):
         cid = self.launch()
         f.action("pause")
         self.assertEqual(self.original()["test_proposal"]["status"], "paused")
+        with f.ws.transaction() as db:
+            self.assertEqual(node_store.events(db, self.tid)[-1]["kind"], "activity.waiting")
         f.action("resume")
         def ask(phase, user, data):
             if phase == "review" and f.calls.count("review") == 1:
@@ -173,6 +175,8 @@ class ChatCycleTests(unittest.TestCase):
         f.action("clarify", note="本次只检查原需求中的一项。")
         f.visit.return_value = ("failed", "字段错误")
         f.run_once("waiting_fix")
+        with f.ws.transaction() as db:
+            self.assertEqual(node_store.events(db, self.tid)[-1]["kind"], "activity.waiting")
         first = self.original()["test_proposal"]
         self.assertFalse(first["report"]["eligible"])
         self.assertIn("验收条件 1 失败", self.original()["content"])
@@ -189,6 +193,20 @@ class ChatCycleTests(unittest.TestCase):
         f.action("sign", name="测试人员", note="已审阅", report_id=result["runs"][-1]["report"]["id"])
         self.assertEqual(self.original()["test_proposal"]["status"], "released")
         self.assertIn("已人工签署", self.original()["content"])
+
+    def test_awaiting_issue_does_not_emit_completion(self):
+        self.launch(auto_bug=False)
+        self.f.visit.return_value = ("failed", "字段错误")
+        self.f.run_once("awaiting_issue")
+        with self.f.ws.transaction() as db:
+            self.assertEqual(node_store.events(db, self.tid)[-1]["kind"], "activity.waiting")
+
+    def test_returned_cycle_publishes_waiting_after_the_original_report(self):
+        self.launch()
+        result = self.f.run_once("awaiting_signoff")
+        self.f.action("return", note="需要补测", report_id=result["runs"][-1]["report"]["id"])
+        with self.f.ws.transaction() as db:
+            self.assertEqual(node_store.events(db, self.tid)[-1]["kind"], "activity.waiting")
 
     def test_uncertain_call_is_not_retried_by_a_chat_read(self):
         f = self.f

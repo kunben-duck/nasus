@@ -27,6 +27,11 @@
   align-items:center; padding:15px 0; border-bottom:1px solid var(--line);
 }
 .projectLibrary .libraryRecord { min-width:0 }
+.projectLibrary .libraryEntry { display:flex; align-items:center; min-width:0 }
+.projectLibrary .librarySelect { display:flex; padding:12px 12px 12px 0; cursor:pointer }
+.projectLibrary .librarySelect input { width:17px; height:17px; margin:0; accent-color:var(--blue); cursor:inherit }
+.projectLibrary .librarySelect:has(:disabled) { cursor:default }
+.projectLibrary .libraryRow:has(.librarySelect :checked) { background:var(--selected) }
 .projectLibrary .libraryTitle {
   padding:0; border-radius:3px; font-weight:550; font-size:15px; text-align:left;
   max-width:100%; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2;

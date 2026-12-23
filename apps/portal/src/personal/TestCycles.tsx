@@ -1,9 +1,11 @@
 import { lazy, Suspense, useState } from 'react'
-import { readOutput } from './api'
+import { downloadReport } from './api'
 import { useCycle, useReading } from './useCycle'
 import { CycleSetup, SupplementSetup } from './CycleSetup'
 import { AutoCycleSetup } from './AutoCycleSetup'
 import { CycleOutput } from './CycleOutput'
+import { BatchList, BatchProgress } from './CycleBatches'
+import { initialBatch } from './batchPlan'
 import { DelegateSetup, type DelegateProps } from './DelegateSetup'
 import { DelegateProgress, DelegateSupplement } from './DelegateProgress'
 import { MasterPlan } from './MasterPlan'
@@ -52,14 +54,19 @@ export function Cycles(props: Props) {
 function ProjectCycles({ projectId, project, onAsk, route, navigate, enabled, ...delegation }: Props & { projectId: string }) {
   const [creating, create] = useState<'manual' | 'auto'>()
   const [mode, designId] = route.split('/')
+  if (mode === 'start-batch' && enabled) return <DelegateSetup {...delegation} project={project} projectId={projectId}
+    initialId="" batch={initialBatch(designId)} done={id => navigate('batch/' + id)} cancel={() => navigate('')} />
+  if (mode === 'batch' && designId) return <BatchProgress projectId={projectId} project={project}
+    id={designId} back={() => navigate('')} />
   if (mode === 'start' && enabled) return <DelegateSetup {...delegation} project={project} projectId={projectId}
     initialId={designId ?? ''} done={navigate} cancel={() => navigate('')} />
   if (creating === 'auto') return <div className="cySetup"><AutoCycleSetup projectId={projectId}
     onDone={navigate} onCancel={() => create(undefined)} /></div>
   if (creating) return <div className="cySetup"><CycleSetup projectId={projectId}
     onDone={navigate} onCancel={() => create(undefined)} /></div>
-  if (route && mode !== 'start') return <CyclePage id={route} projectId={projectId} onAsk={onAsk}
-    back={() => navigate('')} start={create} delegate={id => navigate('start/' + id)} enabled={enabled} />
+  if (route && !['start', 'start-batch'].includes(mode)) return <CyclePage id={mode} projectId={projectId}
+    onAsk={onAsk} tab={designId === 'report' ? 'report' : 'results'} navigate={navigate}
+    start={create} delegate={id => navigate('start/' + id)} enabled={enabled} />
   return <CycleList projectId={projectId} project={project} open={navigate} start={create} enabled={enabled} />
 }
 
@@ -81,10 +88,12 @@ function CycleList({ projectId, project, open, start, enabled }: {
       <button onClick={refresh} disabled={refreshing} aria-label="刷新测试周期"><i aria-hidden="true">refresh</i></button>
       <button disabled={!enabled} onClick={() => start('manual')}><i aria-hidden="true">add</i>新建测试周期</button>
       <button disabled={!enabled} onClick={() => start('auto')}><i aria-hidden="true">web</i>自主 UI 测试</button>
+      <button disabled={!enabled} onClick={() => open('start-batch')}><i aria-hidden="true">playlist_play</i>批量全程测试</button>
       <button disabled={!enabled} className="primary" onClick={() => open('start')}>
         <i aria-hidden="true">play_arrow</i>交给 nasus 全程测试</button>
     </header>
     {error && <p className="cyError" role="alert">{error}</p>}
+    {value?.some(row => row.batch_id) && <BatchList projectId={projectId} open={open} />}
     <div className="cyTabs" role="group" aria-label="按周期状态筛选">
       {['全部', '执行中', '待处理', '已准出'].map(f =>
         <button key={f} aria-pressed={filter === f} onClick={() => select(f)}>{f}</button>)}
@@ -93,13 +102,14 @@ function CycleList({ projectId, project, open, start, enabled }: {
     {!value && !error && <p role="status" className="cyEmpty">正在读取测试周期…</p>}
     {value && !rows.length && <div className="cyEmpty">
       {value.length ? '没有匹配的测试周期。' : <>
-        <i aria-hidden="true">fact_check</i><h2>从一份需求开始</h2>
+        <i aria-hidden="true">fact_check</i><h2>从测试需求开始</h2>
         <p>选中需求并授权后，nasus 会负责评审、生成用例、执行和出具报告，最后由你签署。已有用例可选择「自主 UI 测试」或「新建测试周期」。</p>
         <button className="cyLink" disabled={!enabled} onClick={() => open('start')}>选择测试需求</button>
       </>}
     </div>}
     {rows.map(row => <button key={row.id} className="cyRow" onClick={() => open(row.id)}>
       <div><strong>{row.title}</strong><small>
+        {row.batch_id && '批次内 · '}
         {row.stage && '全程测试 · ' + (stages[position(row.stage, row.status)] ?? '已签署') + ' · '}
         {row.environment} · 构建 {row.build}</small></div>
       <span className="cyBadge" data-state={row.status}>{cycleLabels[row.status]}</span>
@@ -108,15 +118,19 @@ function CycleList({ projectId, project, open, start, enabled }: {
   </>
 }
 
-function CyclePage({ id, projectId, onAsk, back, start, delegate, enabled }: {
+function CyclePage({ id, projectId, onAsk, navigate, start, delegate, enabled, tab }: {
   delegate: (id: string) => void; enabled: boolean
-  id: string; projectId: string; onAsk: Props['onAsk']; back: () => void; start: (mode: 'manual' | 'auto') => void
+  id: string; projectId: string; onAsk: Props['onAsk']; navigate: Props['navigate']; tab: Tab
+  start: (mode: 'manual' | 'auto') => void
 }) {
   const [supplement, edit] = useState(false)
   const { cycle, path, refresh, refreshing, writing, warning, error, disabled, send } = useCycle(id, projectId, enabled)
   return <>
     <div className="cyLine">
-      <button className="cyLink" disabled={writing} onClick={back}><i aria-hidden="true">arrow_back</i>返回周期列表</button>
+      <button className="cyLink" disabled={writing} onClick={() => navigate('')}><i aria-hidden="true">arrow_back</i>返回周期列表</button>
+      {cycle?.batch_id && <button className="cyLink" disabled={writing} onClick={() => navigate('batch/' + cycle.batch_id)}>
+        <i aria-hidden="true">list_alt</i>查看所属批次
+      </button>}
       <button className="cyPush" disabled={writing || refreshing} onClick={refresh}><i aria-hidden="true">refresh</i>刷新</button>
     </div>
     {(error || warning) && <div role="alert" className="cyError">{error || warning}</div>}
@@ -135,7 +149,7 @@ function CyclePage({ id, projectId, onAsk, back, start, delegate, enabled }: {
             if (await send({ action: 'supplement', note, cases, ...(browser_authorized && { browser_authorized }) })) edit(false)
             else throw new Error('补测未确认，请核对周期提示和最新状态。')
           }} />}</div>
-      : <CycleDetails cycle={cycle} path={path} send={send} disabled={disabled} onAsk={onAsk}
+      : <CycleDetails cycle={cycle} path={path} send={send} disabled={disabled} onAsk={onAsk} initialTab={tab}
           start={() => cycle.delegation ? delegate(cycle.delegation.design_id) : start(cycle.auto_ui ? 'auto' : 'manual')}
           supplement={() => edit(true)} />)}
   </>
@@ -155,10 +169,10 @@ function reference(cycle: Cycle, run?: Run) {
   ].filter(Boolean).join('\n').slice(0, 4000)
 }
 
-function CycleDetails({ cycle, path, onAsk, start, supplement, ...controls }: Controls & {
-  cycle: Cycle; path: string; onAsk: Props['onAsk']; start: () => void; supplement: () => void
+function CycleDetails({ cycle, path, onAsk, start, supplement, initialTab, ...controls }: Controls & {
+  cycle: Cycle; path: string; onAsk: Props['onAsk']; start: () => void; supplement: () => void; initialTab: Tab
 }) {
-  const [tab, change] = useState<Tab>('results')
+  const [tab, change] = useState<Tab>(initialTab)
   const [selected, select] = useState('')
   const [focus, highlight] = useState('')
   const [target, setTarget] = useState<BrowserTarget>()
@@ -354,7 +368,7 @@ function Plan({ cycle }: { cycle: Cycle }) {
     </div>
     {cycle.cases.map(item => <details className="cyFold" key={item.case_id}>
       <summary>{item.number} {item.content.title} <small>
-        {item.reused !== undefined && (item.reused ? '复用历史 · ' : 'nasus 自动纳入 · ')}
+        {item.batch_source_cycle_id ? '批内复用 · ' : item.reused !== undefined && (item.reused ? '复用历史 · ' : 'nasus 自动纳入 · ')}
         需求 v{item.design_revision} · 用例 v{item.revision} · {item.auto_ui && !item.steps.length
         ? item.plan_error ? '未生成计划' : '待生成计划'
         : item.steps.length + ' 个' + (item.steps[0]?.method === 'UI' ? '浏览器' : '接口') + '步骤'}</small></summary>
@@ -476,12 +490,8 @@ export function ReportView({ cycle, run, latest, path, readOnly, ...controls }: 
     save(true)
     warn('')
     try {
-      const res = await readOutput(path + '/report?run_id=' + encodeURIComponent(run.id), new AbortController().signal)
-      const link = document.createElement('a')
-      link.download = 'nasus-' + runLabels[run.kind] + '-' + run.id.slice(0, 12) + '.md'
-      link.href = URL.createObjectURL(await res.blob())
-      link.click()
-      setTimeout(() => URL.revokeObjectURL(link.href), 30000)
+      await downloadReport(path + '/report?run_id=' + encodeURIComponent(run.id),
+        'nasus-' + runLabels[run.kind] + '-' + run.id.slice(0, 12) + '.md')
     } catch { warn('报告下载失败，请刷新后重试。') }
     finally { save(false) }
   }

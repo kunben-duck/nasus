@@ -30,6 +30,16 @@ class Start(Contract):
     source_id: str | None = None
 
 
+class DocumentDraft(Contract):
+    source_id: str = Field(min_length=1, max_length=100)
+    requirement: Requirement
+
+
+class ImportDocuments(Contract):
+    project: str = Field(min_length=1, max_length=80)
+    documents: list[DocumentDraft] = Field(min_length=2, max_length=20)
+
+
 class Action(Contract):
     action: Literal["answer", "start", "retry", "cancel", "save_scope", "confirm_scope", "revise_scope"]
     revision: int
@@ -49,6 +59,15 @@ def require_generator(db, model_id):
 
 
 def submit(db, identifier, command):
+    if isinstance(command, ImportDocuments):
+        if len({doc.source_id for doc in command.documents}) != len(command.documents):
+            raise Conflict("请勿重复选择同一份需求文档。")
+        pins = []
+        for document in command.documents:
+            draft = Start(project=command.project, **document.model_dump())
+            saved = submit(db, None, draft)
+            pins.append({"design_id": saved["id"], "design_revision": 1})
+        return {"requirements": pins}
     if isinstance(command, Start):
         project = project_id(db, command.project)
         if command.source_id:
@@ -167,14 +186,14 @@ class Workflow:
         self.wake.set()
         self.worker.join(timeout=SHUTDOWN_GRACE)
 
-    def dispatch(self, key: str, command: Start | Action, identifier=None):
+    def dispatch(self, key: str, command: Start | ImportDocuments | Action, identifier=None):
         data = command.model_dump(exclude={"mode", "source_id", "scope"})
         if isinstance(command, Start):
             if command.mode != "auto":
                 data["mode"] = command.mode
             if command.source_id:
                 data["source_id"] = command.source_id
-        elif command.scope:
+        elif isinstance(command, Action) and command.scope:
             data["scope"] = command.scope.model_dump()
         digest = hashlib.sha256(encode([identifier, data]).encode()).hexdigest()
         with self.workspace.transaction(write=True) as db:

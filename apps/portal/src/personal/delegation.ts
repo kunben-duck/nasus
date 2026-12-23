@@ -141,17 +141,29 @@ export function matchesChat(cycle: Cycle, chat: ChatOrigin): cycle is Cycle & { 
     cycle.delegation.design_revision === chat.proposal.design_revision
 }
 
-export function requestFor(projectId: string, design: Summary, settings: Settings, chat?: ChatOrigin) {
+export function designRef(projectId: string, design: Summary) {
   if (!design.id || !design.revision || design.project_id !== projectId ||
     design.mode === 'imported' || design.mode === 'delegated') throw new Error('请选择当前项目中已保存的需求。')
-  if (chat && (!chat.task_id || !chat.turn_id || chat.proposal.cycle_id ||
+  return { design_id: design.id, design_revision: design.revision }
+}
+
+export function requestFor(projectId: string, design: Summary, settings: Settings, chat?: ChatOrigin) {
+  const ref = designRef(projectId, design)
+  if (chat && (chat.proposal.requirements ||
       chat.proposal.design_id !== design.id || chat.proposal.design_revision !== design.revision)) {
+    throw new Error('本轮测试提案已变化，请刷新对话后核对。')
+  }
+  return { ...ref, ...authorization(projectId, settings, chat) }
+}
+
+export function authorization(projectId: string, settings: Settings, chat?: ChatOrigin) {
+  if (chat && (!chat.task_id || !chat.turn_id || chat.proposal.cycle_id || chat.proposal.batch_id)) {
     throw new Error('本轮测试提案已变化，请刷新对话后核对。')
   }
   const { target, url, allow_writes, include_code, remember, model_planning } = settings
   const { build_path, build_field } = buildOptions(target)
   return {
-    design_id: design.id, design_revision: design.revision, url: startAddress(url),
+    url: startAddress(url),
     ...(chat && { chat: { task_id: chat.task_id, turn_id: chat.turn_id } }),
     ...loginBinding(settings.login, projectId, url),
     authorized: true, browser_authorized: true, allow_writes, include_code, remember, model_planning,

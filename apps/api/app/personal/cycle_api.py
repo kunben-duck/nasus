@@ -1,7 +1,7 @@
 """Project-scoped commands and immutable test evidence."""
 from fastapi import APIRouter, Response
 
-from . import cycle_login, cycle_quality, cycle_store as store
+from . import cycle_batches, cycle_login, cycle_quality, cycle_store as store
 from .agent_api import Key
 from .storage import Conflict, one
 
@@ -10,6 +10,8 @@ def validation_message(exc):
     # Locate the invalid step without echoing user-provided paths or JSON.
     for error in exc.errors():
         loc = error.get("loc", ())
+        if loc[:2] == ("body", "requirements"):
+            return "请选择 2 至 20 份不同需求，并核对需求版本、优先级和前置需求。"
         if loc[:2] == ("body", "url"):
             return "请填写完整的 HTTP 或 HTTPS 被测系统地址，最长 2048 个字符。"
         if loc[:2] == ("body", "cases") and len(loc) >= 3 and isinstance(loc[2], int):
@@ -60,6 +62,27 @@ def router(service):
     @api.post("/delegate")
     def delegate(project_id: str, command: store.Delegate, key: Key):
         return service.dispatch(project_id, command, key)
+
+    @api.post("/batches")
+    def batch(project_id: str, command: cycle_batches.Batch, key: Key):
+        return service.dispatch(project_id, command, key)
+
+    @api.get("/batches")
+    def batches(project_id: str):
+        with service.ws.transaction() as db:
+            return cycle_batches.summaries(db, project_id)
+
+    @api.get("/batches/{identifier}")
+    def batch_detail(project_id: str, identifier: str):
+        with service.ws.transaction() as db:
+            return cycle_batches.detail(db, project_id, identifier)
+
+    @api.get("/batches/{identifier}/report")
+    def batch_report(project_id: str, identifier: str):
+        with service.ws.transaction() as db:
+            data = cycle_batches.detail(db, project_id, identifier)
+        return Response(data["markdown"], media_type="text/markdown",
+                        headers={"Content-Disposition": f'attachment; filename="nasus-batch-{data["id"]}.md"'})
 
     @api.get("/{identifier}")
     def detail(project_id: str, identifier: str):

@@ -28,6 +28,13 @@
 .csOriginal { white-space:pre-wrap }
 .csOriginal > p { max-height:140px; overflow:auto }
 .csOriginal ol { padding-left:20px }
+.csBatch { margin-bottom:18px }
+.csBatchItem { padding:12px 0; border-bottom:1px solid var(--line) }
+.csBatchItem strong { flex:1 1 230px; font-size:14px; min-width:0; font-weight:550 }
+.csBlock .csBatchItem select { width:auto; height:34px; font-size:13px; margin:0; padding:5px 8px }
+.csBlock .csBatchItem details { display:inline-block; vertical-align:top; font-size:13px; margin:6px 16px 0 0; padding:0 }
+.csBlock .csBatchItem details[open] { display:block; margin:8px 0 }
+.csBatchItem label.csCheck { margin-top:7px }
 .csStep { padding:10px 14px 7px; margin:15px 0 0; border-radius:14px; border:1px solid var(--line); min-width:0 }
 .csStep legend { font-size:13px; color:var(--blue); font-weight:550; padding:0 6px }
 .csStep .csLine > label { margin-top:0 }

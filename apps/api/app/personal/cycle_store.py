@@ -99,13 +99,16 @@ class AutoStart(AutoOptions):
     cases: list[CaseRef] = Field(min_length=1, max_length=50)
 
 
-class Delegate(AutoOptions):
-    design_id: str = Field(min_length=1, max_length=100)
-    design_revision: int = Field(ge=1)
+class DelegateOptions(AutoOptions):
     chat: chat_cycle.ChatLink | None = Field(default=None, exclude_if=lambda value: value is None)
     auto_bug: bool = True
     include_code: bool = False
     remember: bool = True
+
+
+class Delegate(DelegateOptions):
+    design_id: str = Field(min_length=1, max_length=100)
+    design_revision: int = Field(ge=1)
 
 
 class Action(Contract):
@@ -144,7 +147,9 @@ def fingerprint(project, identifier, command):
 
 
 def replay(db, key, digest):
-    row = db.execute("SELECT * FROM cycle_receipts WHERE key=?", (key,)).fetchone()
+    row = db.execute("""SELECT cycle_id,fingerprint FROM cycle_receipts WHERE key=?
+                       UNION ALL SELECT id,fingerprint FROM cycle_batches WHERE request_key=?""",
+                     (key, key)).fetchone()
     if row and row["fingerprint"] != digest:
         raise Conflict("请求标识已用于其他操作，请刷新。")
     return row["cycle_id"] if row else None
@@ -159,7 +164,7 @@ def summaries(db, project):
     return [dict(row, login_required=bool(row["login_required"])) for row in db.execute("""
         SELECT id,project_id,status,revision,created_at,updated_at,
                json_extract(data,'$.title') AS title, json_extract(data,'$.environment') AS environment,
-               json_extract(data,'$.build') AS build,
+               json_extract(data,'$.build') AS build, json_extract(data,'$.batch_id') AS batch_id,
                 json_extract(data,'$.login_required') AS login_required,
                json_extract(data,'$.delegation.design_id') AS design_id,
                json_extract(data,'$.delegation.stage') AS stage
@@ -167,8 +172,17 @@ def summaries(db, project):
 
 
 def save(db, cycle, *, bump=True):
+    initial = not cycle["revision"]
     cycle["revision"] += int(bump)
     cycle["updated_at"] = now()
+    notify_batch = False
+    if cycle.get("_batch_chat"):
+        from . import batch_report
+        # Only changes visible on the chat card should load sibling progress.
+        state = batch_report.item({}, cycle, "")
+        state.pop("updated_at")
+        notify_batch = not initial and cycle.get("_batch_state") != state
+        cycle["_batch_state"] = state
     watch = cycle["status"] == "waiting_fix" and cycle["auto_regress"]
     db.execute("""INSERT INTO test_cycles VALUES(?,?,?,?,?,?,?,?)
         ON CONFLICT(id) DO UPDATE SET revision=excluded.revision, status=excluded.status,
@@ -178,6 +192,9 @@ def save(db, cycle, *, bump=True):
          cycle["created_at"], cycle["updated_at"], 0 if watch else None))
     if cycle.get("chat"):
         chat_cycle.publish(db, cycle)
+    elif notify_batch:
+        from . import cycle_batches
+        cycle_batches.progress(db, cycle)
 
 
 def candidates(db, project, ids=None):
@@ -193,6 +210,10 @@ def candidates(db, project, ids=None):
 def stale(db, cycle):
     if cycle["signature"]:
         return ""
+    if cycle.get("batch_id") and cycle["runs"][-1].get("prerequisite_reports") and not cycle["runs"][-1]["report"]:
+        from . import cycle_batches
+        if reason := cycle_batches.dependency_issue(db, cycle):
+            return reason
     if "delegation" in cycle:
         from . import delegate_store
         reason = delegate_store.stale(db, cycle)

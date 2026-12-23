@@ -414,12 +414,12 @@ function checkTarget(data: Target): Target {
   return { ...data, title, environment, build, origin, ...buildOptions(data) }
 }
 
-export function EnvironmentFields({ target, set, automatic, delegated, reviewDisabled }: {
-  target: Target; set: (target: Target) => void; automatic?: boolean; delegated?: boolean; reviewDisabled?: boolean
+export function EnvironmentFields({ target, set, automatic, delegated, reviewDisabled, batch }: {
+  target: Target; set: (target: Target) => void; automatic?: boolean; delegated?: boolean; reviewDisabled?: boolean; batch?: boolean
 }) {
   return <>
     <div className="csLine">
-      <label className="csGrow">周期名称<input value={target.title} maxLength={120} placeholder="文章发布验收"
+      <label className="csGrow">{batch ? '批次名称' : '周期名称'}<input value={target.title} maxLength={120} placeholder="文章发布验收"
         onChange={e => set({ ...target, title: e.target.value })} /></label>
       <label className="csGrow">环境<input value={target.environment} maxLength={80} placeholder="QA-01"
         onChange={e => set({ ...target, environment: e.target.value })} /></label>

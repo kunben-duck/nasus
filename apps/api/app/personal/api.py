@@ -21,7 +21,7 @@ from .exports import MIME, export
 from .provider import Connection, ModelError
 from .storage import Conflict, Workspace, project_id
 from .tables import ImportCases, Selection, spreadsheet
-from .workflow import Action, Start, Workflow
+from .workflow import Action, ImportDocuments, Start, Workflow
 from .code_api import router as code_router
 from .code_service import CodeService
 from .agent_api import router as agent_router
@@ -193,6 +193,10 @@ def create_app(workspace: Workspace, web: Path, origin: str):
     def start(command: Start, key: CommandKey):
         if command.model_id is not None:
             raise Conflict("独立需求生成已停用，请在对话中向 nasus 发送需求。")
+        return flow.dispatch(key, command)
+
+    @app.post("/local/v1/designs/batch", status_code=201)
+    def import_documents(command: ImportDocuments, key: CommandKey):
         return flow.dispatch(key, command)
 
     @app.get("/local/v1/designs/{identifier}")

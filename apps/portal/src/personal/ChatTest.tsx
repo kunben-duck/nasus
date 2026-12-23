@@ -4,6 +4,7 @@ import type { RoleProps } from './tasks'
 import { matchesChat, preparationStatus, type ChatOrigin } from './delegation'
 import { cycleLabels, issueLabels, latestProblem, type Cycle } from './cycles'
 import { DelegateSetup } from './DelegateSetup'
+import { BatchProgress } from './CycleBatches'
 import { DelegateProgress, DelegateSupplement } from './DelegateProgress'
 import { MasterPlan } from './MasterPlan'
 import { CycleOutput } from './CycleOutput'
@@ -22,10 +23,12 @@ export function ChatTest({ chat, latest, project, projectId, busy, refresh, desi
   const [started, bind] = useState('')
   const [expanded, toggle] = useState<boolean>()
   const { proposal } = chat
-  const id = proposal.cycle_id || started
-  const design = designs.find(d => d.id === proposal.design_id && d.revision === proposal.design_revision)
+  const batch = proposal.requirements
+  const id = (batch ? proposal.batch_id : proposal.cycle_id) || started
+  const selected = (batch ?? [proposal]).map(pin => designs.find(d => d.project_id === projectId &&
+    d.id === pin.design_id && d.revision === pin.design_revision && d.mode !== 'imported' && d.mode !== 'delegated'))
   const open = expanded ?? latest
-  const href = '#workspace/' + encodeURIComponent(project) + '/cycles/' + encodeURIComponent(id)
+  const href = '#workspace/' + encodeURIComponent(project) + '/cycles/' + (batch ? 'batch/' : '') + encodeURIComponent(id)
   const card = useRef<HTMLElement>(null)
   function reveal() {
     requestAnimationFrame(() => card.current?.scrollIntoView({ block: 'start' }))
@@ -34,12 +37,13 @@ export function ChatTest({ chat, latest, project, projectId, busy, refresh, desi
     {id ? <>
       <div className="cyLine">
         <button type="button" className="chatTestToggle" aria-expanded={open} onClick={() => toggle(!open)}>
-          <i aria-hidden="true">{open ? 'expand_more' : 'chevron_right'}</i>已授权全程测试
+          <i aria-hidden="true">{open ? 'expand_more' : 'chevron_right'}</i>{batch ? '已授权批量测试' : '已授权全程测试'}
         </button>
-        <a className="cyPush" href={href}>打开周期详情</a>
+        <a className="cyPush" href={href}>{batch ? '打开批次详情' : '打开周期详情'}</a>
       </div>
-      {open ? <LiveTest key={id} id={id} projectId={projectId} chat={chat} busy={busy} refresh={refresh} />
-        : <p className="cyHint">{proposal.summary || (proposal.status ? cycleLabels[proposal.status] : '已提交测试')}</p>}
+      {!open ? <p className="cyHint">{proposal.summary || (proposal.status ? cycleLabels[proposal.status] : '已提交测试')}</p>
+        : batch ? <BatchProgress key={id} id={id} projectId={projectId} project={project} expected={batch} />
+        : <LiveTest key={id} id={id} projectId={projectId} chat={chat} busy={busy} refresh={refresh} />}
     </> : setup ? <fieldset disabled={busy}>
       <DelegateSetup {...models} project={project} projectId={projectId} chat={chat} designs={designs}
         reconcile={refresh} cancel={() => configure(false)} done={cycleId => {
@@ -50,13 +54,13 @@ export function ChatTest({ chat, latest, project, projectId, busy, refresh, desi
         }} />
     </fieldset> : <>
       <div className="cyLine">
-        <strong>全程测试提案 · 需求 v{proposal.design_revision}</strong>
+        <strong>{batch ? '批量测试提案 · ' + batch.length + ' 条需求' : '全程测试提案 · 需求 v' + proposal.design_revision}</strong>
         <small className="cyPush">尚未执行</small>
       </div>
-      {design ? <>
-        <a href={'#' + design.id}>{design.title}</a>
+      {selected.every(design => !!design) ? <>
+        {selected.map(design => <a key={design.id} href={'#' + design.id}>{design.title}{batch && ' · v' + design.revision}</a>)}
         <p className="cyHint">核对需求和测试环境后再授权。测试会调用外部模型，可能产生费用。</p>
-        <button type="button" className="primary" disabled={busy || pending(design.status)}
+        <button type="button" className="primary" disabled={busy || selected.some(design => pending(design.status))}
           onClick={() => { configure(true); reveal() }}>设置环境并核对授权</button>
       </> : <p className="cyWarn">本轮需求版本已失效，请引用最新需求重新发起。</p>}
     </>}

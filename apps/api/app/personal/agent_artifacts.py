@@ -61,7 +61,7 @@ class Decision(Contract):
     selected: list[str] | None = Field(default=None, max_length=3000)
 
 
-def record_input(db, tid, turn, command):
+def record_input(db, tid, turn, command, *, batch=False):
     pid = one(db, "SELECT project_id FROM agent_tasks WHERE id=?", tid)[0]
     inputs = command.model_dump(exclude_none=True, include={"intent", "source_id", "design_id", "comparison"})
     inputs["requirement"] = command.message
@@ -92,7 +92,7 @@ def record_input(db, tid, turn, command):
     if options.get("root_id"):
         one(db, "SELECT id FROM code_roots WHERE id=? AND project_id=? AND active=1", options["root_id"], pid)
     if command.resources or command.design_id:
-        project_context.attach(db, pid, tid, inputs, command.resources)
+        project_context.attach(db, pid, tid, inputs, command.resources, batch=batch)
     start_work(db, tid, turn, inputs)
 
 

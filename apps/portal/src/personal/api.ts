@@ -80,6 +80,15 @@ export async function api<T>(path: string, body?: unknown, key?: string, method?
   return (await request(path, body, key, method)).json()
 }
 
+export async function downloadReport(path: string, name: string) {
+  const res = await readOutput(path, new AbortController().signal)
+  const link = document.createElement('a')
+  link.download = name
+  link.href = URL.createObjectURL(await res.blob())
+  link.click()
+  setTimeout(() => URL.revokeObjectURL(link.href), 30000)
+}
+
 export async function download(design: Design, format: string) {
   const result = await request(`designs/${design.id}/exports/${format}?revision=${design.revision}`)
   const a = document.createElement('a')

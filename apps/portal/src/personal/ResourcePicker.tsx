@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { errorText } from './api'
+import { batchLimit } from './batchPlan'
 import { fetchResources, MAX_RESOURCES, resourceKey, resourceLabels, type Resource, type ResourcePage } from './resources'
 import './resources.css'
 
@@ -39,11 +40,12 @@ export function ResourceChips({ items, remove }: { items: Resource[]; remove?: (
 
 type Props = {
   projectId?: string; project: string; taskId?: string; initial: Resource[]
-  oneRequirement?: boolean
+  requirementsOnly?: boolean
   choose: (items: Resource[]) => void; close: () => void
 }
 
-export function ResourcePicker({ projectId, project, taskId, initial, oneRequirement, choose, close }: Props) {
+export function ResourcePicker({ projectId, project, taskId, initial, requirementsOnly, choose, close }: Props) {
+  const limit = requirementsOnly ? batchLimit : MAX_RESOURCES
   const dialog = useRef<HTMLDialogElement>(null)
   const search = useRef<HTMLInputElement>(null)
   const [kind, setKind] = useState<Category>('requirement')
@@ -78,10 +80,9 @@ export function ResourcePicker({ projectId, project, taskId, initial, oneRequire
   }
 
   function select(item: Resource) {
-    if (oneRequirement) return setSelected([item])
     setSelected(current => {
       const others = current.filter(r => resourceKey(r) !== resourceKey(item))
-      return others.length < MAX_RESOURCES ? [...others, item] : current
+      return others.length < limit ? [...others, item] : current
     })
   }
 
@@ -91,7 +92,7 @@ export function ResourcePicker({ projectId, project, taskId, initial, oneRequire
       <button type="button" className="icon" aria-label="取消选择" onClick={close}><i aria-hidden="true">close</i></button>
     </header>
     <div className="resourceKinds" role="group" aria-label="资料类型">
-      {categories.filter(category => !oneRequirement || category === 'requirement').map(category =>
+      {categories.filter(category => !requirementsOnly || category === 'requirement').map(category =>
         <button type="button" key={category} aria-pressed={category === kind}
         onClick={() => { setKind(category); setOffset(0) }}>{resourceLabels[category]}</button>)}
     </div>
@@ -110,7 +111,7 @@ export function ResourcePicker({ projectId, project, taskId, initial, oneRequire
               const changed = previous && previous.revision !== item.revision
               return <label key={resourceKey(item)}>
                 <input type="checkbox" checked={!!previous && !changed}
-                  disabled={oneRequirement ? item.kind !== 'requirement' : !previous && selected.length >= MAX_RESOURCES}
+                  disabled={(requirementsOnly && item.kind !== 'requirement') || (!previous && selected.length >= limit)}
                   onChange={e => e.target.checked ? select(item) : remove(item)} />
                 <span><strong>{item.title}</strong>
                   <small>{[resourceLabels[item.kind], item.subtitle, changed && '版本已更新，勾选替换旧引用'].filter(Boolean).join(' · ')}</small>
@@ -124,10 +125,10 @@ export function ResourcePicker({ projectId, project, taskId, initial, oneRequire
       <button type="button" disabled={offset + pageSize >= total} onClick={() => setOffset(offset + pageSize)}>下一页</button>
     </div>}
     <ResourceChips items={selected} remove={remove} />
-    <small>{oneRequirement ? '全程测试请选择一份已保存的需求。授权后才会将需求交给外部模型。'
+    <small>{requirementsOnly ? '可多选需求进行批量测试。统一授权后才会将需求交给外部模型。'
       : '引用' + resourceLabels[kind] + '后，发送消息时会向外部模型提供' + context[kind] + '。'}</small>
     <footer>
-      <small role="status">已选 {selected.length} / {oneRequirement ? 1 : MAX_RESOURCES}</small>
+      <small role="status">已选 {selected.length} / {limit}</small>
       <button type="button" onClick={close}>取消</button>
       <button type="button" className="primary" disabled={!initial.length && !selected.length}
         onClick={() => choose(selected)}>{selected.length ? '确认引用' : '清除引用'}</button>

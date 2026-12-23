@@ -6,7 +6,7 @@ import logging
 import time
 from threading import Event, Thread
 
-from . import (browser_environment, cycle_events, cycle_execution, cycle_login, cycle_quality, cycle_runner,
+from . import (browser_environment, cycle_batches, cycle_events, cycle_execution, cycle_login, cycle_quality, cycle_runner,
                cycle_store as store, delegate_store)
 from .storage import Conflict, new_id
 
@@ -112,19 +112,21 @@ class CycleService:
         self.stop = Event()
         self.wake = Event()
         self.worker = Thread(target=self._loop, name="personal-cycles", daemon=True)
+        self.companion = Thread(target=self._loop, args=(True,), name="personal-batches", daemon=True)
         self.watcher = Thread(target=self._watch, name="personal-builds", daemon=True)
 
     def start(self):
         with self.ws.transaction(write=True) as db:
             recover(db)
         self.worker.start()
+        self.companion.start()
         self.watcher.start()
 
     def close(self):
         self.stop.set()
         self.wake.set()
         self.logins.close()
-        for thread in (self.worker, self.watcher):
+        for thread in (self.worker, self.companion, self.watcher):
             thread.join(timeout=2)
 
     def dispatch(self, project, command, key, identifier=None):
@@ -143,7 +145,9 @@ class CycleService:
         with self.ws.transaction(write=True) as db:
             if prior := store.replay(db, key, digest):
                 return {"id": prior}
-            if identifier:
+            if isinstance(command, cycle_batches.Batch):
+                result = cycle_batches.create(db, project, command, key, digest, self.logins)
+            elif identifier:
                 cycle = store.get(db, project, identifier)
                 if expired:
                     store.check_action(db, cycle, command)
@@ -155,15 +159,17 @@ class CycleService:
                     _manual_event(db, cycle, command.action)
             else:
                 cycle = store.new(db, project, command, logins=self.logins)
-            store.save(db, cycle)
-            db.execute("INSERT INTO cycle_receipts VALUES(?,?,?)", (key, digest, cycle["id"]))
+            if not isinstance(command, cycle_batches.Batch):
+                store.save(db, cycle)
+                result = cycle["id"]
+                db.execute("INSERT INTO cycle_receipts VALUES(?,?,?)", (key, digest, result))
         self.wake.set()
-        return {"id": cycle["id"]}
+        return {"id": result}
 
-    def _loop(self):
+    def _loop(self, companion=False):
         while not self.stop.is_set():
             try:
-                if self.run_next():
+                if self.run_next(companion=companion):
                     continue
             except Exception:
                 LOG.exception("Cycle scheduler failed")
@@ -239,19 +245,19 @@ class CycleService:
                 db.execute("UPDATE test_cycles SET next_check=? WHERE id=?",
                            (time.time() + WATCH_SECONDS, cycle["id"]))
 
-    def run_next(self):
+    def run_next(self, *, companion=False):
         with self.ws.transaction(write=True) as db:
-            row = db.execute("""SELECT data FROM test_cycles WHERE status='queued'
-                                ORDER BY updated_at,rowid LIMIT 1""").fetchone()
-            if not row:
+            cycle = cycle_batches.next_ready(db, companion=companion)
+            if not cycle:
                 return False
-            cycle = json.loads(row[0])
             run = cycle["runs"][-1]
             cycle.update(status="running", _active=True, stale_reason=store.stale(db, cycle))
             run["started_at"] = run["started_at"] or store.now()
             cycle_execution.event(db, cycle, run["id"], "controller", "nasus", "activity.started",
                                   "开始执行 · " + run["build"])
             store.save(db, cycle)
+        if cycle.get("batch_id"):
+            self.wake.set()
         try:
             if delegate_store.preparing(cycle):
                 from . import delegate_flow

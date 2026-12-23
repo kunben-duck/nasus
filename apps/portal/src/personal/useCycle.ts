@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, errorText } from './api'
 import { cyclePath, cycleReadDelay, type Action, type Cycle, type CycleSummary } from './cycles'
+import type { Batch, BatchSummary } from './batchPlan'
 
 // Poll after each response. Project/cycle changes and writes retire the old reader.
-export function useReading<T extends Cycle | CycleSummary[]>(path: string, inline = false) {
+export function useReading<T extends Cycle | CycleSummary[] | Batch | BatchSummary[]>(path: string, inline = false) {
   const [version, setVersion] = useState(0)
   const [state, setState] = useState<{ version: number; value?: T; error?: string }>({ version: -1 })
   useEffect(() => {
@@ -15,7 +16,13 @@ export function useReading<T extends Cycle | CycleSummary[]>(path: string, inlin
         const value = await api<T>(path)
         if (disposed) return
         setState({ value, version })
-        if (!Array.isArray(value)) delay = cycleReadDelay(value, inline)
+        if (!Array.isArray(value)) {
+          if ('items' in value) {
+            if (value.status === 'released') delay = undefined
+            else if (value.status === 'running') delay = 1500
+            else if (inline) delay = 30000
+          } else delay = cycleReadDelay(value, inline)
+        }
       } catch (e) {
         if (disposed) return
         setState(old => ({ ...old, version, error: errorText(e) }))

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
-import { errorText, statusLabels, type Status } from './api'
+import { errorText, pending, statusLabels, type Status } from './api'
+import { batchLimit, type RequirementRef } from './batchPlan'
 import { codeURL, localTime } from './code'
 import { fetchResources, resourceKey, type Resource, type ResourcePage } from './resources'
 import { caseLink } from './tasks'
@@ -20,6 +21,7 @@ type Props = {
   open: (path: string) => void; attach: (resource: Resource) => void
   importCases: () => void; importDocument: () => void; busy: boolean
   delegate?: (id: string) => void
+  startBatch?: (refs: RequirementRef[]) => void
 }
 const pageSize = 30
 
@@ -49,8 +51,9 @@ function origin(item: Resource) {
   if (item.kind === 'report') return '代码分析'
 }
 
-function LibraryRow({ item, busy, project, open, attach, delegate }: Pick<Props, 'busy' | 'project' | 'open' | 'attach' | 'delegate'> & {
+function LibraryRow({ item, busy, project, open, attach, delegate, batch }: Pick<Props, 'busy' | 'project' | 'open' | 'attach' | 'delegate'> & {
   item: Resource
+  batch?: { checked: boolean; disabled: boolean; toggle: () => void }
 }) {
   const path = pathFor(item, project)
   const sourceTask = item.task_id && item.kind !== 'draft' && item.kind !== 'scope'
@@ -58,11 +61,17 @@ function LibraryRow({ item, busy, project, open, attach, delegate }: Pick<Props,
     : item.kind === 'import' ? '查看本批' : '查看'
   const meta = [origin(item), item.subtitle, item.updated_at && localTime(item.updated_at)].filter(Boolean)
   return <li className="libraryRow">
-    <div className="libraryRecord">
-      <button className="libraryTitle" title={item.title} disabled={busy} onClick={() => open(path)}>
-        {item.title}
-      </button>
-      <small>{meta.join(' · ')}</small>
+    <div className="libraryEntry">
+      {batch && <label className="librarySelect">
+        <input type="checkbox" aria-label={'选择需求 ' + item.title} checked={batch.checked}
+          disabled={busy || batch.disabled} onChange={batch.toggle} />
+      </label>}
+      <div className="libraryRecord">
+        <button className="libraryTitle" title={item.title} disabled={busy} onClick={() => open(path)}>
+          {item.title}
+        </button>
+        <small>{meta.join(' · ')}</small>
+      </div>
     </div>
     <span className="libraryBadge" data-state={item.status}>{badge(item)}</span>
     <div className="libraryActions">
@@ -82,12 +91,13 @@ export function ProjectLibrary(props: Props) {
   return <LibraryList key={props.page + ':' + (props.projectId ?? props.project)} {...props} />
 }
 
-function LibraryList({ page, projectId, project, version, open, attach, delegate, importCases, importDocument, busy }: Props) {
+function LibraryList({ page, projectId, project, version, open, attach, delegate, startBatch, importCases, importDocument, busy }: Props) {
   const info = pages[page]
   const [filter, setFilter] = useState<Filter>('all')
   const [query, setQuery] = useState('')
   const [offset, setOffset] = useState(0)
   const [reload, setReload] = useState(0)
+  const [selected, select] = useState<RequirementRef[]>([])
   const [result, setResult] = useState<{ key: string; data?: ResourcePage; error?: string }>()
   const imports = filter === 'imports'
   const kind = imports ? 'import' : info.kind
@@ -97,6 +107,18 @@ function LibraryList({ page, projectId, project, version, open, attach, delegate
   const data = current?.data
   const search = imports ? '搜索导入文件或工作表' : info.search
   const disabled = busy || !project.trim()
+  const batching = page === 'requirements' && projectId && startBatch
+
+  function batchControl(item: Resource) {
+    if (!batching || item.kind !== 'requirement') return
+    const checked = selected.some(r => r.design_id === item.id)
+    return {
+      checked,
+      disabled: !checked && (!item.revision || pending(item.status as Status) || selected.length >= batchLimit),
+      toggle: () => select(checked ? selected.filter(r => r.design_id !== item.id)
+        : [...selected, { design_id: item.id, design_revision: item.revision! }]),
+    }
+  }
 
   useEffect(() => {
     if (!data?.pending) return
@@ -149,6 +171,13 @@ function LibraryList({ page, projectId, project, version, open, attach, delegate
       </div>}
       <input type="search" maxLength={300} value={query} placeholder={search} aria-label={search}
         onChange={e => { setQuery(e.target.value); setOffset(0) }} disabled={!projectId} />
+      {batching && <>
+        <small role="status">{selected.length ? '已选 ' + selected.length + ' / ' + batchLimit + ' 份' : '勾选 2 至 ' + batchLimit + ' 份需求，一次授权'}</small>
+        {selected.length > 0 && <button disabled={busy} onClick={() => select([])}>清空选择</button>}
+        <button className="libraryDelegate" disabled={busy || selected.length < 2} onClick={() => startBatch(selected)}>
+          <i aria-hidden="true">playlist_play</i>批量全程测试
+        </button>
+      </>}
     </div>
     {data?.pending && <p className="muted" role="status">正在生成回归报告，完成后会自动显示。</p>}
     {current?.error ? <div className="error" role="alert">{current.error}
@@ -159,7 +188,8 @@ function LibraryList({ page, projectId, project, version, open, attach, delegate
           共 {data.total} {imports ? '批' : '条'}{data.total > pageSize && ' · 当前 ' + (offset + 1) + '–' + (offset + data.items.length)}
         </div>
         <ul className="libraryRows">{data.items.map(item =>
-          <LibraryRow key={resourceKey(item)} item={item} project={project} busy={busy} open={open} attach={attach} delegate={delegate} />
+          <LibraryRow key={resourceKey(item)} item={item} project={project} busy={busy} open={open} attach={attach}
+            delegate={delegate} batch={batchControl(item)} />
         )}</ul>
         {data.total > pageSize && <div className="libraryPages">
           <button disabled={!offset} onClick={() => setOffset(offset - pageSize)}>上一页</button>

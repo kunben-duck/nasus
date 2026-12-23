@@ -10,6 +10,7 @@ import {
   defaultTaskOptions, taskLabels, taskPending, type Comparison, type ModelRoles, type TaskCommand, type TaskDetail, type TaskOptions,
 } from './tasks'
 import { ProjectLibrary } from './ProjectLibrary'
+import { batchLimit, batchSetupRoute, type RequirementRef } from './batchPlan'
 import { MAX_RESOURCES, resourceKey, type Resource } from './resources'
 import { ProjectDialog } from './ProjectDialog'
 import { SkillManager } from './useProjectSkills'
@@ -62,7 +63,7 @@ export function App() {
     page === 'cases' || path.includes('/case/') || design?.mode === 'imported' ? 'cases' : 'requirements'
   const [version, setVersion] = useState(0)
   const [newProject, setNewProject] = useState(false)
-  const [saved, setSaved] = useState<{ id: string; count?: number }>()
+  const [saved, setSaved] = useState<{ id: string; count?: number; batch?: RequirementRef[] }>()
   const lastChats = useRef(new Map<string, string>())
   const [task, setTask] = useState<TaskDetail>()
   const [taskOptions, setTaskOptions] = useState(defaultTaskOptions)
@@ -204,8 +205,9 @@ export function App() {
     const options = previous?.options ?? defaultTaskOptions
     const resources = new Map(options.resources?.map(r => [resourceKey(r), r]))
     if (resource) resources.set(resourceKey(resource), resource)
-    if (resources.size > MAX_RESOURCES) {
-      setError('每条消息最多引用 ' + MAX_RESOURCES + ' 项资料，请先在对话中移除部分引用。')
+    const limit = options.intent === 'delegate' ? batchLimit : MAX_RESOURCES
+    if (resources.size > limit) {
+      setError('每条消息最多引用 ' + limit + ' 项资料，请先在对话中移除部分引用。')
       return
     }
     setEditing(false)
@@ -389,10 +391,11 @@ export function App() {
           onClick={() => void navigate(workspacePath(project, 'reports'))}>回归报告</button>
       </nav>}
       {saved && <div className="libraryNotice" role="status">
-        {saved.count === undefined ? '已保存到需求库' : '已导入 ' + saved.count + ' 条历史用例'}
-        <button onClick={() => void navigate(saved.id)}>{saved.count === undefined ? '查看需求' : '查看本批'}</button>
+        {saved.batch ? '已保存 ' + saved.batch.length + ' 条需求到需求库'
+          : saved.count === undefined ? '已保存到需求库' : '已导入 ' + saved.count + ' 条历史用例'}
+        <button onClick={() => void navigate(saved.id)}>{saved.batch ? '查看需求库' : saved.count === undefined ? '查看需求' : '查看本批'}</button>
         {delegate && saved.count === undefined && <button className="libraryDelegate"
-          onClick={() => delegate(saved.id)}>交给 nasus 全程测试</button>}
+          onClick={() => saved.batch ? cycleRoute(batchSetupRoute(saved.batch)) : delegate(saved.id)}>交给 nasus 全程测试</button>}
         <button aria-label="关闭提示" onClick={() => setSaved(undefined)}><i aria-hidden="true">close</i></button>
       </div>}
       {!enabled && taskPath && <p className="error taskError">nasus 对话功能已停用。你仍可查看历史对话，重新启用后即可继续。</p>}
@@ -417,6 +420,7 @@ export function App() {
           onAsk={text => void navigate(workspacePath(project, 'task'), { prefill: text })} />
       </Suspense> : library ? <ProjectLibrary page={library} projectId={taskProjectId} project={project} version={version}
         open={id => void navigate(id)} attach={attach} busy={busy} delegate={delegate}
+        startBatch={enabled ? refs => cycleRoute(batchSetupRoute(refs)) : undefined}
         importCases={() => setImporting('cases')} importDocument={() => setImporting('requirement')} />
       : codeProject ? <Suspense fallback={<p className="detail muted">正在读取代码目录…</p>}>
         <CodePanel key={codeProject} project={codeProject} refresh={refresh} attach={attach}
@@ -492,6 +496,25 @@ export function App() {
     }} />}
     {importing && <Suspense><FileImport project={project} mode={importing} close={() => setImporting(undefined)}
       onDelegate={delegate && (id => { setImporting(undefined); delegate(id) })}
+      onBatch={(pins, files, prepare) => {
+        setImporting(undefined)
+        if (prepare && importing === 'requirement') {
+          cycleRoute(batchSetupRoute(pins))
+          return
+        }
+        if (prepare) {
+          const refs = pins.map((pin, i): Resource => ({
+            kind: 'requirement', id: pin.design_id, revision: pin.design_revision, title: files[i].name,
+          }))
+          setSource(undefined)
+          if (prompt.trim() === '请根据所附需求设计测试用例。') setPrompt('')
+          setTaskOptions({ ...taskOptions, intent: 'delegate', parallel_review: false,
+            resources: [...(taskOptions.resources ?? []), ...refs] })
+        } else {
+          setSaved({ id: workspacePath(project, 'requirements'), batch: pins })
+        }
+        void reload()
+      }}
       onText={file => {
         setSource(file)
         if (!prompt.trim() && !taskOptions.intent) setPrompt('请根据所附需求设计测试用例。')

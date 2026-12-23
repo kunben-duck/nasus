@@ -4,8 +4,8 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 
 from . import (agent_service, controller_plan, cycle_execution as execution, cycle_intent, cycle_store as store,
-               delegate_acceptance as acceptance, delegate_checks as checks, delegate_clarify, delegate_contract,
-               delegate_coverage, delegate_explore, delegate_html,
+               delegate_acceptance as acceptance, delegate_batch, delegate_checks as checks, delegate_clarify,
+               delegate_contract, delegate_coverage, delegate_explore, delegate_html,
                delegate_model as model,
                delegate_repair as repair, delegate_scope as scope,
                delegate_store as state, node_output, planning, provider)
@@ -289,6 +289,12 @@ def _planning(service, cycle, d, work, brief):
             planner.output("已逐项识别完整页面操作和断言，按整组操作比对历史用例。")
         d["questions"] = plan["questions"] = delegate_clarify.pending(d, plan["questions"], brief, planner)
         repair.plan(d, work, brief, plan, planner, literal=literal)
+    if cycle.get("batch_id") and work["points"] and not d["questions"]:
+        with service.ws.transaction() as db:
+            shared = delegate_batch.draft_reads(db, cycle, brief)
+        if shared:
+            d["generated"] = len(work["rows"]) - d["reused"]
+            planner.output(f"本批已有 {shared} 条匹配的只读接口用例，沿用草稿并独立复核。")
     if d["points"]:
         planner.output("、".join(d["points"])[:1500])
     work["requires"] = [planner.done(f"规划 {len(d['points'])} 个测试点 · 复用 {d['reused']} 条")]
@@ -468,8 +474,10 @@ def _publish(db, cycle):
     scope.validate(db, cycle["project_id"], work["context"])
     if not acceptance.valid(d):
         raise Conflict("验收条件与已复核的原文关联发生变化，未纳入执行。")
+    basis = state.execution_basis(cycle)
+    origins = delegate_batch.bind(db, cycle) if cycle.get("batch_id") else {}
     refs = scope.publish(db, cycle["project_id"], d["design_id"], d["design_revision"],
-                         state.execution_basis(cycle), work["rows"], cycle["id"], acceptance.sources(d))
+                         basis, work["rows"], cycle["id"], acceptance.sources(d))
     if d.get("p6"):
         repair.bind(d, work["rows"], refs)
     store.bind(db, cycle, refs, browser_authorized=cycle["browser_authorized"])
@@ -477,6 +485,8 @@ def _publish(db, cycle):
         if case["content"] != row["content"]:
             raise Conflict("纳入内容已变化，请重新核对。")
         case.update(plan, basis=row["source"], reused=bool(row.get("case_id")))
+        if owner := origins.get(case["case_id"]):
+            case["batch_source_cycle_id"] = owner
         if "exploration" in d:
             path = d["exploration"]["links"][index]["path"]
             if (not case["auto_ui"] or plan["steps"] != cycle_intent.plan(row["content"], cycle["entry_path"])
@@ -487,7 +497,10 @@ def _publish(db, cycle):
             case["based_on"] = row["based_on"]
         payload = dict(**case["content"], id=case["case_id"], number=case["number"], point=row["point"],
                        version=case["revision"], state="confirmed")
-        execution.event(db, cycle, *node, "case.updated", "复用历史用例" if case["reused"] else "nasus 自动纳入", payload)
+        label = "复用历史用例" if case["reused"] else "nasus 自动纳入"
+        execution.event(db, cycle, *node, "case.updated", "复用本批其他需求的用例设计" if owner else label, payload)
+    if origins:
+        controller_plan.change(cycle, f"复用本批其他需求的 {len(origins)} 条用例设计，独立执行并收集证据")
     run.update(case_ids=[r.case_id for r in refs], admission=node[0])
     if "_skills" in cycle:
         controller_plan.bind(cycle)

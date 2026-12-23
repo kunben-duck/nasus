@@ -24,12 +24,13 @@ test('chat authorization pins one original turn and revision without inheriting 
   }
 })
 
-test('the test shortcut accepts plain text, one requirement or one document, independently of regular chat', () => {
+test('the test shortcut accepts plain text, multiple distinct requirement references or a document', () => {
   const shortcut = { intent: 'delegate' }
-  const requirement = { kind: 'requirement' }
+  const requirement = { kind: 'requirement', id: 'first' }
   assert.equal(testInputError(shortcut, [], false), '')
   assert.equal(testInputError(shortcut, [], true), '')
   assert.equal(testInputError(shortcut, [requirement], false), '')
+  assert.equal(testInputError(shortcut, [requirement, { ...requirement, id: 'second' }], false), '')
   assert(testInputError(shortcut, [requirement], true))
   assert(testInputError(shortcut, [requirement, requirement], false))
   assert(testInputError(shortcut, [{ kind: 'case' }], false))
@@ -81,6 +82,8 @@ test('chat offers JSON-only models a separate proposal, restores attached cycles
   global.document = { querySelector: () => ({ content: '' }) }
   t.after(() => { delete global.document })
   const { TaskPanel } = await server.ssrLoadModule('/src/personal/TaskPanel.tsx')
+  const { FileImport } = await server.ssrLoadModule('/src/personal/FileImport.tsx')
+  const { ResourcePicker } = await server.ssrLoadModule('/src/personal/ResourcePicker.tsx')
   const { I18nProvider } = await server.ssrLoadModule('/src/shared/i18n/I18nProvider.tsx')
   const { ChatTest } = await server.ssrLoadModule('/src/personal/ChatTest.tsx')
   const { ReportView, RunControls } = await server.ssrLoadModule('/src/personal/TestCycles.tsx')
@@ -105,6 +108,33 @@ test('chat offers JSON-only models a separate proposal, restores attached cycles
   assert.match(collapsed, /通过 3\/4，失败 1/)
   assert.match(collapsed, /#workspace\/%E9%A1%B9%E7%9B%AE%20A\/cycles\/cycle-8/)
   assert.doesNotMatch(collapsed, /正在读取测试进度|设置环境并核对授权/)
+  const designs = [design, { ...design, id: 'd2', title: '检查配送' }]
+  const requirements = designs.map(d => ({ design_id: d.id, design_revision: d.revision }))
+  const multiple = { ...chat, proposal: { ...proposal, requirements } }
+  const group = render(element(ChatTest, { ...props, designs, chat: multiple, latest: true }))
+  assert.match(group, /批量测试提案 · 2 条需求/)
+  assert.match(group, /查询订单.*检查配送.*设置环境并核对授权/s)
+  const staleGroup = render(element(ChatTest, { ...props, chat: multiple, latest: true }))
+  assert.match(staleGroup, /需求版本已失效/)
+  assert.doesNotMatch(staleGroup, /设置环境并核对授权/)
+  const batch = { ...chat, proposal: { ...multiple.proposal, batch_id: 'batch-1', summary: '已出报告 1/2' } }
+  const restored = render(element(ChatTest, { ...props, chat: batch, latest: false }))
+  assert.match(restored, /已出报告 1\/2/)
+  assert.match(restored, /#workspace\/%E9%A1%B9%E7%9B%AE%20A\/cycles\/batch\/batch-1/)
+  assert.doesNotMatch(restored, /设置环境并核对授权/)
+  const resources = designs.map(d => ({ kind: 'requirement', title: d.title, id: d.id, revision: d.revision }))
+  const multiInput = render(element(I18nProvider, null, element(TaskPanel, {
+    ...props, designs, options: { mode: 'auto', intent: 'delegate', resources }, prompt: '',
+  })))
+  assert.match(multiInput, /class="primary">准备批量测试/)
+  assert.doesNotMatch(multiInput, /role="alert"/)
+  const picker = render(element(ResourcePicker, { ...props, initial: resources, requirementsOnly: true }))
+  assert.match(picker, /已选 2 \/ 20/)
+  assert.doesNotMatch(picker, /<button[^>]*>用例</)
+  for (const mode of ['attachment', 'requirement']) {
+    assert.match(render(element(FileImport, { ...props, mode })), /<input[^>]*type="file"[^>]*multiple=/)
+  }
+  assert.doesNotMatch(render(element(FileImport, { ...props, mode: 'cases' })), /multiple=/)
   const report = { id: 'r', markdown: '本轮结果', eligible: true, blockers: [] }
   const run = { id: 'run', build: '1', report }
   const view = { cycle: { status: 'awaiting_signoff', build: '1', history: [] }, run, latest: true }

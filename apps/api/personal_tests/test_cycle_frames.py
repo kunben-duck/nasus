@@ -52,7 +52,7 @@ class CycleFrameTests(unittest.TestCase):
             original = cycle_events.events(db, "second")
             db.executescript("DROP TABLE cycle_frames; DROP TABLE cycle_frame_nodes; PRAGMA user_version=9;")
         with Workspace(self.home).transaction(write=True) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 10)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 11)
             self.append(db)
         with Workspace(self.home).transaction() as db:
             self.assertEqual(cycle_events.events(db, "second"), original)

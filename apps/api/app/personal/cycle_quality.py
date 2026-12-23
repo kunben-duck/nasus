@@ -354,6 +354,8 @@ def _delegated_scope(cycle, coverage):
                   "| --- | --- | --- |"])
     for case in cycle["cases"]:
         origin = "复用" if case["reused"] else "自动生成"
+        if sibling := case.get("batch_source_cycle_id"):
+            origin = f"复用本批周期 {sibling} 的用例设计，独立执行"
         if prior := case.get("based_on"):
             origin = f"基于 {prior['case_id']} v{prior['revision']} 另建"
         lines.append(_row(case["number"], origin, case.get("basis", "无有效依据")))
