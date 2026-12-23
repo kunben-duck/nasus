@@ -202,6 +202,8 @@ class Workspace:
             db.execute("""CREATE INDEX IF NOT EXISTS cases_by_number ON cases(
                        lower(coalesce(nullif(number,''),'TC-'||substr(id,1,12))))""")
             # Additive preferences preserve existing projects and their frozen cycles.
+            db.execute("""CREATE TABLE IF NOT EXISTS browser_preference (
+                id INTEGER PRIMARY KEY CHECK(id=1), path TEXT NOT NULL, revision INTEGER NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS disabled_skills (
                 project_id TEXT NOT NULL REFERENCES projects, skill_id TEXT NOT NULL,
                 PRIMARY KEY(project_id,skill_id))""")

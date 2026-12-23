@@ -103,7 +103,8 @@ class CompoundDeliveryTests(unittest.TestCase):
         else:
             self.fail("Explicit action group should be drafted from the original instruction")
 
-    def browser_result(self, origin, case, progress, *, allow_writes, frame, stopping):
+    def browser_result(self, origin, case, progress, *, allow_writes, frame, stopping, browser_path):
+        self.assertEqual(browser_path, "")
         self.assertFalse(allow_writes)
         expected = ["open", "click", "fill", "expect_value"] if case["basis"] == SOURCE else ["open", "click", "expect_text"]
         self.assertEqual([s["action"] for s in case["steps"]], expected)

@@ -24,7 +24,7 @@ a = Analysis(
     pathex=[str(root)],
     datas=[
         (str(root / "output/personal/portal"), "portal"),
-        *copy_metadata("keyring"), *metadata, *collect_data_files("langchain_openai"),
+        *copy_metadata("keyring"), *copy_metadata("playwright"), *metadata, *collect_data_files("langchain_openai"),
     ],
     binaries=collect_dynamic_libs("sqlite_vec"),
     hiddenimports=[

@@ -6,15 +6,16 @@ from .storage import Conflict
 
 
 def run_ui(service, cycle, case, progress, frame):
-    from . import cycle_ui_runner
+    from . import browser_environment, cycle_ui_runner
     if not cycle.get("browser_authorized"):
         raise Conflict("缺少浏览器操作授权。")
     if case.get("auto_ui"):
         case = {**case, "entry_path": cycle["entry_path"]}
     if cycle.get("login_required"):
         return service.logins.execute_ui(cycle, case, progress, frame=frame, stopping=service.stop.is_set)
+    path, _ = browser_environment.preference(service.ws)
     return cycle_ui_runner.execute(cycle["origin"], case, progress, allow_writes=cycle["allow_writes"],
-                                   frame=frame, stopping=service.stop.is_set)
+                                   frame=frame, stopping=service.stop.is_set, browser_path=path)
 
 
 def run_http(service, cycle, case, progress, frame):

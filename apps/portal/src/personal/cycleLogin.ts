@@ -2,8 +2,18 @@ import { startAddress } from './cycleConfig.ts'
 import type { Cycle } from './cycles'
 
 export type LoginWindow = {
-  state: 'none' | 'opening' | 'pending' | 'ready' | 'expired'
+  state: 'none' | 'opening' | 'pending' | 'ready' | 'expired' | 'failed'
   login_id: string; message: string
+  stage?: string; code?: string; suggestion?: string
+}
+
+const names: Record<LoginWindow['state'], string> = {
+  none: '尚未登录', opening: '正在打开窗口…', pending: '等待手动登录', ready: '已确认登录',
+  expired: '登录已失效', failed: '窗口启动失败',
+}
+
+export function loginStatus(info: LoginWindow) {
+  return info.state === 'failed' && info.stage === 'navigation' ? '业务入口访问失败' : names[info.state]
 }
 
 // A window number only identifies a dedicated, running window in the local launcher.

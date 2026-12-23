@@ -5,6 +5,7 @@ import {
   type Binding, type Candidate, type Cycle, type HttpStep, type Start, type UIStep,
 } from './cycles'
 import { blankTarget, buildOptions, checkPath, checkSecrets, type Target } from './cycleConfig'
+import { BrowserEnvironment } from './BrowserEnvironment'
 import './cycle-setup.css'
 
 type Draft = { item: Candidate; ui: boolean; steps: InputStep[]; browser: UIStep[] }
@@ -482,6 +483,7 @@ function VerifyPlan({ target, plan, cycle, submit, edit, busy }: {
     <p>{target.auto_bug ? '自动提本地缺陷单' : '人工确认提单'} · {target.auto_regress ? '新构建自动回归' : '手动启动回归'} · {target.parallel_review ? '并行模型复核，可能计费' : '未开启模型复核'}</p>
     {target.origin.toLowerCase().startsWith('http:') && <p className="csWarn">此目标使用明文 HTTP，测试数据可能被读取。</p>}
     {cycle && <p>本次会按既有授权重新运行全部原用例和新增用例。</p>}
+    {!!ui && <BrowserEnvironment />}
     {!!ui && <div className="csPrivacy">
       <strong>浏览器操作与实时画面</strong>
       <p>仅访问目标同源页面。画面会在本机保存以供回放，可能包含页面上的个人信息。请使用隔离的测试数据。</p>

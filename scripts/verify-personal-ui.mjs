@@ -81,7 +81,7 @@ async function connect(url) {
       headers: { 'X-Personal-Session': session, 'Idempotency-Key': randomUUID(),
         'Content-Type': file ? 'application/octet-stream' : 'application/json' },
       body: file ? body : JSON.stringify(body),
-      signal: AbortSignal.timeout(path.endsWith('/login') ? 60000 : 15000),
+      signal: AbortSignal.timeout(path === 'browser/check' ? 90000 : path.endsWith('/login') ? 60000 : 15000),
     })
     if (expectedError) {
       assert.equal(response.status, expectedError, path)
@@ -216,7 +216,7 @@ async function verifyHandoff(api, { path, detail }) {
   await sign(api, path, retested)
 }
 
-async function launch(home, fixture, verify) {
+async function launch(home, fixture, verify, env = process.env) {
   const useDesktop = packaged && !fixture
   const exe = useDesktop ? executable : python
   assert.ok(existsSync(exe), 'Missing executable: ' + exe)
@@ -228,7 +228,7 @@ async function launch(home, fixture, verify) {
     ...(useDesktop ? [] : ['-m', 'apps.api.app.personal']),
     '--data-dir', home, '--port', '0', '--no-browser', '--no-tray',
   ]
-  const app = spawn(exe, args, { cwd: useDesktop ? home : process.cwd(), stdio: 'inherit', windowsHide: true })
+  const app = spawn(exe, args, { cwd: useDesktop ? home : process.cwd(), env, stdio: 'inherit', windowsHide: true })
   const exit = once(app, 'exit')
   try {
     for (let n = 0; n < 600; n++) {
@@ -239,11 +239,73 @@ async function launch(home, fixture, verify) {
     assert.ok(existsSync(marker), 'Timed out starting nasus')
     const port = readFileSync(marker, 'ascii').trim()
     assert.match(port, /^\d+$/)
-    return await verify(await connect('http://127.0.0.1:' + port))
+    return await verify(await connect('http://127.0.0.1:' + port), port)
   } finally {
     if (app.exitCode === null) app.kill(win ? 'SIGTERM' : 'SIGINT')
     await exit
   }
+}
+
+// Give only the app an invalid browser override. The independent UI driver
+// still has a working engine, so it can repair the setting like a user.
+async function verifyBrowserSettings(home, url) {
+  const missing = join(home, 'missing', win ? 'chrome.exe' : 'chromium')
+  const override = { ...process.env, NASUS_PERSONAL_CHROMIUM: missing }
+  const saved = await launch(home, false, async (api, port) => {
+    const initial = await api('browser/environment')
+    assert.equal(initial.mode, 'auto')
+    assert.equal(initial.override, missing)
+    assert.ok(initial.driver_version)
+    const detected = initial.candidates.find(c => c.available && ['system', 'playwright'].includes(c.source))
+    if (win && !process.env.NASUS_PERSONAL_CHROMIUM) assert.ok(detected, 'No installed Windows browser detected')
+    const browser = process.env.NASUS_PERSONAL_CHROMIUM || detected?.path
+    assert.ok(browser && existsSync(browser), 'A local Chrome, Edge or Chromium is required for the portal check')
+    const project = '浏览器环境验收'
+    const { id } = await api('projects', { name: project })
+    const path = 'projects/' + id + '/cycles/login'
+    const login = action => api(path, { action, url })
+    await login('open')
+    let failed = await login('status')
+    for (let n = 0; n < 100 && failed.state === 'opening'; n++) {
+      await pause(150)
+      failed = await login('status')
+    }
+    assert.equal(failed.state, 'failed', 'A startup failure must not appear as an expired login')
+    assert.equal(failed.stage, 'path')
+    assert.equal(failed.code, 'not_found')
+    assert.ok(failed.message && failed.suggestion)
+    const tester = spawn(python, ['scripts/verify_personal_browser.py', port, new URL(url).port,
+      project, browser, missing], { stdio: 'inherit', windowsHide: true })
+    const [status] = await once(tester, 'exit')
+    assert.equal(status, 0, 'Browser configuration UI did not complete')
+    const environment = await api('browser/environment')
+    assert.equal(environment.mode, 'manual')
+    assert.ok(environment.path && environment.revision > initial.revision)
+    const ready = await login('status')
+    assert.equal(ready.state, 'ready')
+    await api(path, { action: 'forget', login_id: ready.login_id, url })
+    // The ordinary UI runner also has to use the saved path, even though
+    // this process still has the unusable environment override.
+    await verifyOriginal(api, url)
+    return environment.path
+  }, override)
+  await launch(mkdtempSync(join(home, 'separate-workspace-')), false, async api => {
+    const other = await api('browser/environment')
+    assert.equal(other.mode, 'auto')
+    assert.equal(other.path, '')
+  })
+  await launch(home, false, async api => {
+    const current = await api('browser/environment')
+    assert.equal(current.mode, 'manual')
+    assert.equal(current.path, saved)
+    const reset = await api('browser/check', { revision: current.revision, path: '', save: true })
+    assert.ok(reset.ok && reset.saved && reset.browser)
+    const restored = await api('browser/environment')
+    assert.equal(restored.mode, 'auto')
+    assert.equal(restored.path, '')
+    assert.ok(restored.revision > current.revision)
+  })
+  console.log('Passed', process.platform, mode, 'browser discovery, failure guidance, UI self-check, login retry, persistence and reset')
 }
 
 const home = mkdtempSync(join(tmpdir(), 'nasus UI 验收-'))
@@ -252,7 +314,8 @@ try {
   target.listen(0, '127.0.0.1')
   await once(target, 'listening')
   const url = 'http://127.0.0.1:' + target.address().port + '/delivery'
-  await launch(home, false, api => verifyOriginal(api, url))
+  if (withLogin) await verifyBrowserSettings(home, url)
+  else await launch(home, false, api => verifyOriginal(api, url))
   if (!packaged || handoff) {
     const record = await launch(isolated, true, async api => {
       const result = await delegate(api, url)

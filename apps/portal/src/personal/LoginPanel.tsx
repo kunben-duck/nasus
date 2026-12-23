@@ -1,15 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, errorText } from './api'
 import { cyclePath, type Action, type Cycle } from './cycles'
-import { loginEntry, repeatsWrites, type LoginChoice, type LoginWindow } from './cycleLogin'
+import { loginEntry, loginStatus, repeatsWrites, type LoginChoice, type LoginWindow } from './cycleLogin'
+import { BrowserEnvironment } from './BrowserEnvironment'
+import { browserStage } from './browserOptions'
 
 type Selection = {
   projectId: string; url: string; onChange?: (value: LoginChoice) => void
 }
 type Request = 'status' | 'open' | 'confirm' | 'forget'
-const names: Record<LoginWindow['state'], string> = {
-  none: '尚未登录', opening: '正在打开窗口…', pending: '等待手动登录', ready: '已确认登录', expired: '登录已失效',
-}
 
 export function LoginOption({ value, onChange, projectId, url }: Selection & {
   value: LoginChoice; onChange: (value: LoginChoice) => void
@@ -23,12 +22,27 @@ export function LoginOption({ value, onChange, projectId, url }: Selection & {
     <label className="csCheck"><input type="checkbox" checked={value !== 'off'}
       onChange={e => onChange(e.target.checked ? 'required' : 'off')} />
       使用统一认证登录</label>
-    {value !== 'off' && (error ? <p className="cyWarn">{url.trim() ? error : '请先填写被测系统的业务入口。'}</p>
-      : <LoginPanel key={projectId + '/' + url} projectId={projectId} url={entry} onChange={onChange} />)}
+    {error && <p className="cyWarn">{url.trim() ? error : '请先填写被测系统的业务入口。'}</p>}
+    <LoginArea projectId={projectId} url={entry} onChange={onChange} />
   </>
 }
 
-function LoginPanel({ projectId, url, onChange }: Selection) {
+function LoginArea(props: Selection) {
+  const panel = useRef<HTMLDetailsElement>(null)
+  function inspect() {
+    if (!panel.current) return
+    panel.current.open = true
+    panel.current.querySelector('summary')?.focus()
+    panel.current.scrollIntoView({ block: 'nearest' })
+  }
+
+  return <>
+    {props.url && <LoginPanel key={props.projectId + '/' + props.url} {...props} inspect={inspect} />}
+    <BrowserEnvironment panel={panel} />
+  </>
+}
+
+function LoginPanel({ projectId, url, onChange, inspect }: Selection & { inspect: () => void }) {
   const [info, update] = useState<LoginWindow>()
   const [busy, setBusy] = useState(false)
   const [error, warn] = useState('')
@@ -99,13 +113,17 @@ function LoginPanel({ projectId, url, onChange }: Selection) {
   return <fieldset className="cyLogin" aria-label="统一认证" disabled={busy}>
     <div className="cyLine">
       <i aria-hidden="true">lock</i>
-      <strong role="status" data-state={state}>{connection ? '正在重新连接…' : !state ? '正在查看登录状态…' : names[state]}</strong>
+      <strong role="status" data-state={state}>{connection ? '正在重新连接…' : info ? loginStatus(info) : '正在查看登录状态…'}</strong>
       <small>{new URL(url).origin}</small>
     </div>
-    {onChange && (state === 'ready'
+    {info?.state === 'failed' && <div className="cyFailure" role="alert">
+      <p><strong>{browserStage(info.stage)}</strong> · {info.message}</p>
+      {info.suggestion && <p>{info.suggestion}</p>}
+    </div>}
+    {onChange && state !== 'failed' && state !== 'expired' && (state === 'ready'
       ? <p>后续测试和回归将复用本项目在该系统的登录。请保留专用窗口，退出 nasus 或关闭窗口后需重新登录。</p>
       : <p>在专用窗口手动完成统一认证，回到业务页面后在此确认。登录过程不录制，请勿关闭专用窗口。</p>)}
-    {info?.message && (!onChange || state === 'expired') && <p className="cyHint">{info.message}</p>}
+    {info?.message && state !== 'failed' && (!onChange || state === 'expired') && <p className="cyHint">{info.message}</p>}
     {(connection || error) && <p role="alert" className="cyWarn">{connection || error}</p>}
     {confirming && <p className="cyWarn">将关闭专用窗口，使用此登录的其他测试也需要重新认证。</p>}
     <div className="cyLine">
@@ -113,12 +131,13 @@ function LoginPanel({ projectId, url, onChange }: Selection) {
         <button type="button" onClick={() => void command('forget')}>确认清除</button>
         <button type="button" onClick={() => clear('')}>取消</button>
       </> : <>
-        {onChange && (state === 'none' || state === 'expired') &&
+        {onChange && (state === 'none' || state === 'expired' || state === 'failed') &&
           <button type="button" disabled={!!connection} onClick={() => void command('open')}>
-            {state === 'expired' ? '重新登录' : '打开登录窗口'}</button>}
+            {state === 'failed' ? '重新打开窗口' : state === 'expired' ? '重新登录' : '打开登录窗口'}</button>}
+        {state === 'failed' && <button type="button" className="cyLink" onClick={inspect}>检查浏览器环境</button>}
         {onChange && state === 'pending' && <button type="button" disabled={!!connection}
           onClick={() => void command('confirm')}>我已登录，确认使用</button>}
-        {info?.login_id && <button type="button" className="cyLink" disabled={!!connection}
+        {info?.login_id && state !== 'failed' && <button type="button" className="cyLink" disabled={!!connection}
           onClick={() => clear(info.login_id)}>清除登录</button>}
       </>}
     </div>
@@ -141,14 +160,14 @@ export function CycleLogin({ cycle, send, disabled }: {
   if (cycle.status !== 'waiting_login') return <details className="cyLoginInfo" open={manage}
     onToggle={e => expand(e.currentTarget.open)}>
     <summary>统一认证 · 管理本项目在该系统的登录</summary>
-    {manage && <LoginPanel projectId={projectId} url={url} />}
+    {manage && <LoginArea projectId={projectId} url={url} />}
   </details>
 
   return <fieldset id="cycle-reauth" className="cyConfirm cyReauth" disabled={disabled}>
     <legend>等待登录</legend>
     <p>{cycle.login_message || '请登录被测系统并重新授权。'}</p>
     {cycle.login_resume === 'waiting_fix' && <p>重新授权后将恢复构建检查，检测到新构建时自动回归。</p>}
-    <LoginPanel projectId={projectId} url={url} onChange={onChange} />
+    <LoginArea projectId={projectId} url={url} onChange={onChange} />
     {writes && <label className="cyCheck"><input type="checkbox" checked={repeat} disabled={!id}
       onChange={e => consent(e.target.checked)} />
       我已核对写入结果，允许重新执行中断的用例，可能重复写入或删除数据。</label>}

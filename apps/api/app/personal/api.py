@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 from starlette.concurrency import run_in_threadpool
 
-from . import browser_preview
+from . import browser_environment, browser_preview
 from .design import Case, Contract
 from .documents import MAX_BYTES, preview
 from .exports import MIME, export
@@ -97,6 +97,7 @@ def create_app(workspace: Workspace, web: Path, origin: str):
     app.include_router(cycle_events.router(workspace))
     app.include_router(cycle_frames.router(workspace))
     app.include_router(browser_preview.router(workspace))
+    app.include_router(browser_environment.router(workspace))
 
     @app.middleware("http")
     async def guard(request: Request, call_next):

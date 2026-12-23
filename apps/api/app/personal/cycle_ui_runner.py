@@ -5,15 +5,13 @@ import asyncio
 from collections.abc import Callable
 from contextlib import AsyncExitStack, suppress
 from io import BytesIO
-import os
-from pathlib import Path
 import ssl
 from time import monotonic
 
 import httpx
 from PIL import Image, ImageDraw
 
-from . import cycle_runner, cycle_ui
+from . import browser_runtime, cycle_runner, cycle_ui
 from .storage import Conflict
 
 ASSERT_SECONDS = 5.0
@@ -167,21 +165,12 @@ class _Traffic:
         self.problem = "页面尝试打开新窗口，请使用单页测试流程。"
 
 
-async def _launch(playwright):
-    from playwright.async_api import Error
-    override = os.environ.get("NASUS_PERSONAL_CHROMIUM")
-    if override and not (Path(override).is_absolute() and Path(override).is_file()):
-        raise _Unavailable("NASUS_PERSONAL_CHROMIUM 需要指向可用的浏览器可执行文件。")
-    options = [{"executable_path": override}] if override else [{}, {"channel": "chrome"}, {"channel": "msedge"}]
-    for choice in options:
-        try:
-            return await playwright.chromium.launch(
-                **choice, headless=True, timeout=8000,
-                args=["--no-proxy-server", "--disable-background-networking", "--dns-prefetch-disable",
-                      "--host-resolver-rules=MAP * ~NOTFOUND", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"])
-        except Error:
-            continue
-    raise _Unavailable("无法启动 Chromium。请安装 Chrome、Edge 或运行 python -m playwright install chromium。")
+async def _launch(playwright, manual="", *, stack=None, configure=None):
+    opened = await browser_runtime.launch(
+        playwright, manual=manual, stack=stack, configure=configure, headless=True,
+        args=["--no-proxy-server", "--disable-background-networking", "--dns-prefetch-disable",
+              "--host-resolver-rules=MAP * ~NOTFOUND", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"])
+    return opened.page if stack is not None else opened.browser
 
 
 async def _capture(page, target, scope):
@@ -352,24 +341,23 @@ async def _discover(page, step, scope, snapshot):
         await asyncio.gather(task, return_exceptions=True)
 
 
-async def _run(origin, steps, allow_writes, progress, frame, stopping):
-    from playwright.async_api import async_playwright, Error
+async def _run(origin, steps, allow_writes, progress, frame, stopping, browser_path):
     scope = _Traffic(origin, allow_writes, stopping)
+
+    async def configure(context):
+        await context.route("**/*", scope.handle)
+        await context.route_web_socket("**/*", scope.deny_socket)
+
     async with AsyncExitStack() as stack:
         try:
             await scope.start(stack)
-            pw = await stack.enter_async_context(async_playwright())
-            browser = await _launch(pw)
-            stack.push_async_callback(browser.close)
-            context = await browser.new_context(viewport={"width": 1280, "height": 800},
-                                                accept_downloads=False, service_workers="block")
-            stack.push_async_callback(context.close)
-            await context.route("**/*", scope.handle)
-            await context.route_web_socket("**/*", scope.deny_socket)
-            page = await context.new_page()
+            pw = await browser_runtime.driver(stack)
+            page = await _launch(pw, browser_path, stack=stack, configure=configure)
             page.set_default_timeout(ACTION_SECONDS * 1000)
-            context.on("page", scope.popup)
-        except (Error, OSError, cycle_runner._Unverified) as exc:
+            page.context.on("page", scope.popup)
+        except browser_runtime.Failure as exc:
+            raise _Unavailable(str(exc)) from None
+        except (OSError, cycle_runner._Unverified) as exc:
             raise _Unavailable("浏览器或测试环境不可用，请检查本机安装和网络。") from exc
         return await _run_steps(page, scope, origin, steps, progress, frame)
 
@@ -433,13 +421,14 @@ def _result(case, evidence, start):
 
 
 def execute(origin: str, case: dict, progress: Callable[[dict], None], *, allow_writes: bool,
-            frame: Callable[[dict, bytes | None], None], stopping: Callable[[], bool]) -> dict:
+            frame: Callable[[dict, bytes | None], None], stopping: Callable[[], bool],
+            browser_path: str = "") -> dict:
     start = monotonic()
     origin, steps = _validate_case(origin, case, allow_writes)
     if stopping():
         raise InterruptedError("cycle stopped")
     try:
-        evidence = asyncio.run(_run(origin, steps, allow_writes, progress, frame, stopping))
+        evidence = asyncio.run(_run(origin, steps, allow_writes, progress, frame, stopping, browser_path))
     except (ImportError, _Unavailable) as error:
         message = str(error) if isinstance(error, _Unavailable) else "请在个人版环境中安装 Playwright 浏览器依赖。"
         evidence = [_evidence(steps[0], 1, "unverified", message, start)]

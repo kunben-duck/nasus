@@ -1,0 +1,25 @@
+.browserEnvironment,.cyFailure { min-width:0; overflow-wrap:anywhere }
+.browserEnvironment { margin:10px 0; padding:10px 0 0 }
+.browserEnvironment summary { color:var(--blue) }
+.browserEnvironment small,.beHeader { color:var(--muted); font-size:12px }
+.browserEnvironment fieldset { margin-top:8px; padding:6px 14px 14px; border:1px solid var(--line); border-radius:12px }
+.beHeader { justify-content:space-between }
+.beChoice { align-items:end }
+.beChoice label { flex:1 1 200px; min-width:0; margin:0 }
+.browserEnvironment .beChoice select {
+  display:block; width:100%; max-width:100%; height:42px; margin-top:5px; padding:9px 10px;
+  text-overflow:ellipsis; background:var(--panel); color:var(--ink); border:1px solid var(--line); border-radius:10px
+}
+.beChoice button,.beActions button { flex:none; font-size:13px; padding:8px 12px }
+.beChoice button { border:1px solid var(--line); height:42px; border-radius:10px }
+.beActions { margin-top:10px }
+.beActions > button:first-child { background:var(--selected); color:var(--blue) }
+.beResult,.cyFailure { padding:10px 12px; margin:10px 0; border-radius:10px; background:var(--cyAlert) }
+.beResult[data-ok=true] { background:var(--cyTint); margin-bottom:0 }
+.beResult > strong,.beResult li i { color:var(--cyGood) }
+.beResult[data-ok=false] > strong,.beResult li[data-ok=false] :is(i,strong),.cyLogin strong[data-state=failed],.cyFailure strong { color:var(--warn) }
+.beResult ol { list-style:none; margin:0; padding:0 }
+.beResult li { display:flex; align-items:baseline; gap:8px; margin-top:6px }
+.beResult li i { font-size:15px; align-self:flex-start; margin-top:3px }
+.cyFailure p,.beResult li p { margin:0; line-height:1.6 }
+.cyFailure p + p,.beResult li p { margin-top:4px; color:var(--cyWaiting) }

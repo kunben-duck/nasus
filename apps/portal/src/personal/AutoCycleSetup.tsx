@@ -4,6 +4,7 @@ import { cyclePath, type Candidate, type CaseRef, type Cycle } from './cycles'
 import { blankTarget, buildOptions, initialScope, maxCases, selectedCases, startAddress } from './cycleConfig'
 import { EnvironmentFields } from './CycleSetup'
 import { LoginOption } from './LoginPanel'
+import { BrowserEnvironment } from './BrowserEnvironment'
 import { loginBinding, loginReady, type LoginChoice } from './cycleLogin'
 import './cycle-setup.css'
 
@@ -142,6 +143,7 @@ export function AutoCycleSetup(props: Props) {
         <label>补测说明<textarea rows={2} value={note} maxLength={1000}
           placeholder="说明本次补充的场景或重新验证的原因" onChange={e => explain(e.target.value)} /></label>
         <small>保留原有环境、构建和权限，重跑原有用例及本次追加用例。</small>
+        <BrowserEnvironment />
       </> : <>
         <label>被测系统地址<input type="url" value={url} autoComplete="off" spellCheck={false}
           placeholder="https://qa.example.com/app" aria-required="true"

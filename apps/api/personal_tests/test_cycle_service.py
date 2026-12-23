@@ -156,7 +156,8 @@ class ServiceTests(unittest.TestCase):
         from apps.api.app.personal import cycle_quality, cycle_reviews, cycle_ui
         from copy import deepcopy
 
-        def browser(origin, case, progress, *, allow_writes, frame, stopping):
+        def browser(origin, case, progress, *, allow_writes, frame, stopping, browser_path):
+            self.assertEqual(browser_path, "")
             self.assertFalse(allow_writes)
             self.assertFalse(stopping())
             evidence = []

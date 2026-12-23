@@ -9,20 +9,19 @@ import asyncio
 from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field
 import os
-from pathlib import Path
 from threading import Lock, Thread
 from typing import Literal
 from urllib.parse import parse_qsl
 
 from pydantic import Field
 
-from . import cycle_ui
+from . import browser_runtime, cycle_ui
 from .design import Contract
 from .storage import Conflict, new_id
 
 _HEADLESS = False
 _EXPIRED = "登录窗口已关闭或登录已失效，请重新登录并确认。"
-_SETUP = "无法打开专用窗口。请检查 Chrome、Edge 或 Chromium 安装和桌面环境。"
+_CLOSED = {"failed", "expired"}
 _CHECK = "请在专用窗口完成登录，回到被测系统的业务页面后再确认。"
 _IDLE = """<!doctype html><meta charset="utf-8"><title>nasus · 测试专用窗口</title>
 <body style="font:18px system-ui;text-align:center;color:#23364a;margin-top:24vh">
@@ -54,23 +53,15 @@ def entry(url):
         raise Conflict("请填写真实业务入口，移除登录回调参数、账号和凭据。") from None
 
 
-async def _launch(playwright):
-    from playwright.async_api import Error
-    override = os.environ.get("NASUS_PERSONAL_CHROMIUM")
-    if override and not (Path(override).is_absolute() and Path(override).is_file()):
-        raise Conflict(_SETUP)
-    choices = [{"executable_path": override}] if override else [{}, {"channel": "chrome"}, {"channel": "msedge"}]
-    for choice in choices:
-        try:
-            return await playwright.chromium.launch(**choice, headless=_HEADLESS, timeout=12000)
-        except Error:
-            continue
-    raise Conflict(_SETUP)
+async def _launch(playwright, path, stack):
+    return await browser_runtime.launch(playwright, manual=path, stack=stack, headless=_HEADLESS)
 
 
 @dataclass
 class _Window:
     origin: str
+    browser_path: str = ""
+    failure: dict | None = None
     identifier: str = field(default_factory=new_id)
     state: str = "opening"
     message: str = "正在打开独立的登录窗口。"
@@ -82,14 +73,18 @@ class _Window:
     closed: asyncio.Event = field(default_factory=asyncio.Event)
 
     def view(self):
-        return dict(state=self.state, login_id=self.identifier, message=self.message)
+        detail = self.failure or dict(message=self.message)
+        return dict(state=self.state, login_id=self.identifier, **detail)
 
-    async def expire(self, message=_EXPIRED):
-        if self.state == "expired":
+    async def expire(self, message=_EXPIRED, *, failure=None):
+        if self.state in _CLOSED:
             if self.opener is not asyncio.current_task():
                 await self.closed.wait()
             return
-        self.state, self.message = "expired", message
+        # Keep only the public diagnostic, never the driver's traceback or request details.
+        self.failure = failure.detail() if failure else None
+        self.state = "failed" if failure else "expired"
+        self.message = failure.message if failure else message
         try:
             if self.opener and self.opener is not asyncio.current_task() and not self.opener.done():
                 # Do not cancel Playwright's __aenter__ between spawning the
@@ -104,34 +99,34 @@ class _Window:
             self.closed.set()
 
     def _disconnected(self, _page):
-        if self.state != "expired":
+        if self.state == "opening":
+            issue = browser_runtime.Failure("page", "closed", "专用窗口在加载前已关闭。",
+                                            "请保持窗口打开，检查本机浏览器策略或改选其他浏览器。")
+            asyncio.create_task(self.expire(failure=issue))
+        elif self.state not in _CLOSED:
             asyncio.create_task(self.expire())
 
     async def open(self, path):
-        error = _SETUP
+        stage = "driver"
         try:
-            from playwright.async_api import async_playwright
-            if self.state == "expired":
+            if self.state in _CLOSED:
                 return
-            pw = await self.stack.enter_async_context(async_playwright())
+            pw = await browser_runtime.driver(self.stack)
             self.driver_ready = True
-            if self.state == "expired":
+            if self.state in _CLOSED:
                 return
-            browser = await _launch(pw)
-            self.stack.push_async_callback(browser.close)
-            context = await browser.new_context(accept_downloads=False, service_workers="block",
-                                                viewport={"width": 1280, "height": 800})
-            self.stack.push_async_callback(context.close)
-            self.page = await context.new_page()
+            stage = "launch"
+            opened = await _launch(pw, self.browser_path, self.stack)
+            self.page = opened.page
             self.page.on("close", self._disconnected)
             self.page.on("crash", self._disconnected)
-            error = "无法打开业务入口。请检查测试地址、公司网络及证书。"
+            stage = "navigation"
             await self.page.goto(self.origin + path, wait_until="commit", timeout=30000)
             if self.state == "opening":
                 self.state, self.message = "pending", _CHECK
-        except Exception:
-            # Browser errors can contain full single sign-on redirect URLs.
-            await self.expire(error)
+        except Exception as exc:
+            # Never expose driver output or a single sign-on redirect URL.
+            await self.expire(failure=browser_runtime.diagnose(stage, exc))
 
     async def confirm(self):
         from . import cycle_login_ui
@@ -167,7 +162,8 @@ class _Window:
 
 class LoginManager:
     """Keep Playwright on its own event loop, independent of FastAPI and cycle workers."""
-    def __init__(self):
+    def __init__(self, browser_path=None):
+        self._browser_path = browser_path
         self._windows = {}
         self._lock = Lock()
         self._loop = None
@@ -187,17 +183,18 @@ class LoginManager:
 
     def command(self, project, action, url, login_id=""):
         origin, path = entry(url)
-        return self._submit(self._command, (project, origin), action, path, login_id)
+        selected = self._browser_path() if action == "open" and self._browser_path else ""
+        return self._submit(self._command, (project, origin), action, path, login_id, selected)
 
-    async def _command(self, key, action, path, identifier):
+    async def _command(self, key, action, path, identifier, selected):
         window = self._windows.get(key)
-        if window and action == "open" and window.state == "expired":
+        if window and action == "open" and window.state in _CLOSED:
             await window.closed.wait()
             window = self._windows.get(key)
         if self._closed:
             raise Conflict("nasus 正在退出。")
-        if action == "open" and (not window or window.state == "expired"):
-            window = self._windows[key] = _Window(key[1])
+        if action == "open" and (not window or window.state in _CLOSED):
+            window = self._windows[key] = _Window(key[1], browser_path=selected)
             window.opener = asyncio.create_task(window.open(path))
         elif action in ("confirm", "forget"):
             if not window or window.identifier != identifier:

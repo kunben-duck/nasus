@@ -3,16 +3,26 @@ name: Nasus Personal offline package checks
 on:
   workflow_dispatch:
   push:
-    branches: [1201/nasus-personal]
+    branches: [1201/nasus-personal, 2701/nasus-personal-dev]
     paths:
       - .github/workflows/personal-package.yml
       - scripts/verify-personal-ui.mjs
       - scripts/verify-personal-login.mjs
+      - scripts/verify_personal_browser.py
       - scripts/verify_personal_delegate.py
       - scripts/personal.spec
       - scripts/personal_entry.py
       - apps/api/app/personal/delegate*.py
       - apps/api/app/personal/cycle_*.py
+      - apps/api/app/personal/browser*.py
+      - apps/api/app/personal/api.py
+      - apps/api/app/personal/controller_actions.py
+      - apps/api/app/personal/storage.py
+      - apps/api/app/personal/requirements.txt
+      - apps/api/personal_tests/test_browser_*.py
+      - apps/api/personal_tests/test_cycle_login*.py
+      - apps/api/personal_tests/test_cycle_ui_runner.py
+      - tests/unit/personal-login.cjs
       - apps/api/app/personal/launcher.py
       - apps/portal/src/personal/**/*
 
@@ -50,7 +60,24 @@ jobs:
         run: npm run verify:personal
       - run: npm run build:personal
         if: github.event_name == 'push'
-      - name: Test Windows startup, browser login, automatic regression and signoff
+      - name: Check Windows browser discovery, diagnostics and login lifecycle
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          $chrome = Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'
+          if (-not (Test-Path -LiteralPath $chrome -PathType Leaf)) {
+            $chrome = Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'
+          }
+          if (-not (Test-Path -LiteralPath $chrome -PathType Leaf)) { throw 'Missing Chrome or Edge' }
+          $env:NASUS_PERSONAL_CHROMIUM = $chrome
+          python -m unittest -v apps.api.personal_tests.test_browser_discovery `
+            apps.api.personal_tests.test_browser_environment apps.api.personal_tests.test_cycle_login_flow `
+            apps.api.personal_tests.test_cycle_login_ui apps.api.personal_tests.test_cycle_ui_runner
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test tests/unit/personal-login.cjs
+      - name: Test Windows startup, browser self-check, login, automatic regression and signoff
         if: runner.os == 'Windows'
         env:
           NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}
@@ -61,7 +88,7 @@ jobs:
         env:
           NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}
         run: node scripts/personal.mjs package
-      - name: Test Windows executable startup, login renewal, browser retest and signoff
+      - name: Test Windows executable startup, browser self-check, login renewal, retest and signoff
         if: runner.os == 'Windows'
         env:
           NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}

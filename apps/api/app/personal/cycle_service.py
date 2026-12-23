@@ -6,7 +6,7 @@ import logging
 import time
 from threading import Event, Thread
 
-from . import (cycle_events, cycle_execution, cycle_login, cycle_quality, cycle_runner,
+from . import (browser_environment, cycle_events, cycle_execution, cycle_login, cycle_quality, cycle_runner,
                cycle_store as store, delegate_store)
 from .storage import Conflict, new_id
 
@@ -108,7 +108,7 @@ def _manual_event(db, cycle, action):
 class CycleService:
     def __init__(self, workspace):
         self.ws = workspace
-        self.logins = cycle_login.LoginManager()
+        self.logins = cycle_login.LoginManager(lambda: browser_environment.preference(workspace)[0])
         self.stop = Event()
         self.wake = Event()
         self.worker = Thread(target=self._loop, name="personal-cycles", daemon=True)
