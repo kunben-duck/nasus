@@ -97,6 +97,18 @@ class ModelError(Exception):
         super().__init__(message)
 
 
+class OutputTruncated(ModelError):
+    """An explicit length stop on a structured request. Never carry partial model text."""
+
+    def __init__(self, limit: int, used: int | None):
+        self.limit = limit
+        self.used = used
+        self.node = ""
+        usage = f"，服务返回的输出用量为 {used} Token" if used is not None else ""
+        super().__init__(f"模型输出被截断（finish_reason=length）。本次请求上限为 {limit} Token{usage}。"
+                         "未采用不完整结果。请核对模型和网关的输出上限及上下文长度。")
+
+
 @dataclass(frozen=True)
 class Reply:
     content: str

@@ -145,9 +145,14 @@ def continue_design(cycle, command):
         d.pop("exploration_unresolved", None)
         note = "已补充需求，将重新评估并复核覆盖"
     elif command.action == "retry" and not d["questions"]:
+        # Older versions saved only this exact error, without usage or a retry strategy.
+        legacy_cut = d["issue"] == "模型输出被截断，请检查模型和网关的输出限制。" and not d.get("response_unknown")
         d["issue"] = ""
         note = "已确认重试，从未完成的设计节点继续"
         work = cycle["_work"]
+        # An increased limit was for one automatic attempt only. In particular,
+        # a gateway that rejected it must not be sent the same override on resume.
+        work.pop("output_limit", None)
         if (d.get("p6") and not d.get("p7") and d["stage"] in ("planning", "generation", "review", "admission")
                 and not cycle["cases"] and not cycle["runs"][-1]["results"] and "quality" in work):
             rules = delegate_coverage.checklist(requirement(cycle), d["criteria"], answers=d["answers"])
@@ -159,6 +164,9 @@ def continue_design(cycle, command):
                                       quality={**work["quality"], "criteria": rules})
                 note = "已按原需求与补充重新核对连续操作，从测试点设计继续"
                 d["repairs"].append(note)
+        if legacy_cut and cycle["_work"] is previous:
+            from . import delegate_repair
+            note += "，" + delegate_repair.compact_retry(d, work)
     else:
         raise Conflict("请核对待答问题或从未完成的节点重试。")
     d["response_unknown"] = False

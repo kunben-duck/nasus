@@ -22,7 +22,7 @@ class _RejectedPlan(provider.ModelError):
     """A policy rejection cannot be fixed by requesting another model output."""
 
 
-def _from_model(ws, reference, content, entry, notify, feedback):
+def _from_model(ws, reference, content, entry, notify, feedback, output_limit):
     from . import agent_model, agent_service
     with ws.transaction() as db:
         model = agent_service.load_model(db, reference)
@@ -40,7 +40,7 @@ def _from_model(ws, reference, content, entry, notify, feedback):
         rules += "\nfeedback 仅提示上次的格式校验错误。请按原始 steps 逐步核对操作和预期，返回完整 JSON。"
     body = {"messages": [{"role": "system", "content": rules},
                          {"role": "user", "content": encode(inputs)}],
-            "max_tokens": 4096, "response_format": {"type": "json_object"}}
+            "max_tokens": output_limit or 4096, "response_format": {"type": "json_object"}}
     with recorder.bind(), node_output.structured():
         reply = agent_model._complete(model, key, body, role="generator")
     if reply.tool_calls or recorder.safe(reply.text) != reply.text:
@@ -69,7 +69,7 @@ def _from_model(ws, reference, content, entry, notify, feedback):
         raise agent_generation.InvalidResult("模型步骤与原文不符，请按 source_step 原顺序保留全部操作、控件、值和预期。") from None
 
 
-def prepare(ws, cycle, case, notify, *, delegated=False, feedback=""):
+def prepare(ws, cycle, case, notify, *, delegated=False, feedback="", output_limit=None):
     """Keep typed model failures for delegated checkpoints, return a reason for standalone runs."""
     if case["steps"]:
         return case["steps"], case["plan_source"], ""
@@ -88,13 +88,13 @@ def prepare(ws, cycle, case, notify, *, delegated=False, feedback=""):
 
     notify("正在用分析模型理解已确认的操作和预期，不发送网页内容。")
     try:
-        steps = _from_model(ws, cycle["_model"], content, entry, notify, feedback)
+        steps = _from_model(ws, cycle["_model"], content, entry, notify, feedback, output_limit)
         return steps, "model", ""
     except agent_generation.InvalidResult:
         if delegated:
             raise
         message = "模型返回的操作或断言无法逐项对应已确认用例。"
-    except _RejectedPlan as exc:
+    except (_RejectedPlan, provider.OutputTruncated) as exc:
         if delegated:
             raise
         message = str(exc)

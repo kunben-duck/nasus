@@ -60,13 +60,40 @@ def _complete(config: ModelConfig, key: str, body: dict, role: str | None = None
                 settle({k: usage[k] for k in ("prompt_tokens", "completion_tokens", "total_tokens")
                         if isinstance(usage, dict) and type(usage.get(k)) is int and usage[k] >= 0},
                        served if isinstance(served, str) and served else config.model)
-    return _parse_message(data)
+    return _parse_message(data, output_limit=body.get("max_tokens") if body.get("response_format") else None)
 
 
-def _parse_message(data: dict) -> AIMessage:
+def _safe_partial(message):
+    # Even when a gateway marks a tool call or hidden output as truncated,
+    # it must not trigger another automatic request.
+    if (not isinstance(message, dict) or message.get("role") != "assistant"
+            or message.get("tool_calls") or message.get("function_call") or message.get("refusal")):
+        return False
+    content = message.get("content")
+    if content is None:
+        return True
+    if not isinstance(content, str):
+        return False
+    try:
+        values = json.loads(content, object_pairs_hook=lambda pairs: [v for _, v in pairs])
+    except (ValueError, RecursionError):
+        values = content
+    try:
+        return json.loads(node_output.safe_json(values)) == values
+    except (ValueError, RecursionError):
+        return False
+
+
+def _parse_message(data: dict, *, output_limit=None) -> AIMessage:
     try:
         choice = data["choices"][0]
         if choice.get("finish_reason") == "length":
+            if output_limit and _safe_partial(choice.get("message")):
+                usage = data.get("usage")
+                used = usage.get("completion_tokens") if isinstance(usage, dict) else None
+                raise provider.OutputTruncated(output_limit, used if type(used) is int and used >= 0 else None)
+            if output_limit:
+                raise _InvalidResponse("模型输出被截断且消息格式或内容校验未通过，未自动重试。")
             raise _InvalidResponse("模型输出被截断，请检查模型和网关的输出限制。")
         if choice.get("finish_reason") not in ("stop", "tool_calls", None):
             raise ValueError

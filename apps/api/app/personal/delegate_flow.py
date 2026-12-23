@@ -8,7 +8,7 @@ from . import (agent_service, controller_plan, cycle_execution as execution, cyc
                delegate_coverage, delegate_explore, delegate_html,
                delegate_model as model,
                delegate_repair as repair, delegate_scope as scope,
-               delegate_store as state, node_output, provider)
+               delegate_store as state, node_output, planning, provider)
 from .agent_generation import InvalidResult, ReviewObjection, UnboundPoints
 from .storage import Conflict, new_id
 
@@ -48,13 +48,20 @@ class Node:
         recorder.protect(key)
         with recorder.bind():
             try:
-                feedback = self.cycle["_work"].pop("feedback", "")
-                kwargs = {"feedback": feedback}
+                work = self.cycle["_work"]
+                kwargs = {"feedback": work.pop("feedback", "")}
+                if limit := work.pop("output_limit", None):
+                    kwargs["output_limit"] = limit
                 if function is model.quality:
                     kwargs["propose"] = True
                 if function in (model.quality, model.plan, model.review):
                     kwargs["clarifications"] = self.cycle["delegation"].get("clarifications")
                 return function(config, key, *args, **kwargs)
+            except provider.OutputTruncated as exc:
+                exc.node = self.ref[2]
+                self.output(str(exc), "activity.failed")
+                self.cycle["_work"]["requires"] = [self.ref[0]]
+                raise
             except InvalidResult as exc:
                 text = recorder.safe(str(exc))[:300]
                 self.output(text, "activity.failed")
@@ -179,7 +186,8 @@ def _semantic(service, cycle, d, work, brief):
     # Persist before every model call, including across a pause or restart.
     pending = work["semantic"]
     assessment, records = pending["assessment"], pending["records"]
-    ids = pending["remaining"][:8]
+    size = 1 if pending.get("single_left") else repair.SEMANTIC_BATCH
+    ids = pending["remaining"][:size]
     reviewer = Node(service, cycle, "reviewer", "验收条件语义复核")
     if ids:
         reviewer.output("独立核对条件、限制和多段原文 · " + "、".join(ids))
@@ -207,6 +215,8 @@ def _semantic(service, cycle, d, work, brief):
             assessment["questions"] = [q for i, q in enumerate(assessment["questions"], 1)
                                        if i not in result["resolved_questions"]]
         del pending["remaining"][:len(ids)]
+        if pending.get("single_left"):
+            pending["single_left"] -= len(ids)
         if pending["remaining"]:
             work["requires"] = [reviewer.done(f"本批已核对 {len(ids)} 项，保留已完成结果")]
             return
@@ -288,8 +298,11 @@ def _planning(service, cycle, d, work, brief):
 
 def _generation(service, cycle, d, work, brief):
     start = work["cursor"]
-    points = work.get("repair") or work["points"][start:start + 3]
-    label = "局部重新生成" if work.get("repair") else f"用例生成 · 第 {start // 3 + 1} 批"
+    size = 1 if work.get("single_left") else planning.BATCH_SIZE
+    points = work.get("repair") or work["points"][start:start + size]
+    label = "局部重新生成" if work.get("repair") else f"用例生成 · 第 {start // planning.BATCH_SIZE + 1} 批"
+    if work.get("single_left"):
+        label += f" · 测试点 {start + 1}"
     batch = Node(service, cycle, "generator", label)
     replacing = {(p["title"], p["source"]) for p in work.get("repair", [])}
     previous = [r["content"]["title"] for r in work["rows"] if (r["point"], r["source"]) not in replacing]
@@ -305,6 +318,8 @@ def _generation(service, cycle, d, work, brief):
     rows = repair.merge(work, points, result)
     if not work.pop("repair", None):
         work["cursor"] += len(points)
+        if work.get("single_left"):
+            work["single_left"] -= len(points)
     d["generated"] = len(work["rows"]) - d["reused"]
     for row in rows:
         batch.output("已起草 · " + row["content"]["title"])
@@ -399,8 +414,11 @@ def _compile(service, cycle, d, work, brief):
     row = work["rows"][index]
     node = Node(service, cycle, "analyst", f"执行计划核验 · {index + 1}/{len(work['rows'])}")
     try:
-        plan = checks.compile_case(service.ws, cycle, row, node.output, feedback=work.pop("feedback", ""))
-    except InvalidResult as exc:
+        plan = checks.compile_case(service.ws, cycle, row, node.output, feedback=work.pop("feedback", ""),
+                                   output_limit=work.pop("output_limit", None))
+    except (InvalidResult, provider.OutputTruncated) as exc:
+        if isinstance(exc, provider.OutputTruncated):
+            exc.node = node.ref[2]
         node.output(str(exc), "activity.failed")
         work["requires"] = [node.ref[0]]
         raise
@@ -511,17 +529,22 @@ def _tick(service, snapshot):
             controller_plan.complete_step(cycle, stage)
         else:
             _HANDLERS[stage](*args)
-    except InvalidResult as exc:
+    except (InvalidResult, provider.OutputTruncated) as exc:
         if skill:
             if "case-repair" not in cycle["_skills"]:
                 raise
             controller_plan.require(cycle, "case-repair")
         if not repair.format_retry(d, work, exc):
             raise
+        if isinstance(exc, provider.OutputTruncated):
+            reason = note = f"{exc.node}的模型输出被截断，" + repair.compact_retry(d, work, exc)
+        else:
+            reason = "输出格式有误，仅重试当前节点，保留已完成的结果"
+            note = work["feedback"]
         if skill:
-            controller_plan.change(cycle, "输出格式有误，仅重试当前节点，保留已完成的结果")
+            controller_plan.change(cycle, reason)
         retry = Node(service, cycle, "controller", "自动纠错")
-        repair.note(d, retry, f"自动纠错 · {work['feedback']}")
+        repair.note(d, retry, f"自动纠错 · {note}")
         work["requires"] = [retry.done("仅重试当前节点，保留已完成的结果")]
     with service.ws.transaction(write=True) as db:
         current = execution._current(db, cycle)
@@ -546,6 +569,8 @@ def advance(service, snapshot):
     except (Conflict, provider.ModelError) as exc:
         unknown = isinstance(exc, provider.ModelError) and exc.unknown
         message = "模型响应未知，可能已计费。未自动重试。" if unknown else str(exc)[:400]
+        if isinstance(exc, provider.OutputTruncated) and exc.node:
+            message = f"{exc.node} · {message}"
         with service.ws.transaction(write=True) as db:
             current = execution._current(db, snapshot)
             current["stale_reason"] = store.stale(db, current)

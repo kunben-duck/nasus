@@ -3,13 +3,16 @@ from __future__ import annotations
 
 import re
 
-from . import case_quality, cycle_intent, delegate_checks as checks, delegate_coverage, delegate_evidence, delegate_http
+from . import (case_quality, cycle_intent, delegate_checks as checks, delegate_coverage, delegate_evidence,
+               delegate_http, planning, provider)
 from .design import Case
 
 # Per clarified brief. Each format failure gets one retry at most, and a
 # targeted repair goes through the whole review again, never straight to admission.
 MAX_FORMAT_RETRIES = 3
 MAX_REPAIR_POINTS = 3
+SEMANTIC_BATCH = 8
+RETRY_OUTPUT_LIMIT = 8192
 
 
 def note(d, node, text):
@@ -46,11 +49,49 @@ def retry_available(d, work):
     return key not in tried and sum(_budget(prior) == _budget(key) for prior in tried) < MAX_FORMAT_RETRIES
 
 
+def compact_retry(d, work, error=None):
+    """Change only the unfinished request. Keep global review and targeted repairs intact."""
+    stage = d["stage"]
+    split = False
+    if pending := work.get("semantic"):
+        if len(pending["remaining"]) > 1 and not pending.get("single_left"):
+            pending["single_left"] = min(SEMANTIC_BATCH, len(pending["remaining"]))
+            split = True
+        hint = "按编号逐项核对，简述理由，保留必要的原文证据和冲突。"
+    elif stage == "generation":
+        if not work.get("repair") and not work.get("single_left"):
+            size = min(planning.BATCH_SIZE, len(work["points"]) - work["cursor"])
+            if size > 1:
+                work["single_left"] = size
+                split = True
+        hint = "每点优先生成一条完整用例，保留全部必要步骤和原文断言。"
+    else:
+        hint = {
+            "analysis": "摘要和风险各用短句，逐项保留原文依据和必须澄清的问题。",
+            "planning": "优先引用已复核的条件编号，简写标题和理由，保留全部场景。",
+            "review": "逐条复核所有用例，只列出问题与修正项，摘要用一句话。",
+            "admission": "仅返回完整 steps，保留全部原操作、输入和断言。",
+        }[stage]
+    feedback = "上次输出被截断。请返回紧凑的完整 JSON，不输出解释或缩进。" + hint
+    if work.get("repair_feedback"):
+        feedback += "\n" + work["repair_feedback"]
+    work["feedback"] = feedback
+    if split:
+        return "将未完成的本批拆为逐项处理，保留已完成结果"
+    # A smaller gateway or context limit cannot be fixed by requesting more tokens.
+    if error and error.used == error.limit and error.limit < RETRY_OUTPUT_LIMIT:
+        work["output_limit"] = RETRY_OUTPUT_LIMIT
+        return f"改用紧凑格式，本次重试的输出上限提高到 {RETRY_OUTPUT_LIMIT} Token"
+    return "保留完整范围，改用紧凑格式重新请求"
+
+
 def format_retry(d, work, error):
     """Schedule for the next checkpoint, so pause/restart and stale checks still apply."""
     if error.unknown or not retry_available(d, work):
         return False
     work.setdefault("retried", []).append(_retry_key(d, work))
+    if isinstance(error, provider.OutputTruncated):
+        return True
     # A malformed response to a targeted request must not erase the original
     # reviewer's instruction for this group.
     feedback = str(error)

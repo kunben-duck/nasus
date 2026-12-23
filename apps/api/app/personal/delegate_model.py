@@ -144,10 +144,10 @@ class _Review(Contract):
 
 
 def quality(config: ModelConfig, key: str, requirement: str, meter=None, *, feedback: str = "",
-            clarifications: list[dict] | None = None, propose=False) -> dict:
+            clarifications: list[dict] | None = None, propose=False, output_limit=None) -> dict:
     result = agent_generation.request_result(config, key, meter, _QUALITY, {"requirement": requirement},
                                              _Quality, delegated=True, feedback=feedback,
-                                             clarifications=clarifications).model_dump()
+                                             clarifications=clarifications, output_limit=output_limit).model_dump()
     criteria = result["criteria"]
     if not criteria and not result["questions"]:
         raise InvalidResult("需求分析未提取到可验证的条件，也没有给出澄清问题。")
@@ -162,10 +162,10 @@ def quality(config: ModelConfig, key: str, requirement: str, meter=None, *, feed
     return result
 
 
-def semantic(config, key, requirement, items, questions, *, feedback=""):
+def semantic(config, key, requirement, items, questions, *, feedback="", output_limit=None):
     result = agent_generation.request_result(
         config, key, None, _SEMANTIC, dict(requirement=requirement, conditions=items, questions=questions),
-        _Semantic, delegated=True, feedback=feedback)
+        _Semantic, delegated=True, feedback=feedback, output_limit=output_limit)
     if (sorted(item.id for item in result.reviews) != sorted(item["id"] for item in items)
             or any(i < 1 or i > len(questions) for i in result.resolved_questions)):
         raise InvalidResult("语义复核的编号不完整、重复或越界，请对每个输入编号恰好返回一条结论。")
@@ -173,13 +173,13 @@ def semantic(config, key, requirement, items, questions, *, feedback=""):
 
 
 def plan(config: ModelConfig, key: str, requirement: str, history: list, context: dict,
-         meter=None, *, feedback: str = "", clarifications: list[dict] | None = None) -> dict:
+         meter=None, *, feedback: str = "", clarifications: list[dict] | None = None, output_limit=None) -> dict:
     eligible = [item for item in history if item.get("confirmed") is True]
     keys = ("quality", "code", "evidence_groups", "reviewed_conditions")
     result = agent_generation.plan(config, key, meter, requirement=requirement, question="", answer="",
                                    history=eligible, context={k: context[k] for k in keys if k in context},
                                    execution_guide=_EXECUTION + _SCOPE, delegated=True, feedback=feedback,
-                                   clarifications=clarifications)
+                                   clarifications=clarifications, output_limit=output_limit)
     by_id = {item["case_id"]: item for item in eligible}
     evidence = delegate_coverage.evidence_text(requirement)
     if any(item.get("source") and item["source"] not in evidence
@@ -196,21 +196,22 @@ def plan(config: ModelConfig, key: str, requirement: str, history: list, context
 
 
 def generate(config: ModelConfig, key: str, points: list, context: dict,
-             meter=None, *, feedback: str = "") -> list[list[dict]]:
+             meter=None, *, feedback: str = "", output_limit=None) -> list[list[dict]]:
     data = {k: context[k] for k in ("requirement", "previous") if k in context}
     data["history"] = [item for item in context.get("history", []) if item.get("confirmed") is True]
     return agent_generation.generate(config, key, meter, points=points, context=data,
-                                     execution_guide=_EXECUTION, delegated=True, feedback=feedback,
+                                     execution_guide=_EXECUTION, delegated=True, feedback=feedback, output_limit=output_limit,
                                      repair_context=context if context.get("repair_sources") else None)
 
 
 def review(config: ModelConfig, key: str, requirement: str, rows: list,
-           meter=None, *, feedback: str = "", clarifications: list[dict] | None = None) -> dict:
+           meter=None, *, feedback: str = "", clarifications: list[dict] | None = None, output_limit=None) -> dict:
     if not 1 <= len(rows) <= 50:
         raise ModelError("复核范围须包含 1 至 50 条用例。")
     cases = [{field: row[field] for field in ("point", "source", "content")} for row in rows]
     result = agent_generation.request_result(config, key, meter, _REVIEW, {"requirement": requirement, "cases": cases},
-                                             _Review, delegated=True, feedback=feedback, clarifications=clarifications)
+                                             _Review, delegated=True, feedback=feedback, clarifications=clarifications,
+                                             output_limit=output_limit)
     indices = [repair.row for repair in result.repairs]
     if any(n > len(rows) for n in indices) or len(set(indices)) != len(indices):
         raise InvalidResult("修正项 row 必须是本次 cases 从 1 开始的有效序号，同一用例的问题请合并为一项。")

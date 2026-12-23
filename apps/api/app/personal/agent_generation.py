@@ -9,7 +9,7 @@ from . import model_fields, node_output, planning
 from .case_quality import checks, group_readback, normalized as _normalized, quoted as _quoted, scenario as _scenario
 from .case_quality import joint_outcome_missing, outcome_hint
 from .design import SYSTEM, Case, Contract, Text
-from .provider import ModelConfig, ModelError
+from .provider import ModelConfig, ModelError, OutputTruncated
 
 _EVIDENCE = (
     "只把用户明确给出的结果作为预期。历史、问题中的示例、代码和变更报告只供比对，"
@@ -133,7 +133,7 @@ def _recent_clarifications(rounds):
 
 
 def request_result(config, key, meter, instruction, inputs, schema, *, delegated: bool, feedback: str = "",
-                   clarifications: list[dict] | None = None, optional: bool = False):
+                   clarifications: list[dict] | None = None, optional: bool = False, output_limit=None):
     """One structured request. Only the caller can authorize another attempt."""
     from . import agent_model
 
@@ -160,7 +160,7 @@ def request_result(config, key, meter, instruction, inputs, schema, *, delegated
             {"role": "system", "content": SYSTEM + instruction},
             {"role": "user", "content": json.dumps(inputs, ensure_ascii=False, sort_keys=True)},
         ],
-        "max_tokens": planning.PROMPTS["batch"][1] if generation else 4096,
+        "max_tokens": output_limit or (planning.PROMPTS["batch"][1] if generation else 4096),
         "response_format": {"type": "json_object"},
     }
     # The ledger must see the actual response, even when its JSON fails validation.
@@ -170,7 +170,7 @@ def request_result(config, key, meter, instruction, inputs, schema, *, delegated
     except ModelError as exc:
         # Optional ordering may fall back to the host on a known provider failure.
         # Never suppress uncertain calls, invalid messages, tools or hidden output.
-        if optional and type(exc) is ModelError and not exc.unknown:
+        if optional and type(exc) in (ModelError, OutputTruncated) and not exc.unknown:
             return None
         raise
     if reply.tool_calls:
@@ -277,7 +277,7 @@ def _bind_plan_sources(result, requirement, answer, context):
 
 def plan(config: ModelConfig, key: str, meter, *, requirement: str, answer: str, question: str,
          history: list, context: dict, execution_guide: str = "", delegated: bool = False, feedback: str = "",
-         clarifications: list[dict] | None = None) -> dict:
+         clarifications: list[dict] | None = None, output_limit=None) -> dict:
     """Plan only the current question on follow-up; never apply a historical edit."""
     cases, records = _history(history)
     inputs = {"requirement": requirement, "question": question, "answer": answer,
@@ -287,7 +287,7 @@ def plan(config: ModelConfig, key: str, meter, *, requirement: str, answer: str,
     # just one question and may suggest additional boundary scenarios.
     instruction = _PLAN_FORMAT if delegated else _PLAN + (_FOLLOW_UP if question or answer else "")
     result = request_result(config, key, meter, instruction + execution_guide, inputs, _Plan,
-                            delegated=delegated, feedback=feedback, clarifications=clarifications)
+                            delegated=delegated, feedback=feedback, clarifications=clarifications, output_limit=output_limit)
     if not (result.questions or result.points or result.reuse or result.revisions):
         raise InvalidResult("生成模型未提供测试点、澄清问题或历史用例处理建议。")
     _unique(result.questions, "问题")
@@ -316,7 +316,7 @@ def plan(config: ModelConfig, key: str, meter, *, requirement: str, answer: str,
 
 def generate(config: ModelConfig, key: str, meter, *, points: list, context: dict,
              execution_guide: str = "", delegated: bool = False, feedback: str = "",
-             repair_context: dict | None = None) -> list[list[dict]]:
+             repair_context: dict | None = None, output_limit=None) -> list[list[dict]]:
     """Generate a single numbered batch and restore the caller's point order."""
     if not 1 <= len(points) <= planning.BATCH_SIZE:
         raise ModelError("每批需要 1 到 3 个测试点。")
@@ -333,7 +333,7 @@ def generate(config: ModelConfig, key: str, meter, *, points: list, context: dic
             entry["result_quote"] = hint
     instructions = planning.BATCH + _BATCH + ("" if delegated else _PREPARATION) + execution_guide
     batch = request_result(config, key, meter, instructions,
-                           inputs, planning.Batch, delegated=delegated, feedback=feedback)
+                           inputs, planning.Batch, delegated=delegated, feedback=feedback, output_limit=output_limit)
     numbered = {item.number: item.cases for item in batch.items}
     if len(numbered) != len(batch.items) or set(numbered) != set(range(1, len(selected) + 1)):
         raise InvalidResult("生成模型必须为本批每个测试点返回一组用例，编号不能缺失、重复或越界。")

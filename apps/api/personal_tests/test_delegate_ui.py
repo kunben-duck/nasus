@@ -186,6 +186,16 @@ class CompoundDeliveryTests(unittest.TestCase):
         self.assertFalse(detail["cases"])
         self.assertFalse(detail["runs"][0]["results"])
 
+    def test_truncated_ui_plan_retries_only_interpretation_before_execution(self):
+        valid = [dict(source_step=1, action="click", selector="查询"),
+                 dict(source_step=1, action="expect_text", value="可配送")]
+        requests = self.interpret([provider.OutputTruncated(4096, 4096), dict(steps=valid)])
+        detail = self.flow.run_once("awaiting_signoff")
+        self.assertEqual(len(requests), 2)
+        self.assertIn("紧凑", requests[-1]["feedback"])
+        self.assertEqual(detail["runs"][0]["report"]["passed"], 1)
+        self.assertEqual(self.flow.calls, ["analysis", "planning", "generation", "review"])
+
     def test_uncertain_ui_response_keeps_billing_warning_and_never_retries(self):
         requests = self.interpret([provider.ModelError("temporary-key", unknown=True)])
         detail = self.flow.run_once("blocked")

@@ -67,6 +67,7 @@ def collect(chunks: Iterable[bytes], *, on_delta: Callable[[str], None] | None =
     result = {}
     content = []
     calls = {}
+    unsupported = set()
     finish = None
     for data in _events(chunks):
         if data.strip() == "[DONE]":
@@ -99,6 +100,8 @@ def collect(chunks: Iterable[bytes], *, on_delta: Callable[[str], None] | None =
                 continue
             if delta.get("role") not in (None, "assistant"):
                 raise ValueError
+            # Preserve rejection signals without retaining any refusal text or arguments.
+            unsupported.update(field for field in ("refusal", "function_call") if delta.get(field))
             if delta.get("content") is not None:
                 if not isinstance(delta["content"], str):
                     raise ValueError
@@ -120,6 +123,8 @@ def collect(chunks: Iterable[bytes], *, on_delta: Callable[[str], None] | None =
     if not content and not calls and finish is None:
         raise ValueError
     message = {"role": "assistant", "content": "".join(content)}
+    if finish == "length":
+        message.update(dict.fromkeys(unsupported, True))
     if calls:
         message["tool_calls"] = [calls[index] for index in sorted(calls)]
     result["choices"] = [{"message": message, "finish_reason": finish}]

@@ -140,7 +140,7 @@ def check_source(cycle, row):
         raise NeedsInput(issues[0])
 
 
-def compile_case(ws, cycle, row, notify, *, feedback=""):
+def compile_case(ws, cycle, row, notify, *, feedback="", output_limit=None):
     """Validate the operation plan before any admission or browser request."""
     content, source = row["content"], row["source"]
     requirement = delegate_store.execution_basis(cycle)
@@ -156,7 +156,7 @@ def compile_case(ws, cycle, row, notify, *, feedback=""):
     if steps is not None:
         return dict(auto_ui=False, steps=steps, plan_source="local")
     steps, mode, error = cycle_planning.prepare(ws, cycle, dict(content=content, steps=[]), notify,
-                                                delegated=True, feedback=feedback)
+                                                delegated=True, feedback=feedback, output_limit=output_limit)
     if not steps:
         raise NeedsInput(error)
     cycle_ui.check_coverage(steps, content, cycle["entry_path"])
