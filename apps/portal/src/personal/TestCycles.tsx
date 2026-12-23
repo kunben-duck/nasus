@@ -8,7 +8,7 @@ import { DelegateSetup, type DelegateProps } from './DelegateSetup'
 import { DelegateProgress, DelegateSupplement } from './DelegateProgress'
 import { MasterPlan } from './MasterPlan'
 import { CycleLogin } from './LoginPanel'
-import { position, stages } from './delegation'
+import { position, preparationStatus, stages } from './delegation'
 import type { BrowserTarget } from './browserTracks'
 import {
   cycleLabels, cyclePath, issueLabels, resultLabels, runLabels, supportsBrowser, browserLabels, uiStepText, reportCoverage,
@@ -167,7 +167,6 @@ function CycleDetails({ cycle, path, onAsk, start, supplement, ...controls }: Co
   const outstanding = cycle.issues.filter(issue => issue.state !== 'closed').length
   const status = cycle.status
   const preparing = !!cycle.delegation && cycle.delegation.stage !== 'execution'
-  const needsAnswer = status === 'blocked' && preparing && !!cycle.delegation?.questions.length
   function show(next: Tab, runId = '', caseId = '') {
     change(next)
     select(runId)
@@ -176,8 +175,7 @@ function CycleDetails({ cycle, path, onAsk, start, supplement, ...controls }: Co
   return <>
     <header className="cyHead">
       <div><h1>{cycle.title}</h1><small>{cycle.environment} · 构建 {cycle.build} · 更新于 {time(cycle.updated_at)}</small></div>
-      <span className="cyBadge" data-state={status}>{cycle.delegation?.requires_new_cycle ? '需重新核对范围'
-        : cycle.delegation?.can_continue ? '可按已有信息继续' : needsAnswer ? '待补充需求' : cycleLabels[status]}</span>
+      <span className="cyBadge" data-state={status}>{preparationStatus(cycle) ?? cycleLabels[status]}</span>
       <button className="cyLink" onClick={() => onAsk(reference(cycle, run))}>引用到对话</button>
     </header>
     <div className="cyOverview">
@@ -436,23 +434,27 @@ export function IssueControls({ issue, send, disabled }: Controls & { issue: Iss
   </fieldset>
 }
 
-function ReportCoverage({ report, cases }: { report: Report; cases: Cycle['cases'] }) {
-  const coverage = reportCoverage(report, cases)
+function ReportCoverage({ report, cycle }: { report: Report; cycle: Cycle }) {
+  const coverage = reportCoverage(report, cycle.cases)
   if (!coverage) return null
   return <details className="cyFold dgCoverage">
     <summary>本轮验收条件 · {coverage.rows.length} 项
       {(['passed', 'failed', 'unverified'] as const).map(status =>
         <span className="cyBadge" data-state={status} key={status}>{resultLabels[status]} {coverage.counts[status]}</span>)}
     </summary>
-    <ol>{coverage.rows.map(({ criterion, status, checks }, i) => <li key={i}>
-      <span className="cyBadge" data-state={status}>{resultLabels[status]}</span>{criterion}
-      {checks.length ? <ul>{checks.map(({ number, step, assertions, status }, j) =>
-        <li className="cyLine" key={j}>
-          <strong>{number} · 原用例第 {step} 步</strong>
-          <small>{assertions.length ? '本轮断言步骤 ' + assertions.join('、') : '未找到对应断言'}</small>
-          <span className="cyBadge" data-state={status}>{resultLabels[status]}</span>
-        </li>)}</ul> : <small className="dgMissing">无有效关联</small>}
-    </li>)}</ol>
+    <ol>{coverage.rows.map(({ criterion, status, checks }, i) => {
+      const item = cycle.delegation?.criteria[i] === criterion ? cycle.delegation.acceptance?.[i] : undefined
+      return <li key={i}>
+        <span className="cyBadge" data-state={status}>{resultLabels[status]}</span>
+        {item ? <><strong>{item.id}</strong> · {item.statement}</> : criterion}
+        {checks.length ? <ul>{checks.map(({ number, step, assertions, status }, j) =>
+          <li className="cyLine" key={j}>
+            <strong>{number} · 原用例第 {step} 步</strong>
+            <small>{assertions.length ? '本轮断言步骤 ' + assertions.join('、') : '未找到对应断言'}</small>
+            <span className="cyBadge" data-state={status}>{resultLabels[status]}</span>
+          </li>)}</ul> : <small className="dgMissing">无有效关联</small>}
+      </li>
+    })}</ol>
   </details>
 }
 
@@ -495,7 +497,7 @@ export function ReportView({ cycle, run, latest, path, readOnly, ...controls }: 
     {signed && <div className="cyOverview">
       <strong>{signature.name} · 构建 {signature.build} · {time(signature.at)}</strong><p>{signature.note}</p>
     </div>}
-    <ReportCoverage report={report} cases={cycle.cases} />
+    <ReportCoverage report={report} cycle={cycle} />
     <div className="cyReport taskMarkdown">
       <Suspense fallback={<pre>{report.markdown}</pre>}><MarkdownRenderer content={report.markdown} /></Suspense>
     </div>

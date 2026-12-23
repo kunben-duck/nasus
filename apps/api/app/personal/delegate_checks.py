@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from . import case_quality, cycle_planning, cycle_ui, delegate_html, delegate_http, delegate_store
+from . import case_quality, cycle_planning, cycle_ui, delegate_acceptance, delegate_html, delegate_http, delegate_store
 from .design import Case
 from .storage import Conflict
 
@@ -133,7 +133,9 @@ def _validate_targets(steps, source, writes, *, requirement=None):
 
 
 def check_source(cycle, row):
-    if not _positive(row["source"], delegate_store.requirement(cycle)):
+    spans = delegate_acceptance.sources(cycle["delegation"]).get(row["source"])
+    quotes = [s["quote"] for s in spans] if spans else [row["source"]]
+    if not all(_positive(q, delegate_store.requirement(cycle)) for q in quotes):
         raise NeedsInput("操作依据有歧义，请明确所需执行的操作。")
     issues = case_quality.evidence_issues(row)
     if issues:

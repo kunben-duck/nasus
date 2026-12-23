@@ -110,4 +110,14 @@ test('chat offers JSON-only models a separate proposal, restores attached cycles
   const view = { cycle: { status: 'awaiting_signoff', build: '1', history: [] }, run, latest: true }
   assert.match(render(element(ReportView, view)), /签署准出/)
   assert.doesNotMatch(render(element(ReportView, { ...view, readOnly: true })), /签署准出|退回补测/)
+  const coverage = [{ criterion: '搜索订单', status: 'passed', checks: [] }]
+  const cycle = { ...view.cycle, cases: [], delegation: {
+    criteria: ['搜索订单'], acceptance: [{ id: 'AC-001', statement: '按编号查询订单' }],
+  } }
+  const summary = render(element(ReportView, { ...view, cycle, run: { ...run, report: { ...report, coverage } } }))
+  assert.match(summary, /AC-001.*按编号查询订单/s)
+  const old = { ...cycle, delegation: { ...cycle.delegation, criteria: ['旧条件'] } }
+  const historical = render(element(ReportView, { ...view, cycle: old, run: { ...run, report: { ...report, coverage } } }))
+  assert.match(historical, /搜索订单/)
+  assert.doesNotMatch(historical, /AC-001|按编号查询订单/)
 })

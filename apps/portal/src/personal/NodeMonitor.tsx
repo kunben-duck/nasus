@@ -25,8 +25,8 @@ type Run = { key: string; turn: number; attempt: number; events: OutputEvent[] }
 type Entry = Pick<OutputEvent, 'seq' | 'created_at' | 'kind' | 'text' | 'detail'> & { updates: number; problem?: boolean }
 type Activity = { id: string; number: number; first: OutputEvent; entries: Entry[]; status: string }
 type Reading = { top: number; seen: number }
-const categories = ['全部', '正文', '工具', '产物', '异常']
-const executionCategories = ['全部', '执行', '正文', '工具', '产物', '异常']
+const categories = ['全部', '进度', '正文', '工具', '产物', '异常']
+const executionCategories = ['全部', '执行', '进度', '正文', '工具', '产物', '异常']
 const statuses: Record<string, string> = {
   'activity.completed': '已完成', 'activity.failed': '失败', 'activity.stopped': '已停止',
   'activity.unknown': '结果未知', 'activity.waiting': '等待中', 'activity.started': '进行中', 'activity.blocked': '已阻塞', 'activity.pending': '待开始',
@@ -43,7 +43,7 @@ const names: Record<string, string> = {
 }
 const roles: Record<string, string> = {
   ...cycleRoles,
-  script: '脚本开发', reviewer: '结果复核', browser: '浏览器', controller: '主控', analyst: '分析员', generator: '用例生成', tool: '工具', task: '任务',
+  script: '脚本开发', reviewer: '复核', browser: '浏览器', controller: '主控', analyst: '分析员', generator: '用例生成', tool: '工具', task: '任务',
 }
 const format = new Intl.DateTimeFormat('zh-CN', { hour12: false, timeStyle: 'medium' })
 function timestamp(raw: string) {

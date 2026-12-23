@@ -160,8 +160,8 @@ function DelegateForm({ projectId, project, initialId, chat, reconcile, designs,
           ? <p>分析 · {analyst.name} · 用例生成 · {generator.name}{model_planning && controller && ' · 主控排序 · ' + controller.name}</p>
           : <p className="csWarn">请先在模型设置中添加并启用支持 JSON 输出的模型。</p>}
         <p>将向所选外部模型发送需求和补充说明{!off.has('history-search') && '、相关已确认用例'}{include_code && '、项目代码分析摘要'}。模型调用可能计费。</p>
-        <p>nasus 只依据需求原文和你的补充说明，尝试修正格式、补齐遗漏的测试点{!off.has('case-repair') && '，或修正能明确定位到具体用例的问题'}。
-          自动纠错次数有限，可能额外调用模型并产生费用。缺少业务依据时会请你补充。</p>
+        <p>nasus 会对照需求原文和你的补充说明复核验收条件，必要时直接采用原文。遇到业务信息缺失或需求冲突时会请你确认。
+          语义复核和自动纠错可能额外调用模型并产生费用。</p>
         <p>本机主控会自主制定计划，纳入复核通过的用例（最多 50 条）。测试按本轮授权使用隔离浏览器或需求中明确的接口，在本机保存证据和截图。最终准出由你签署。</p>
         {data.login !== 'off' && <p>{authenticated
           ? '授权后，nasus 会使用已确认的登录执行同源页面操作、接口用例和构建检查。'

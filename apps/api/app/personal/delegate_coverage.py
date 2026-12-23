@@ -68,9 +68,10 @@ def _observable(clause):
 
 
 def ui_step(rule, *, min_actions=2):
-    """A contiguous sequence of explicit UI actions followed by its observable result(s)."""
+    """Parse a single ordered group. All actions must precede all assertions, even across quotes."""
     text = rule.strip(_END)
-    if len(text) > 2000 or _REQUEST.search(text) or not _observable(text) or len(list(_clauses(text))) != 1:
+    if (len(text) > 2000 or _REQUEST.search(text) or not _observable(text)
+            or evidence_text(text) != text or any(_CONTEXT.search(c) for c in _clauses(text))):
         return None
     try:
         parts = list(cycle_intent._parts(text))
@@ -160,7 +161,8 @@ def explicit_echo(cycle):
             or any(not scope_only(answer, count=1) for answer in d["answers"])):
         return None
     rule = d["requirement"].strip()
-    if (not (step := ui_step(rule)) or re.search(
+    # The pre-analysis shortcut cannot establish the relationship between separate passages.
+    if (len(list(_clauses(rule))) != 1 or not (step := ui_step(rule)) or re.search(
             r"提交|保存|持久|刷新|重载|重新|回读|重开|之后再|如果|若|否则|或者|仅当|"
             r"\b(?:submit|save|persist|refresh|reload|reopen|if|unless|or)\b", rule, re.I)):
         return None
@@ -225,6 +227,10 @@ def checklist(brief: str, criteria: list[str], *, answers=()) -> list[str]:
     notes = scope_fragments(answers)
     rules = [rule for rule in criteria if rule.strip(_END) not in notes and not scope_only(rule)]
     seen = {_BULLET.sub("", item).strip(_END) for item in rules}
+    # A bound multi-quote criterion may already include the exact result sentence
+    # from a later paragraph. Keep independently worded scenarios and other results.
+    for rule in rules:
+        seen.update(clause.strip(_END) for clause in _clauses(rule))
     clauses = list(_clauses(brief))
     for clause in clauses:
         key = _BULLET.sub("", clause).strip(_END)
@@ -249,6 +255,8 @@ def _matches(rule, source, step):
         return step == html
     if sequence := ui_step(rule, min_actions=1):
         # The final assertion alone cannot certify a missing or reordered interaction.
+        if not case_quality.quoted(rule, source):
+            return False
         try:
             return (cycle_intent.plan(dict(steps=[step]), "/")
                     == cycle_intent.plan(dict(steps=[sequence]), "/"))
@@ -294,10 +302,18 @@ def _observed(part, expected):
     return case_quality.quoted(expected.strip(_END), part)
 
 
+def _obligations(text):
+    # A linked action and its result(s) must be verified in one browser case.
+    # Separate complete scenarios and HTTP requests still need independent matches.
+    if ui_step(text, min_actions=1):
+        return [text.strip(_END)]
+    return [c.strip(_END) for c in _clauses(text) if _observable(c)]
+
+
 def _candidates(rows):
     for i, row in enumerate(rows):
         source = row.get("source", "").strip(_END)
-        clauses = {c.strip(_END) for c in _clauses(source) if _observable(c)}
+        clauses = set(_obligations(source))
         for n, step in enumerate(row["content"].get("steps", []), 1):
             # A shared quote and result do not say which of two input
             # scenarios was tested. Require an unambiguous action or source.
@@ -311,7 +327,7 @@ def links(criteria: list[str], rows: list[dict]) -> list[list[dict]]:
     steps = list(_candidates(rows))
     result = []
     for criterion in criteria:
-        clauses = [c.strip(_END) for c in _clauses(criterion) if _observable(c)] or [criterion.strip(_END)]
+        clauses = _obligations(criterion) or [criterion.strip(_END)]
         found = {}
         for clause in clauses:
             matches = [(i, n, step) for i, n, source, step in steps if _matches(clause, source, step)]

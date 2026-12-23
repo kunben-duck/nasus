@@ -1,7 +1,7 @@
 import { useEffect, useEffectEvent, useRef, useState } from 'react'
 import { pending, type Summary } from './api'
 import type { RoleProps } from './tasks'
-import { matchesChat, type ChatOrigin } from './delegation'
+import { matchesChat, preparationStatus, type ChatOrigin } from './delegation'
 import { cycleLabels, issueLabels, latestProblem, type Cycle } from './cycles'
 import { DelegateSetup } from './DelegateSetup'
 import { DelegateProgress, DelegateSupplement } from './DelegateProgress'
@@ -81,8 +81,7 @@ function LiveTest({ id, projectId, chat, busy, refresh }: Pick<Props, 'projectId
   return <>
     <div className="cyLine">
       {matching && <><span className="cyBadge" data-state={cycle.status} role="status">
-        {cycle.delegation.requires_new_cycle ? '需重新核对范围' : cycle.delegation.can_continue ? '可按已有信息继续'
-          : cycle.status === 'blocked' && preparing && cycle.delegation.questions.length ? '待补充需求' : cycleLabels[cycle.status]}
+        {preparationStatus(cycle) ?? cycleLabels[cycle.status]}
       </span><small>{cycle.environment} · 构建 {cycle.build} · {cycle.origin}{cycle.entry_path}</small></>}
       {!cycle && !error && <small>正在读取测试进度…</small>}
       <button type="button" className="cyLink cyPush" disabled={refreshing || writing}

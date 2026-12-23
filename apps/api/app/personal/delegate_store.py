@@ -33,7 +33,8 @@ def _validate_input(text):
 
 
 def _initial():
-    return dict(stage="analysis", summary="", risks=[], criteria=[], questions=[], points=[],
+    return dict(stage="analysis", summary="", risks=[], criteria=[], acceptance=[], response_unknown=False,
+                questions=[], points=[],
                 review="", history_count=0, code_summary="", reused=0, generated=0, issue="")
 
 
@@ -87,6 +88,7 @@ def can_continue(cycle):
     d = cycle["delegation"]
     return (cycle["status"] == "blocked" and not cycle.get("_active") and preparing(cycle)
             and not d.get("requires_new_cycle")
+            and not any(c["status"] in ("conflict", "missing") for c in d.get("acceptance", []))
             and bool(d["questions"]) and not cycle["cases"] and not cycle["runs"][-1]["results"]
             and (delegate_html.probe(cycle) is not None or
                  (d["stage"] in ("analysis", "planning") and bool(delegate_contract.independent(cycle))) or
@@ -135,7 +137,7 @@ def continue_design(cycle, command):
         d["issue"] = ""
         note = "已确认重试，从未完成的设计节点继续"
         work = cycle["_work"]
-        if (d.get("p6") and d["stage"] in ("planning", "generation", "review", "admission")
+        if (d.get("p6") and not d.get("p7") and d["stage"] in ("planning", "generation", "review", "admission")
                 and not cycle["cases"] and not cycle["runs"][-1]["results"] and "quality" in work):
             rules = delegate_coverage.checklist(requirement(cycle), d["criteria"], answers=d["answers"])
             if rules != d["criteria"] and any(delegate_coverage.ui_step(rule) for rule in rules):
@@ -148,6 +150,7 @@ def continue_design(cycle, command):
                 d["repairs"].append(note)
     else:
         raise Conflict("请核对待答问题或从未完成的节点重试。")
+    d["response_unknown"] = False
     cycle.update(status="queued", _active=False)
     if "_skills" in cycle:
         if cycle["_work"] is previous:
@@ -163,7 +166,7 @@ def continue_design(cycle, command):
 def block(db, cycle, message, *, questions=(), unknown=False):
     controller_plan.blocked(cycle, message)
     d = cycle["delegation"]
-    d.update(issue=message, questions=list(questions))
+    d.update(issue=message, questions=list(questions), response_unknown=unknown)
     cycle.update(status="stale" if cycle["stale_reason"] else "blocked", _active=False)
     rid = cycle["runs"][-1]["id"]
     kind = "activity.unknown" if unknown else "activity.blocked"

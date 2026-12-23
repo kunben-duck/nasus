@@ -20,7 +20,14 @@ def respond(url, key, body, *, on_delta=None):
     if user == {"test": True}:
         result = {"ok": True}
     elif "需求质量评估" in system and user["requirement"] == ui + "\n" + api:
-        result = dict(summary="可验证", risks=[], questions=[], criteria=[ui, api])
+        result = dict(summary="可验证", risks=[], questions=[], score=99, criteria=[
+            dict(statement="上海查询应显示“可配送”", evidence=ui.split("，页面")[:1] + ["页面显示“可配送”。"]),
+            dict(statement="配送接口应返回 HTTP 201", evidence=[api])])
+    elif "conditions" in user:
+        assert [item["id"] for item in user["conditions"]] == ["AC-001", "AC-002"]
+        result = dict(reviews=[
+            dict(id="AC-001", verdict="supported", reason="操作、城市与结果一致。"),
+            dict(id="AC-002", verdict="rewrite", reason="响应状态码应按原文取 200。", evidence=[api])])
     elif "revisable_ids" in user:
         result = dict(questions=[], points=[dict(title="配送查询", source=ui), dict(title="配送接口", source=api)],
                       reuse=[], revisions=[])

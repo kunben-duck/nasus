@@ -24,6 +24,20 @@
 .dgBody details { border:0; padding:0; margin:0 }
 .dgBody h3 { margin-top:8px; font-size:13px }
 .dgBody ul,.dgBody ol,.dgNeed ol { padding-left:20px; margin:6px 0 }
+.dgBody .dgConditions { list-style:none; padding:0 }
+.dgConditions > li + li,.dgDisputes > div + div { border-top:1px solid var(--line) }
+.dgCondition { padding:10px 0 }
+.dgCondition p { margin:5px 0; line-height:1.6 }
+.dgVerdict { display:flex; align-items:center; flex-wrap:wrap; gap:8px; font-size:12px }
+.dgVerdict strong { font-variant-numeric:tabular-nums }
+.dgVerdict span { color:var(--cyGood); background:var(--cyTint); border-radius:6px; padding:2px 6px }
+.dgCondition[data-status=fallback] .dgVerdict span { color:var(--blue); background:var(--selected) }
+.dgCondition .dgReason { color:var(--muted) }
+.dgCondition:is([data-status=conflict],[data-status=missing]) .dgVerdict span { color:var(--cyWaiting); background:var(--cyAlert) }
+.dgCondition:is([data-status=conflict],[data-status=missing]) .dgReason { color:var(--cyWaiting); font-weight:550 }
+.dgCondition blockquote { border-left:2px solid var(--line); padding-left:10px; margin:8px 0 0 }
+.dgCondition blockquote p { margin:2px 0 0 }
+.dgDisputes { background:var(--raised); border-radius:10px; padding:0 12px; margin:8px 0; max-height:40dvh; overflow:auto }
 .dgBody .dgChecks { list-style:none; padding-left:10px; border-left:2px solid var(--line); margin:4px 0 10px }
 .dgChecks li { display:flex; flex-wrap:wrap; gap:0 12px; margin:3px 0 }
 .dgChecks span { color:var(--muted); white-space:pre-wrap }

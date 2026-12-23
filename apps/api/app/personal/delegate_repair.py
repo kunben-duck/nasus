@@ -17,16 +17,24 @@ def note(d, node, text):
     node.output(text)
 
 
+def _retry_key(d, work):
+    stage = d["stage"]
+    if work.get("semantic", {}).get("remaining"):
+        return "semantic:" + work["semantic"]["remaining"][0]
+    return f"generation:{work['cursor']}" if stage == "generation" else stage
+
+
+def retry_available(d, work):
+    tried = work.get("retried", [])
+    return (d.get("p6") and not work.get("repair") and _retry_key(d, work) not in tried
+            and len(tried) < MAX_FORMAT_RETRIES)
+
+
 def format_retry(d, work, error):
     """Schedule for the next checkpoint, so pause/restart and stale checks still apply."""
-    if not d.get("p6") or error.unknown or work.get("repair"):
+    if error.unknown or not retry_available(d, work):
         return False
-    stage = d["stage"]
-    key = f"generation:{work['cursor']}" if stage == "generation" else stage
-    tried = work.setdefault("retried", [])
-    if key in tried or len(tried) >= MAX_FORMAT_RETRIES:
-        return False
-    tried.append(key)
+    work.setdefault("retried", []).append(_retry_key(d, work))
     work["feedback"] = str(error)[:300]
     return True
 
@@ -76,7 +84,10 @@ def explicit_ui_plan(d):
     notes = set(delegate_coverage.scope_notes(d["answers"]))
     lines = [line.strip() for text in [d["requirement"], *d["answers"]] if text not in notes
              for line in text.splitlines() if line.strip()]
-    if (sorted(line.rstrip("。") for line in lines) != sorted(c.rstrip("。") for c in d["criteria"])
+    # Semantic review may have linked a separate action and result. Compare all
+    # physical lines, but keep the reviewed grouping in the generated source.
+    covered = [line.strip() for rule in d["criteria"] for line in rule.splitlines() if line.strip()]
+    if (sorted(line.rstrip("。") for line in lines) != sorted(line.rstrip("。") for line in covered)
             or not all(delegate_coverage.ui_step(rule, min_actions=1) for rule in d["criteria"])):
         return None
     # _group_ui matches the entire action group against pinned history. An
@@ -88,9 +99,10 @@ def _group_ui(d, work, rows, points, node, *, literal):
     """Keep a chain in one browser context. It still goes through both reviews and admission."""
     # A standalone click with its own assertion must not be merged into an
     # older case whose first click matches but whose remaining actions differ.
-    minimum = 1 if literal else 2
+    from . import delegate_acceptance
+    grouped = delegate_acceptance.sources(d) if d.get("p7") else {}
     sequences = [(rule, step) for rule in d["criteria"]
-                 if (step := delegate_coverage.ui_step(rule, min_actions=minimum))]
+                 if (step := delegate_coverage.ui_step(rule, min_actions=1 if literal or rule in grouped else 2))]
     if not sequences:
         return rows, points
     independent = {c.strip(" 。") for c in d["criteria"]}

@@ -14,9 +14,9 @@ test('dependency view shows actual concurrency, prerequisites and only the repla
   t.after(() => server.close())
   const { DependencyGraph } = await server.ssrLoadModule('/src/personal/DependencyGraph.tsx')
   const rows = []
-  function add(id, kind, text = '', detail = {}) {
+  function add(id, kind, text = '', detail = {}, role = 'analyst') {
     rows.push({ seq: rows.length + 1, activity_id: id, parent_activity_id: id === 'root' ? null : 'root',
-      created_at: new Date(1000 * rows.length).toISOString(), role: 'analyst', label: id,
+      created_at: new Date(1000 * rows.length).toISOString(), role, label: id,
       kind, text, detail: JSON.stringify(detail) })
   }
   function render(end = rows.length) {
@@ -48,4 +48,10 @@ test('dependency view shows actual concurrency, prerequisites and only the repla
   assert.doesNotMatch(completed, /已阻塞/)
   assert.equal(completed.match(/>并行</g).length, 2)
   assert.doesNotMatch(render(2), /并行|合并失败|汇合|已保存/)
+  const review = '验收条件语义复核'
+  add(review, 'activity.started', '', {}, 'reviewer')
+  add(review, 'activity.dependencies', '', { requires: ['A', 'B'] }, 'reviewer')
+  add(review, 'progress', '已关联 2 段原文', {}, 'reviewer')
+  assert.match(render(), /#5 · 复核.*进行中.*验收条件语义复核.*已关联 2 段原文.*汇合 #2、#3/s)
+  assert.doesNotMatch(render(rows.length - 1), /已关联 2 段原文/)
 })

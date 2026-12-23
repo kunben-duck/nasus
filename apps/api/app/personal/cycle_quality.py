@@ -5,7 +5,8 @@ import html
 import re
 from collections import Counter
 
-from . import case_quality, cycle_intent, cycle_runner, cycle_ui, delegate_coverage, delegate_html, delegate_http
+from . import (case_quality, cycle_intent, cycle_runner, cycle_ui, delegate_acceptance, delegate_coverage,
+               delegate_html, delegate_http)
 from .storage import Conflict
 
 _STATES = {"pending": "待确认提单", "open": "待处理", "working": "处理中", "fixed": "待验证",
@@ -280,7 +281,9 @@ def _coverage(cycle, assessed, blockers):
         complete = delegate_coverage.checklist(brief, rules, answers=d["answers"]) == rules
     expected = [dict(criterion=rule, checks=[dict(case_id=cases[v["row"]]["case_id"], step=v["step"])
                                              for v in bound]) for rule, bound in zip(rules, bindings)]
-    if (not rules or not all(case_quality.quoted(rule, brief) for rule in rules)
+    grounded = (delegate_acceptance.valid(d) if d.get("p7") else
+                all(case_quality.quoted(rule, brief) for rule in rules))
+    if (not rules or not grounded
             or not cycle_runner._same(expected, d.get("coverage"))
             or not complete):
         blockers.append("验收条件与用例步骤的关联缺失或已变化")
@@ -312,6 +315,13 @@ def _delegated_scope(cycle, coverage):
     if d["code_summary"]:
         lines.append("- 代码影响 " + _md(d["code_summary"]))
     lines.extend("- 风险 " + _md(item) for item in d["risks"])
+    if d.get("p7") and delegate_acceptance.valid(d):
+        lines.extend(["", "### 验收条件与需求原文", "",
+                      "| 编号 | 验收条件 | 对应原文 | 复核说明 |", "| --- | --- | --- | --- |"])
+        for card in d["acceptance"]:
+            for span in card["evidence"]:
+                origin = f"{span['source']} · 第 {span['start'] + 1} 至 {span['end']} 字 · {span['quote']}"
+                lines.append(_row(card["id"], card["statement"], origin, card["reason"]))
     if coverage is not None:
         numbers = {c["case_id"]: c["number"] for c in cycle["cases"]}
         lines.extend(["", "### 验收条件与断言证据", "",

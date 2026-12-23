@@ -122,7 +122,7 @@ def validate(db, project, context):
             raise Conflict("代码授权、画像或回归依据发生变化，请重新评审。")
 
 
-def publish(db, project, design_id, design_revision, requirement, rows, cycle_id) -> list[cycle_store.CaseRef]:
+def publish(db, project, design_id, design_revision, requirement, rows, cycle_id, groups=None) -> list[cycle_store.CaseRef]:
     """Validate the whole batch first. Caller binds and queues it in this write transaction."""
     original, source_id = _brief(db, project, design_id, design_revision)
     if not requirement.startswith(original) or not 1 <= len(rows) <= 50:
@@ -136,7 +136,9 @@ def publish(db, project, design_id, design_revision, requirement, rows, cycle_id
             case = Case.model_validate(row["content"])
         except (KeyError, ValueError):
             raise Conflict("用例内容无效，请重新评审。") from None
-        if (not row.get("point") or not case_quality.quoted(row.get("source"), requirement)
+        spans = (groups or {}).get(row.get("source"))
+        quotes = [s["quote"] for s in spans] if spans else [row.get("source")]
+        if (not row.get("point") or not all(case_quality.quoted(q, requirement) for q in quotes)
                 or case_quality.evidence_issues({"source": row["source"], "content": case.model_dump()})):
             raise Conflict("测试点、操作或预期缺少可核对的需求依据，请重新评审。")
         cases.append(case)

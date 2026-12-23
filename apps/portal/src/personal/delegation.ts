@@ -6,10 +6,17 @@ import type { OutputEvent } from './nodeOutput'
 import type { TestProposal } from './tasks'
 import type { ProjectSkill } from './skills'
 
+export type Acceptance = {
+  id: string; statement: string; status: 'verified' | 'fallback' | 'conflict' | 'missing'; reason: string
+  evidence: { quote: string; start: number; end: number; source: string }[]
+}
+
 export type Delegation = {
   design_id: string; design_revision: number; requirement: string
   stage: 'analysis' | 'planning' | 'generation' | 'review' | 'admission' | 'execution'
   summary: string; risks: string[]; criteria: string[]; questions: string[]; answers: string[]
+  acceptance?: Acceptance[]
+  response_unknown?: boolean
   clarifications?: { stage: string; questions: string[]; answer: string }[]
   can_continue?: boolean
   requires_new_cycle?: boolean
@@ -18,6 +25,21 @@ export type Delegation = {
   p6?: boolean
   repairs?: string[]
   coverage?: { criterion: string; checks: { case_id: string; step: number }[] }[]
+}
+
+// Server offsets count Unicode code points across the brief joined with newlines.
+// The user sees each answer separately, so restart its line count at one.
+export function sourceLines({ requirement, answers }: Pick<Delegation, 'requirement' | 'answers'>) {
+  const lines: number[] = []
+  for (const text of [requirement, ...answers]) {
+    let line = 1
+    for (const char of text) {
+      lines.push(line)
+      if (char === '\n') line++
+    }
+    lines.push(line)
+  }
+  return lines
 }
 
 const clarificationStages: Record<string, string> = {
@@ -37,6 +59,16 @@ export function designContinuation({ status, delegation }: Pick<Cycle, 'status' 
   if (status !== 'blocked' || !delegation || delegation.stage === 'execution' || delegation.requires_new_cycle) return
   if (delegation.can_continue === true) return { action: 'continue_design' }
   if (!delegation.questions.length) return { action: 'retry' }
+}
+
+export function preparationStatus({ status, delegation }: Pick<Cycle, 'status' | 'delegation'>) {
+  if (!delegation || delegation.stage === 'execution') return
+  if (delegation.requires_new_cycle) return '需重新核对范围'
+  if (status !== 'blocked') return
+  if (delegation.can_continue) return '可按已有信息继续'
+  if (delegation.questions.length) {
+    return delegation.acceptance?.some(item => item.status === 'conflict') ? '待核对需求冲突' : '待补充需求'
+  }
 }
 
 export function designChecks(data: Delegation, cases: Candidate[]) {

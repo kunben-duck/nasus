@@ -5,7 +5,7 @@ import json
 
 from pydantic import ConfigDict, Field, ValidationError
 
-from . import node_output, planning
+from . import model_fields, node_output, planning
 from .case_quality import checks, group_readback, normalized as _normalized, quoted as _quoted, scenario as _scenario
 from .case_quality import joint_outcome_missing, outcome_hint
 from .design import SYSTEM, Case, Contract, Text
@@ -103,6 +103,10 @@ class InvalidResult(ModelError):
     """A complete response with a correctable data error, never a transport failure."""
 
 
+class ReviewObjection(InvalidResult):
+    """An unresolved objection can be corrected, but must never be discarded."""
+
+
 def _check_visible(value):
     # A hidden value must not become feedback merely because another field is
     # missing or malformed. Never execute a silently redacted instruction.
@@ -171,17 +175,24 @@ def request_result(config, key, meter, instruction, inputs, schema, *, delegated
             raise InvalidResult("模型回复不是完整的 JSON 对象，请按指定格式返回。") from None
         _check_visible(values)
     try:
+        if delegated:
+            return model_fields.validate(schema, reply.content)
         return schema.model_validate_json(reply.content)
+    except model_fields.Objection as exc:
+        raise ReviewObjection(str(exc)) from None
+    except model_fields.FieldConflict as exc:
+        raise InvalidResult(str(exc)) from None
     except ValidationError as exc:
         errors = exc.errors(include_input=False)
         if delegated and any(e["type"] == "extra_forbidden" for e in errors):
             raise ModelError("模型回复包含未经允许的字段，已停止自动推进。") from None
+        hint = model_fields.feedback(schema, errors) if delegated else ""
         if not generation:
-            raise InvalidResult("分析节点未返回完整的结构化结果，请核对字段和类型。") from None
+            raise InvalidResult("分析节点未返回完整的结构化结果，请核对字段和类型。" + hint) from None
         if any(e["loc"][:1] == ("revisions",) and e["loc"][-1] == "content" for e in errors):
-            raise InvalidResult("模型的修订建议缺少完整用例内容，未修改历史版本。请重试生成。") from None
+            raise InvalidResult("模型的修订建议缺少完整用例内容，未修改历史版本。请重试生成。" + hint) from None
         fields = "questions、points、reuse、revisions" if schema is _Plan else "items、number、cases"
-        raise InvalidResult(f"生成模型回复不符合 JSON 格式，请检查 {fields} 及用例步骤、预期。") from None
+        raise InvalidResult(f"生成模型回复不符合 JSON 格式，请检查 {fields} 及用例步骤、预期。" + hint) from None
 
 
 def _history(rows):
@@ -201,7 +212,7 @@ def _unique(values, label, error=InvalidResult):
         raise error(f"生成模型返回了重复的{label}，请合并相同场景。")
 
 
-def _check_expectations(case, source, previous=None):
+def _check_expectations(case, source, previous=None, *, delegated=False):
     problems = checks(case.model_dump())
     if problems:
         raise InvalidResult(problems[0] + "，请明确预期后重新生成。")
@@ -211,7 +222,13 @@ def _check_expectations(case, source, previous=None):
             continue
         changed = True
         if not _quoted(step.expected, source):
-            raise InvalidResult("用例预期缺少对应的用户原文依据，请明确预期后再生成。")
+            if delegated:
+                from . import delegate_evidence
+                if span := delegate_evidence.locate(source, step.expected):
+                    step.expected = span["quote"]
+                    node_output.publish("progress", f"已按原文恢复第 {i + 1} 步预期的标点和排版。")
+                    continue
+            raise InvalidResult(f"第 {i + 1} 步用例预期缺少对应的用户原文依据，请按原文的可观察结果重新生成。")
     if not changed:
         raise InvalidResult("修订草稿未改变原用例预期，请复用历史用例。")
     if joint_outcome_missing(source, case.model_dump()["steps"]):
@@ -236,6 +253,18 @@ def plan(config: ModelConfig, key: str, meter, *, requirement: str, answer: str,
     _unique(result.questions, "问题")
     _unique((p.title for p in result.points), "测试点")
     for item in [*result.points, *result.revisions, *(r for r in result.reuse if r.source)]:
+        if delegated:
+            for condition in context.get("reviewed_conditions", ()):
+                if item.source == condition["id"]:
+                    item.source = context["quality"]["criteria"][condition["index"]]
+                    node_output.publish("progress", f"{condition['id']} · 已将条件编号还原为复核通过的原文依据。")
+                    break
+        if delegated and item.source in context.get("evidence_groups", ()):
+            continue
+        if delegated and not _quoted(item.source, requirement):
+            from . import delegate_evidence
+            if span := delegate_evidence.locate(requirement, item.source):
+                item.source = span["quote"]
         if not _quoted(item.source, requirement) and not _quoted(item.source, answer):
             raise InvalidResult("测试点或修订依据必须逐字摘录需求或澄清回答原文，不能引用问题、历史或报告。")
     revised_sources = {item.source for item in result.revisions}
@@ -255,7 +284,7 @@ def plan(config: ModelConfig, key: str, meter, *, requirement: str, answer: str,
                 raise ModelError("只能对已确认的历史用例提出修订，请先核对未确认版本。")
             if _scenario(item.content) != scenario:
                 raise InvalidResult("修订草稿改变了原用例的前置条件或操作，请核对是否为同一场景。")
-            _check_expectations(item.content, item.source, record.content)
+            _check_expectations(item.content, item.source, record.content, delegated=delegated)
     return result.model_dump(exclude_none=True)
 
 
@@ -292,7 +321,7 @@ def generate(config: ModelConfig, key: str, meter, *, points: list, context: dic
             title, scenario = _normalized(case.title), _scenario(case)
             if title in titles or scenario in scenarios:
                 raise InvalidResult("用例标题或场景与历史或本批重复。同场景请复用，预期冲突请修订原用例。")
-            _check_expectations(case, point.source)
+            _check_expectations(case, point.source, delegated=delegated)
             titles.add(title)
             scenarios.add(scenario)
         groups.append([case.model_dump() for case in group])

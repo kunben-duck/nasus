@@ -4,11 +4,11 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 
 from . import (agent_service, controller_plan, cycle_execution as execution, cycle_store as store,
-               delegate_checks as checks, delegate_clarify, delegate_contract, delegate_coverage, delegate_html,
+               delegate_acceptance as acceptance, delegate_checks as checks, delegate_clarify, delegate_contract, delegate_coverage, delegate_html,
                delegate_model as model,
                delegate_repair as repair, delegate_scope as scope,
                delegate_store as state, node_output, provider)
-from .agent_generation import InvalidResult
+from .agent_generation import InvalidResult, ReviewObjection
 from .storage import Conflict, new_id
 
 
@@ -42,6 +42,8 @@ class Node:
             try:
                 feedback = self.cycle["_work"].pop("feedback", "")
                 kwargs = {"feedback": feedback}
+                if function is model.quality:
+                    kwargs["propose"] = True
                 if function in (model.quality, model.plan, model.review):
                     kwargs["clarifications"] = self.cycle["delegation"].get("clarifications")
                 return function(config, key, *args, **kwargs)
@@ -49,7 +51,7 @@ class Node:
                 text = recorder.safe(str(exc))[:300]
                 self.output(text, "activity.failed")
                 self.cycle["_work"]["requires"] = [self.ref[0]]
-                raise InvalidResult(text, unknown=exc.unknown) from None
+                raise type(exc)(text, unknown=exc.unknown) from None
             except provider.ModelError as exc:
                 raise provider.ModelError(recorder.safe(str(exc))[:300], unknown=exc.unknown) from None
 
@@ -59,6 +61,8 @@ class Node:
 
 
 def _analysis(service, cycle, d, work, brief):
+    if work.get("semantic"):
+        return _semantic(service, cycle, d, work, brief)
     quality = Node(service, cycle, "analyst", "需求质量与风险评估")
     context = Node(service, cycle, "analyst", "历史覆盖与代码影响" if d["include_code"] else "历史用例覆盖")
 
@@ -69,6 +73,7 @@ def _analysis(service, cycle, d, work, brief):
         context.done("已核对项目内可用依据")
         return evidence
 
+    restored = False
     probe = delegate_html.probe(cycle)
     if probe:
         evidence = collect()
@@ -98,22 +103,88 @@ def _analysis(service, cycle, d, work, brief):
             raise checks.RequiresNewCycle(reason)
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="nasus-coverage") as pool:
             history = pool.submit(collect)
-            assessment = quality.call(model.quality, brief)
+            try:
+                assessment = quality.call(model.quality, brief)
+            except InvalidResult as exc:
+                if exc.unknown or isinstance(exc, ReviewObjection) or _can_retry(cycle, work):
+                    raise
+                assessment = acceptance.fallback(brief, d["answers"])
+                if not assessment:
+                    raise
+                restored = True
+                quality = Node(service, cycle, "analyst", "从需求原文恢复验收条件")
+                repair.note(d, quality, "需求评估格式纠错未通过，已按原文恢复，后续仍须独立复核。")
             evidence = history.result()
-    if d.get("p6") and not probe:
-        rules = delegate_coverage.checklist(brief, assessment["criteria"], answers=d["answers"])
-        if len(rules) > 50:
-            raise checks.NeedsInput("验收条件超过 50 项，请拆分需求后再测试。")
-        added = sum(rule not in assessment["criteria"] for rule in rules)
-        if any(rule not in rules for rule in assessment["criteria"]):
-            repair.note(d, quality, "已按完整场景合并操作与预期，范围说明保留在原需求中。")
-        elif added:
-            repair.note(d, quality, f"从需求原文补回 {added} 条未提取的验收条件。")
-        assessment["criteria"] = rules
-    d.update(**assessment, history_count=len(evidence["history"]), code_summary=evidence["code_summary"])
-    d["questions"] = assessment["questions"] = delegate_clarify.pending(d, d["questions"], brief, quality)
-    work.update(context=evidence, quality=assessment,
-                requires=[quality.done(assessment["summary"]), context.ref[0]])
+    try:
+        records, ids = acceptance.prepare(brief, assessment["criteria"], d["answers"], retry=_can_retry(cycle, work))
+    except InvalidResult as exc:
+        quality.output(str(exc), "activity.failed")
+        work["requires"] = [quality.ref[0], context.ref[0]]
+        raise
+    if restored:
+        for record in records:
+            record.update(status="fallback", reason="需求评估格式不完整，已从原文恢复可验证的条件。")
+    quality.output(f"已定位 {sum(len(r['evidence']) for r in records)} 段原文，{len(ids)} 项待语义复核。")
+    work.update(context=evidence, requires=[quality.done(assessment["summary"]), context.ref[0]])
+    work["semantic"] = dict(assessment=assessment, records=records, remaining=ids)
+    if not ids:
+        _semantic(service, cycle, d, work, brief)
+
+
+def _can_retry(cycle, work):
+    return (("_skills" not in cycle or "case-repair" in cycle["_skills"])
+            and repair.retry_available(cycle["delegation"], work))
+
+
+def _semantic(service, cycle, d, work, brief):
+    # Persist before every model call, including across a pause or restart.
+    pending = work["semantic"]
+    assessment, records = pending["assessment"], pending["records"]
+    ids = pending["remaining"][:8]
+    reviewer = Node(service, cycle, "reviewer", "验收条件语义复核")
+    if ids:
+        reviewer.output("独立核对条件、限制和多段原文 · " + "、".join(ids))
+        try:
+            result = reviewer.call(model.semantic, brief, acceptance.items(records, ids), assessment["questions"])
+        except InvalidResult as exc:
+            if exc.unknown or isinstance(exc, ReviewObjection) or _can_retry(cycle, work):
+                raise
+            reviewer = Node(service, cycle, "reviewer", "语义复核 · 原文回退")
+            result = dict(reviews=[dict(id=i, verdict="rewrite", reason="复核格式不完整。", evidence=[])
+                                   for i in ids], resolved_questions=[])
+        decisions = {r["id"]: r for r in result["reviews"]}
+        for card in records:
+            if card["id"] not in decisions:
+                continue
+            acceptance.decide(brief, d["answers"], card, decisions[card["id"]])
+            text = dict(verified="语义一致", fallback="已按原文纠正", conflict="需求冲突",
+                        missing="需补充业务信息", unbound="已丢弃无依据的描述，按原文重新核对")[card["status"]]
+            message = f"{card['id']} · {text} · {len(card['evidence'])} 段原文"
+            if card["status"] in ("fallback", "unbound"):
+                repair.note(d, reviewer, message)
+            else:
+                reviewer.output(message)
+        if all(r["status"] in ("verified", "fallback") for r in records if r["id"] in ids):
+            assessment["questions"] = [q for i, q in enumerate(assessment["questions"], 1)
+                                       if i not in result["resolved_questions"]]
+        del pending["remaining"][:len(ids)]
+        if pending["remaining"]:
+            work["requires"] = [reviewer.done(f"本批已核对 {len(ids)} 项，保留已完成结果")]
+            return
+    else:
+        reviewer.output("逐项核对完整原文、操作、预期与适用范围。")
+    rules, cards = acceptance.finalize(brief, d["answers"], records, assessment["questions"],
+                                       probe=d.get("html_probe", False))
+    if len(rules) > 50:
+        raise checks.NeedsInput("验收条件超过 50 项，请拆分需求后再测试。")
+    if any(card not in records for card in cards):
+        repair.note(d, reviewer, "已按完整场景合并操作与预期，从需求原文补回遗漏条件。")
+    assessment["criteria"] = rules
+    d.update(**assessment, history_count=len(work["context"]["history"]), code_summary=work["context"]["code_summary"],
+             p7=True, acceptance=cards)
+    d["questions"] = assessment["questions"] = delegate_clarify.pending(d, d["questions"], brief, reviewer)
+    work.pop("semantic")
+    work.update(quality=assessment, requires=[reviewer.done(f"已核对 {len(cards)} 项验收条件和原文依据")])
     if not d["questions"]:
         d["stage"] = "planning"
 
@@ -136,8 +207,12 @@ def _planning(service, cycle, d, work, brief):
         plan = repair.explicit_ui_plan(d)
         literal = plan is not None
         if not literal:
+            reviewed = [dict(id=c["id"], statement=c["statement"], index=i)
+                        for i, c in enumerate(d.get("acceptance", []))]
             plan = planner.call(model.plan, brief, work["context"]["history"],
-                                dict(quality=work["quality"], code=d["code_summary"]), generator=True)
+                                dict(quality=work["quality"], code=d["code_summary"],
+                                     reviewed_conditions=reviewed, evidence_groups=list(acceptance.sources(d))),
+                                generator=True)
         else:
             work.pop("feedback", None)
             planner.output("已逐项识别完整页面操作和断言，按整组操作比对历史用例。")
@@ -277,8 +352,10 @@ def _publish(db, cycle):
     node = (new_id(), "reviewer", "复核通过 · 自动纳入")
     execution._start(db, cycle, node, work["compiled"], "固定需求、用例和执行计划版本")
     scope.validate(db, cycle["project_id"], work["context"])
+    if not acceptance.valid(d):
+        raise Conflict("验收条件与已复核的原文关联发生变化，未纳入执行。")
     refs = scope.publish(db, cycle["project_id"], d["design_id"], d["design_revision"],
-                         state.requirement(cycle), work["rows"], cycle["id"])
+                         state.requirement(cycle), work["rows"], cycle["id"], acceptance.sources(d))
     if d.get("p6"):
         repair.bind(d, work["rows"], refs)
     store.bind(db, cycle, refs, browser_authorized=cycle["browser_authorized"])

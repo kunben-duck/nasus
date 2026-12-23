@@ -2,7 +2,7 @@ const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const {
   fromDefaults, changeAddress, requestFor, position, latestActivities, stages, designChecks,
-  clarificationHistory, designContinuation,
+  clarificationHistory, designContinuation, preparationStatus, sourceLines,
 } = require('../../apps/portal/src/personal/delegation.ts')
 const { supportsBrowser, reportCoverage } = require('../../apps/portal/src/personal/cycles.ts')
 
@@ -93,7 +93,19 @@ test('only an explicit server decision permits continuing a blocked design witho
   assert.deepEqual(designContinuation({ ...cycle, delegation: { stage: 'review', questions: [] } }), { action: 'retry' })
 })
 
-test('the shared progress panel presents current questions, prior replies and optional continuation separately', async t => {
+test('evidence locations count code points and restart line numbers at each answer', () => {
+  const requirement = '📦\n配送到家'
+  const answers = ['武汉\n广州', '👋\n上海']
+  const lines = sourceLines({ requirement, answers })
+  const brief = [...[requirement, ...answers].join('\n')]
+  assert.equal(lines[brief.indexOf('配')], 2)
+  assert.equal(lines[brief.indexOf('武')], 1)
+  assert.equal(lines[brief.indexOf('广')], 2)
+  assert.equal(lines[brief.indexOf('👋')], 1)
+  assert.equal(lines[brief.indexOf('上')], 2)
+})
+
+async function progressRenderer(t) {
   const path = require('node:path')
   const root = path.resolve(__dirname, '../../apps/portal')
   const portal = require('node:module').createRequire(path.join(root, 'package.json'))
@@ -105,6 +117,11 @@ test('the shared progress panel presents current questions, prior replies and op
   })
   t.after(() => server.close())
   const { DelegateProgress } = await server.ssrLoadModule('/src/personal/DelegateProgress.tsx')
+  return cycle => renderToStaticMarkup(createElement(DelegateProgress, { cycle, disabled: false }))
+}
+
+test('the shared progress panel presents current questions, prior replies and optional continuation separately', async t => {
+  const panel = await progressRenderer(t)
   const data = {
     stage: 'planning', design_revision: 1, requirement: '查询配送范围', criteria: [], risks: [], points: [],
     questions: ['检查哪个字段？', '预期取值是什么？'], issue: '本轮仍缺少判定依据',
@@ -114,7 +131,7 @@ test('the shared progress panel presents current questions, prior replies and op
   }
   function render(options, status = 'blocked') {
     const cycle = { status, cases: [], revision: 3, delegation: { ...data, ...options } }
-    return renderToStaticMarkup(createElement(DelegateProgress, { cycle, disabled: false }))
+    return panel(cycle)
   }
   const offered = render({ can_continue: true })
   assert.match(offered, /已补充 2 次/)
@@ -132,14 +149,66 @@ test('the shared progress panel presents current questions, prior replies and op
   assert.match(legacy, /上海.*仅检查配送/s)
   assert.doesNotMatch(legacy, /按已有信息继续|授权重试测试准备|检查哪些业务？/)
   const retry = render({ questions: [], issue: '模型响应未知' })
-  assert.match(retry, /模型响应未知.*授权重试测试准备/s)
+  assert.match(retry, /模型响应未知.*重复计费.*授权重试测试准备/s)
   assert.doesNotMatch(retry, /按已有信息继续|提交并继续|textarea/)
+  assert.match(render({ questions: [], issue: '运行中断', response_unknown: true }), /重复计费/)
+  const known = render({ questions: [], issue: '验收条件缺少对应的需求原文。', response_unknown: false })
+  assert.match(known, /从未完成的节点继续.*模型调用可能计费/s)
+  assert.doesNotMatch(known, /重复计费|结果未知/)
   const permission = render({ requires_new_cycle: true, issue: '没有写入权限' })
   assert.match(permission, /没有写入权限.*打开原需求/s)
   assert.doesNotMatch(permission, /提交并继续|授权重试测试准备|textarea/)
   const resumed = render({ can_continue: true }, 'running')
   assert.match(resumed, /查看澄清记录/)
   assert.doesNotMatch(resumed, /按已有信息继续|提交并继续|textarea/)
+})
+
+test('P7 separates each reviewed statement from evidence and surfaces only business gaps in clarification', async t => {
+  const panel = await progressRenderer(t)
+  const original = '📦\n展现配送范围'
+  const answer = '不能配送到上海'
+  const start = Array.from(original).length + 1
+  const evidence = [
+    { source: '需求原文', start: 2, end: start - 1, quote: '展现配送范围' },
+    { source: '第 1 次补充', start, end: start + answer.length, quote: answer },
+  ]
+  const accepted = { id: 'AC-001', statement: '显示可配送城市', evidence, reason: '两段原文一致', status: 'verified' }
+  const fallback = { id: 'AC-002', statement: '展现配送范围', evidence: evidence.slice(0, 1), reason: '保留原始限制', status: 'fallback' }
+  const disputed = { id: 'AC-003', statement: '配送城市限制', evidence, status: 'conflict', reason: '广州与上海的规则冲突' }
+  const gap = { id: 'AC-004', statement: '订单超时处理', evidence: [], status: 'missing', reason: '未给出超时分钟数' }
+  const data = {
+    stage: 'analysis', design_revision: 1, requirement: original, criteria: ['配送', '范围', '城市', '超时'],
+    acceptance: [accepted, fallback, disputed, gap], answers: [answer], risks: [], points: [],
+    questions: ['AC-003 需求冲突 · 广州与上海的规则冲突', '未给出超时分钟数', '请补充加急订单的配送时间。'], issue: '请核对需求',
+  }
+  assert.equal(preparationStatus({ status: 'blocked', delegation: data }), '待核对需求冲突')
+  assert.equal(preparationStatus({ status: 'blocked', delegation: { ...data, acceptance: [gap] } }), '待补充需求')
+  assert.equal(preparationStatus({ status: 'running', delegation: data }), undefined)
+  function render(options, status = 'blocked') {
+    const cases = [{ case_id: 'shipping', number: 'TC-1', content: { steps: [{ expected: '显示城市' }] } }]
+    const cycle = { status, cases, revision: 3, delegation: { ...data, ...options } }
+    return panel(cycle)
+  }
+  const blocked = render({})
+  assert.match(blocked, /1 项采用原文/)
+  assert.match(blocked, /验收条件与原文证据.*AC-001.*语义一致.*显示可配送城市.*原文证据 · 2 段/s)
+  assert.match(blocked, /AC-002.*已采用原文.*保留原始限制/s)
+  const decision = blocked.slice(blocked.indexOf('<fieldset'))
+  assert.match(decision, /AC-003.*需求冲突.*广州与上海的规则冲突.*需求原文 · 第 2 行.*展现配送范围.*第 1 次补充 · 第 1 行.*不能配送到上海/s)
+  assert.match(decision, /AC-004.*业务信息缺失.*订单超时处理.*未给出超时分钟数.*提交并继续/s)
+  assert.equal(decision.match(/广州与上海的规则冲突/g).length, 1)
+  assert.equal(decision.match(/未给出超时分钟数/g).length, 1)
+  assert.match(decision, /请补充加急订单的配送时间。/)
+  assert.doesNotMatch(decision, /AC-001|AC-002|<details|重复计费|授权重试测试准备/)
+  const complete = render({
+    stage: 'execution', questions: [], criteria: ['配送'], acceptance: [accepted],
+    coverage: [{ criterion: '配送', checks: [{ case_id: 'shipping', step: 1 }] }],
+  }, 'running')
+  assert.match(complete, /AC-001.*显示可配送城市.*TC-1 · 原用例第 1 步.*显示城市/s)
+  assert.doesNotMatch(complete, /提交并继续|待核对的验收条件/)
+  const old = render({ criteria: ['保留旧验收条件'], acceptance: undefined }, 'running')
+  assert.match(old, /<li>保留旧验收条件<\/li>/)
+  assert.doesNotMatch(old, /语义一致|原文证据/)
 })
 
 test('a delegated cycle keeps the node view until there is an actual browser case', () => {

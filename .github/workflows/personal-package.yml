@@ -13,6 +13,11 @@ on:
       - scripts/personal.spec
       - scripts/personal_entry.py
       - apps/api/app/personal/delegate*.py
+      - apps/api/app/personal/agent_generation.py
+      - apps/api/app/personal/model_fields.py
+      - apps/api/personal_tests/test_delegate*.py
+      - apps/api/personal_tests/test_model_fields.py
+      - tests/unit/personal-delegate.cjs
       - apps/api/app/personal/cycle_*.py
       - apps/api/app/personal/browser*.py
       - apps/api/app/personal/api.py
@@ -77,6 +82,18 @@ jobs:
             apps.api.personal_tests.test_cycle_login_ui apps.api.personal_tests.test_cycle_ui_runner
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --test tests/unit/personal-login.cjs
+      - name: Check P7 evidence, independent semantic review, correction and release gates
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          python -m unittest -v apps.api.personal_tests.test_delegate_evidence `
+            apps.api.personal_tests.test_delegate_acceptance apps.api.personal_tests.test_delegate_multiquote `
+            apps.api.personal_tests.test_delegate_model_repair apps.api.personal_tests.test_model_fields `
+            apps.api.personal_tests.test_delegate_autonomy apps.api.personal_tests.test_delegate_flow
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test tests/unit/personal-delegate.cjs tests/unit/personal-dependencies.cjs tests/unit/personal-chat-test.cjs
       - name: Test Windows startup, browser self-check, login, automatic regression and signoff
         if: runner.os == 'Windows'
         env:

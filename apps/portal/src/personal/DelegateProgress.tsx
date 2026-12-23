@@ -1,11 +1,37 @@
 import { useState } from 'react'
 import type { Action, Cycle } from './cycles'
-import { clarificationHistory, designChecks, designContinuation, position, stages } from './delegation'
+import {
+  clarificationHistory, designChecks, designContinuation, position, sourceLines, stages, type Acceptance,
+} from './delegation'
 import './delegation.css'
 
 type Controls = {
   cycle: Cycle; disabled: boolean
   send: (body: Omit<Action, 'revision'>) => Promise<boolean>
+}
+
+const verdicts = {
+  verified: '语义一致', fallback: '已采用原文', conflict: '需求冲突', missing: '业务信息缺失',
+}
+
+function Condition({ item, lines, expanded }: { item: Acceptance; lines: number[]; expanded?: boolean }) {
+  const { id, statement, evidence, status, reason } = item
+  const quotes = evidence.map(({ source, start, end, quote }, index) => {
+    const first = lines[start], last = lines[end - 1]
+    return <blockquote key={index}>
+      <small>{source}{first && last && <> · 第 {first}{last > first && '–' + last} 行</>}</small>
+      <p>{quote}</p>
+    </blockquote>
+  })
+  return <div className="dgCondition" data-status={status}>
+    <div className="dgVerdict"><strong>{id}</strong><span>{verdicts[status]}</span></div>
+    <p>{statement}</p>
+    {reason && <p className="dgReason">{reason}</p>}
+    {evidence.length > 0 && (expanded ? quotes : <details>
+      <summary>原文证据 · {evidence.length} 段</summary>
+      {quotes}
+    </details>)}
+  </div>
 }
 
 export function DelegateProgress({ cycle, ...controls }: Controls) {
@@ -14,6 +40,8 @@ export function DelegateProgress({ cycle, ...controls }: Controls) {
   const current = position(data.stage, cycle.status, cycle.login_resume)
   const needsInput = cycle.status === 'blocked' && data.stage !== 'execution'
   const checks = designChecks(data, cycle.cases)
+  const lines = data.acceptance?.length ? sourceLines(data) : []
+  const restored = data.acceptance?.filter(item => item.status === 'fallback').length
   return <section className="dgFlow" aria-label="全程测试进度">
     <ol className="dgStages" data-state={cycle.status}>
       {stages.map((label, i) =>
@@ -23,6 +51,7 @@ export function DelegateProgress({ cycle, ...controls }: Controls) {
     </ol>
     <details className="dgAssessment">
       <summary>需求分析与测试设计 · v{data.design_revision} · {data.criteria.length} 项验收条件 · {data.risks.length} 项风险
+        {!!restored && <> · {restored} 项采用原文</>}
         {!!data.repairs?.length && <> · {data.repairs.length} 条自动调整记录</>}</summary>
       <div className="dgBody">
         <details><summary>需求原文</summary>
@@ -34,11 +63,12 @@ export function DelegateProgress({ cycle, ...controls }: Controls) {
           <ol>{data.repairs.map((text, i) => <li key={i}>{text}</li>)}</ol>
         </section>}
         {!!data.criteria.length && <section>
-          <h3>{checks ? '验收条件与用例步骤' : '验收条件'} · {data.criteria.length}</h3>
+          <h3>{data.acceptance?.length ? '验收条件与原文证据' : checks ? '验收条件与用例步骤' : '验收条件'} · {data.criteria.length}</h3>
           {checks && <small>这里展示用例设计中的预期。实际结果请查看“执行证据”。</small>}
-          <ul>{data.criteria.map((criterion, i) => {
+          <ul className={data.acceptance?.length ? 'dgConditions' : undefined}>{data.criteria.map((criterion, i) => {
             const links = checks?.get(criterion)
-            return <li key={i}>{criterion}
+            const item = data.acceptance?.[i]
+            return <li key={item?.id ?? i}>{item ? <Condition item={item} lines={lines} /> : criterion}
               {checks && (links?.length ? <ul className="dgChecks">
                 {links.map(({ number, step, expected }, j) => <li key={j}>
                   <strong>{number} · 原用例第 {step} 步</strong>
@@ -66,16 +96,21 @@ export function DelegateProgress({ cycle, ...controls }: Controls) {
         </section>)}
       </div>
     </details>}
-    {needsInput && <Decision key={cycle.revision} cycle={cycle} {...controls} />}
+    {needsInput && <Decision key={cycle.revision} cycle={cycle} lines={lines} {...controls} />}
   </section>
 }
 
-function Decision({ cycle, disabled, send }: Controls) {
+function Decision({ cycle, disabled, send, lines }: Controls & { lines: number[] }) {
   const [answer, reply] = useState('')
   const data = cycle.delegation!
   const clarify = data.questions.length > 0
   const continuation = designContinuation(cycle)
   const canContinue = continuation?.action === 'continue_design'
+  const pending = data.acceptance?.filter(item => item.status === 'conflict' || item.status === 'missing')
+  // Preserve the exact question history, without asking twice beside the same evidence.
+  const questions = data.questions.filter(question => !pending?.some(item => question === item.reason
+    || question === item.id + ' ' + verdicts[item.status] + ' · ' + item.reason))
+  const unknown = data.response_unknown ?? /模型响应未知|结果未知/.test(data.issue)
   const note = answer.trim()
   if (data.requires_new_cycle) return <section className="dgNeed">
     <h3>需要重新核对测试范围</h3>
@@ -86,16 +121,20 @@ function Decision({ cycle, disabled, send }: Controls) {
     <h3>{canContinue ? '可以按已有信息继续' : clarify ? `第 ${data.answers.length + 1} 轮澄清 · ${data.questions.length} 项待核对`
       : '测试准备受阻，等待手动重试'}</h3>
     {data.issue && !data.questions.includes(data.issue) && <p className="dgIssue" role="status">{data.issue}</p>}
+    {clarify && !canContinue && !!pending?.length && <section className="dgDisputes" aria-label="待核对的验收条件和原文证据">
+      {pending.map(item => <Condition key={item.id} item={item} lines={lines} expanded />)}
+    </section>}
     {canContinue ? <details><summary>上次评估的问题（无需重复回答）</summary>
       <ol>{data.questions.map((question, i) => <li key={i}>{question}</li>)}</ol>
-    </details> : clarify && <ol>{data.questions.map((question, i) => <li key={i}>{question}</li>)}</ol>}
+    </details> : !!questions.length && <ol>{questions.map((question, i) => <li key={i}>{question}</li>)}</ol>}
     {canContinue && <p>可以不补充，按原授权继续核对，仍须通过全部校验才能执行。</p>}
     {clarify && <>
       <label>补充说明{canContinue && '（选填）'}<textarea rows={3} maxLength={1000} value={answer}
         placeholder="只需补充影响执行或判断结果的关键规则、数据或预期" onChange={e => reply(e.target.value)} /></label>
       <p>如提交补充，nasus 会重新评估需求，可能将内容发送给已选模型。</p>
     </>}
-    {continuation?.action === 'retry' && <p>请核对错误后再重试。如上次调用结果未知，重试可能重复计费。</p>}
+    {continuation?.action === 'retry' && <p>{unknown
+      ? '重试可能重复计费，请先核对上次调用记录。' : '请核对错误后再重试，nasus 会从未完成的节点继续。'}</p>}
     <p>{!canContinue && '校验通过后将按原授权自动执行。'}模型调用可能计费。{cycle.allow_writes && '本次任务允许写入或删除数据。'}</p>
     <div className="cyLine">
       {continuation && <button type="button" className="primary" disabled={!!note}

@@ -145,6 +145,22 @@ async function verifyGate(api, path, observed = requests) {
   assert.equal(detail.signature, null)
   assert.deepEqual(observed.splice(0).sort(), detail.delegation ? ['/availability', '上海'] : ['上海'])
   const log = (await api('cycles/' + detail.id + '/output?limit=500')).filter(e => e.run_id === run.id)
+  if (detail.delegation) {
+    assert.equal(detail.delegation.acceptance.length, 2)
+    assert.ok(run.report.markdown.includes('验收条件与需求原文'))
+    if (detail.login_required) {
+      const [ui, http] = detail.delegation.acceptance
+      assert.equal(ui.evidence.length, 2)
+      assert.equal(ui.status, 'verified')
+      assert.equal(http.status, 'fallback')
+      assert.ok(http.statement.includes('HTTP 200'))
+      if (run.kind === 'initial') {
+        assert.ok(log.some(e => e.label === '验收条件语义复核' && e.kind === 'activity.completed'))
+        assert.ok(log.some(e => e.kind === 'progress' && e.text.includes('冗余字段')))
+      }
+      console.log('Passed', process.platform, mode, 'P7 independent review, multi-quote evidence, source fallback and report')
+    }
+  }
   assert.ok(log.some(e => e.kind === 'activity.dependencies'))
   assert.ok(log.some(e => e.kind === 'report.created'))
   if (detail.delegation && run.kind === 'initial') {
