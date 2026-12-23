@@ -98,6 +98,7 @@ _SCOPE_PART = re.compile(
     # Count statements and clarifications about the boundaries of a scenario.
     rf"(?:本次|本轮)?(?:只有|仅有|只验收|仅验收){_COUNT}(?:项|条)验收条件|"
     rf"(?:均|都)?以(?:原文|原需求(?:的完整句子)?|原始{_COUNT}行需求)为准|"
+    rf"(?:其余|其他|剩余)(?:{_COUNT})?(?:条|项|个场景|场景|条件|用例)(?:均|都)?(?:保持|沿用)(?:原文|原需求|不变)|"
     rf"没有第{_COUNT}项|(?:上一条|上述|之前的)?补充(?:全部|仅|只)?是范围说明|"
     r"不单独(?:验收|验证)|不作为独立(?:验收条件|测试点)|不(?:扩展|添加|增加)其他(?:场景|测试点|验收条件)|"
     # Independent cases from the already authorized environment.

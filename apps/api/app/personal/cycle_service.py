@@ -207,7 +207,7 @@ class CycleService:
         if not reason:
             try:
                 build = _read_build(snapshot, self.logins)
-                message = "等待新构建 · 当前 " + build
+                message = f"当前构建 {build}，检测到新构建后将自动回归。"
             except cycle_login.LoginRequired:
                 expired = True
             except Conflict as exc:

@@ -31,6 +31,21 @@ class DelegatedTargets(unittest.TestCase):
         with self.assertRaises(delegate_checks.NeedsInput):
             self.validate("输入“上海”", "输入“上海”后显示结果", writes=True)
 
+    def test_click_aliases_have_the_same_target_in_compilation_and_admission(self):
+        for verb in ("按动", "轻触", "点选", "按一下", "activate ", "hit "):
+            with self.subTest(verb=verb):
+                source = verb + "『查询』，页面显示『可配送』。"
+                self.validate(verb + "『查询』", source)
+                self.validate("点击“查询”按钮", source)
+                with self.assertRaises(delegate_checks.NeedsInput):
+                    self.validate("点击“查询”按钮", source, requirement="不得" + source)
+        self.validate("点击查询", "轻触『查询』以核对配送范围，页面显示『可配送』。")
+        self.validate("点击查询", "轻触『查询』按钮以核对配送范围，页面显示『可配送』。")
+        for source in ("按动查询历史", "轻触『查询历史』以核对配送范围", "轻触查询以核对结果",
+                       "reactivate 『查询』", "提示“按动『查询』以检查配送”"):
+            with self.subTest(source=source), self.assertRaises(delegate_checks.NeedsInput):
+                self.validate("点击查询", source)
+
     def test_invented_controls_inputs_extra_reordered_or_disallowed_actions(self):
         for action, source in [
             ("点击发布", "点击保存后，页面显示“发布”"),

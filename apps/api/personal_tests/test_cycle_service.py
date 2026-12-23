@@ -25,6 +25,8 @@ class Target(BaseHTTPRequestHandler):
             self.server.build = "changed"
         payload = json.dumps({"build": self.server.build,
                               "ok": self.path != "/feature" or self.server.fixed}).encode()
+        if self.path == "/invalid" and self.server.build in self.server.invalid_builds:
+            payload = b"{"
         self.send_response(503 if self.path == "/unavailable" else 200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -43,6 +45,7 @@ class ServiceTests(unittest.TestCase):
         self.worker = cycle_service.CycleService(self.ws)
         self.qa = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), Target))
         self.qa.build, self.qa.calls, self.qa.fixed = "b1", [], False
+        self.qa.invalid_builds = set()
         self.qa.started, self.qa.finish = Event(), Event()
         Thread(target=self.qa.serve_forever, args=(0.02,), daemon=True).start()
         self.addCleanup(self.qa.shutdown)
@@ -141,6 +144,7 @@ class ServiceTests(unittest.TestCase):
         self.act("supplement", note="补充浏览器", cases=[self.ui_binding()], browser_authorized=True)
         with patch.dict("sys.modules", {"playwright.async_api": None}):
             detail = self.run_once("blocked")
+        self.assertFalse(self.worker.poll_next())
         self.assertTrue(detail["browser_authorized"])
         self.assertFalse(detail["allow_writes"])
         self.assertEqual(detail["issues"], [])
@@ -253,6 +257,7 @@ class ServiceTests(unittest.TestCase):
     def test_build_changes_and_environment_errors_never_issue_or_release(self):
         self.start(self.binding("ordinary", "/drift"))
         drift = self.run_once("blocked")
+        self.assertFalse(self.worker.poll_next())
         self.assertFalse(drift["issues"])
         self.assertFalse(drift["runs"][0]["report"]["eligible"])
         self.act("retry")
@@ -266,9 +271,63 @@ class ServiceTests(unittest.TestCase):
         issue, = detail["issues"]
         self.assertEqual(issue["state"], "pending")
         self.assertEqual(detail["runs"][-1]["report"]["unverified"], 1)
-        self.act("file", issue_id=issue["id"])
-        self.assertEqual(self.detail()["status"], "blocked")
         self.assertFalse(self.worker.poll_next())
+        self.act("file", issue_id=issue["id"])
+        self.assertEqual(self.detail()["status"], "waiting_fix")
+        self.assertTrue(self.worker.poll_next())
+        self.assertFalse(self.worker.run_next())
+
+    def test_unverified_read_keeps_watching_through_regression_without_replaying_a_build(self):
+        self.qa.invalid_builds = {"b1", "b2"}
+        self.start(self.binding("ordinary", "/invalid"), self.binding("feature", "/feature"))
+        first = self.run_once("waiting_fix")
+        issue, = first["issues"]
+        report = first["runs"][0]["report"]
+        self.assertEqual((report["failed"], report["unverified"], report["eligible"]), (1, 1, False))
+        self.act("sign", 409, name="验收", note="未验证", report_id=report["id"])
+        self.assertTrue(self.worker.poll_next())
+        self.assertIn("自动回归", self.detail()["watch_message"])
+        self.assertFalse(self.worker.run_next())
+        self.assertEqual(self.qa.calls.count(("GET", "/invalid")), 1)
+        self.act("pause")
+        self.qa.build = "b2"
+        self.assertFalse(self.worker.poll_next())
+        self.act("resume")
+        self.assertTrue(self.worker.poll_next())
+        again = self.run_once("waiting_fix")
+        self.assertEqual(again["runs"][-1]["report"]["unverified"], 1)
+        self.assertFalse(again["runs"][-1]["report"]["eligible"])
+        self.assertEqual(again["issues"][0]["id"], issue["id"])
+        self.qa.fixed, self.qa.build = True, "b3"
+        self.assertTrue(self.worker.poll_next())
+        final = self.run_once("awaiting_signoff")
+        self.assertEqual([(r["kind"], r["build"]) for r in final["runs"]],
+                         [("initial", "b1"), ("regression", "b2"), ("regression", "b3")])
+        self.assertEqual(final["runs"][0]["report"], report)
+        self.assertEqual(final["runs"][-1]["report"]["passed"], 2)
+        self.assertEqual([(i["id"], i["state"]) for i in final["issues"]], [(issue["id"], "closed")])
+        self.assertFalse(self.worker.poll_next())
+        self.assertIsNone(final["signature"])
+
+    def test_unverified_read_can_still_be_retried_explicitly_on_current_build(self):
+        self.qa.invalid_builds = {"b1"}
+        self.start(self.binding("ordinary", "/invalid"))
+        self.run_once("waiting_fix")
+        self.qa.invalid_builds.clear()
+        self.act("retry")
+        self.assertFalse(self.worker.poll_next())
+        final = self.run_once("awaiting_signoff")
+        self.assertEqual(final["runs"][-1]["kind"], "retry")
+        self.assertEqual(self.qa.calls.count(("GET", "/invalid")), 2)
+
+    def test_unverified_write_never_schedules_an_automatic_regression(self):
+        self.qa.invalid_builds = {"b1"}
+        self.start(self.binding("ordinary", "/invalid", "POST"), allow_writes=True)
+        self.run_once("blocked")
+        self.qa.build = "b2"
+        self.assertFalse(self.worker.poll_next())
+        self.assertFalse(self.worker.run_next())
+        self.assertEqual(self.qa.calls.count(("POST", "/invalid")), 1)
 
     def test_pause_preserves_inflight_write_and_resume_skips_completed_case(self):
         self.start(self.binding("ordinary", "/wait", "POST"), self.binding("feature", "/next"), allow_writes=True)

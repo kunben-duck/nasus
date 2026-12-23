@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 import unicodedata
 
-from . import delegate_http
+from . import cycle_intent, delegate_coverage, delegate_http
 
 
 def key(text):
@@ -50,6 +50,40 @@ def _confirmed_read(d, question):
         return False
     # A contradictory answer anywhere in the brief needs explicit resolution.
     return all(answer.fullmatch(value) or key(value) in {"是", "好的", "确认", "继续"} for value in d["answers"])
+
+
+def navigation_questions(cycle, rows, questions):
+    """Resolve only questions about the start and text scope of complete, independent links."""
+    d = cycle["delegation"]
+    rules = delegate_coverage.explicit_navigation(cycle)
+    if (not rules or rules != d["criteria"] or len(rows) != len(rules)
+            or any(row["source"] != rule or row["content"]["precondition"].strip()
+                   or row["content"]["steps"] != [delegate_coverage.ui_step(rule, min_actions=1)]
+                   for row, rule in zip(rows, rules))):
+        return questions
+    links = {}
+    for rule in rules:
+        literals = cycle_intent._QUOTE.findall(rule)
+        if len(literals) == 2:
+            links[literals[0][1:-1]] = literals[1][1:-1]
+
+    def answered(question):
+        # Allow introductory restatements, but no unmentioned literals, permissions,
+        # data, exceptions or mixed questions. Unknown wording stays with the user.
+        quoted = {s[1:-1] for s in cycle_intent._QUOTE.findall(question)}
+        if not (quoted & links.keys() and quoted <= (
+                links.keys() | set(links.values()) | {"点击链接→页面显示文本"})):
+            return False
+        text = cycle_intent._QUOTE.sub("", question)
+        if not re.search(r"哪个页面|哪个位置|何处|哪里|所在页面|入口页|标题|区域|显示什么|显示的文本", text):
+            return False
+        return not re.sub(
+            r"需求|包含|并列|链接|用例|场景|依赖|实现|缺少|可执行|前置|状态|明确|观察|目标|"
+            r"用户|补充|请|确认|说明|指出|提供|出现|点击|页面|所在|位置|显示|实际|预期|"
+            r"标题|区域|其他|文案|文本|文字|哪里|何处|哪个|什么|还是|是否|未|需|但|也|与|及|"
+            r"的|在|上|中|之后|后|应|该|它|是|吗|为|或|条|第|[一二三四五六七八九十0-9\s，,。；;：:（()）？?、]", "", text)
+
+    return [q for q in questions if not answered(q)]
 
 
 def pending(d, questions, brief, node):

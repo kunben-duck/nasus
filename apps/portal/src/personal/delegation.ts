@@ -16,6 +16,7 @@ export type Delegation = {
   stage: 'analysis' | 'planning' | 'generation' | 'review' | 'admission' | 'execution'
   summary: string; risks: string[]; criteria: string[]; questions: string[]; answers: string[]
   acceptance?: Acceptance[]
+  exploration?: { entry: string; links: { name: string; path: string }[] }
   response_unknown?: boolean
   clarifications?: { stage: string; questions: string[]; answer: string }[]
   can_continue?: boolean

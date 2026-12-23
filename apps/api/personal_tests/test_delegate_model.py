@@ -177,6 +177,49 @@ class DelegateModelTests(unittest.TestCase):
                 self.result = dict(PLAN, points=[], reuse=[item | change])
                 model.plan(*self.args, RULE, history, {})
 
+    def test_reviewed_label_restores_original_for_reuse_and_revision_before_history_checks(self):
+        label = "查询城市，确认配送范围。"
+        context = dict(quality=QUALITY, reviewed_conditions=[dict(id="AC-001", index=0, statement=label)])
+        saved = dict(case_id="A", confirmed=True, revision=2, content=CASE)
+        ref = dict(case_id="A", reason="相同", source=label.replace("，", ","))
+        self.result = dict(PLAN, points=[], reuse=[ref])
+        self.assertEqual(model.plan(*self.args, RULE, [saved], context)["reuse"][0]["source"], RULE)
+        old = dict(CASE, steps=[dict(CASE["steps"][0], expected="页面显示“不可配送”")])
+        self.result = dict(PLAN, points=[], revisions=[dict(ref, content=CASE)])
+        revised = model.plan(*self.args, RULE, [dict(saved, content=old)], context)
+        self.assertEqual(revised["revisions"][0]["source"], RULE)
+        self.result["revisions"][0]["content"] = dict(CASE, steps=[dict(CASE["steps"][0], action="点击“付款”")])
+        with self.assertRaisesRegex(agent_generation.InvalidResult, "改变了原用例"):
+            model.plan(*self.args, RULE, [dict(saved, content=old)], context)
+
+    def test_ambiguous_labels_changed_values_and_invented_ids_do_not_bind(self):
+        other = RULE.replace("上海", "北京")
+        label = "查询“上海”后展示配送结果"
+        context = dict(quality=dict(QUALITY, criteria=[RULE, other]),
+                       reviewed_conditions=[dict(id="AC-001", index=0, statement=label),
+                                            dict(id="AC-002", index=1, statement=label)])
+        brief = RULE + "\n" + other
+        for source in [label, label.replace("上海", "广州"), "AC-999", "AC-001、AC-002"]:
+            self.result = dict(PLAN, points=[dict(POINT, source=source)])
+            with self.subTest(source=source), self.assertRaises(agent_generation.InvalidResult):
+                model.plan(*self.args, brief, [], context)
+        self.result = dict(PLAN, points=[dict(POINT, source="AC-002")])
+        self.assertEqual(model.plan(*self.args, brief, [], context)["points"][0]["source"], other)
+
+    def test_planning_preserves_disjoint_verified_source_group(self):
+        action, result = "点击“查询”按钮。", "页面显示“可配送”。"
+        brief = action + "\n背景：旧系统只显示城市。\n" + result
+        basis = action + "\n" + result
+        label = "展示配送范围"
+        context = dict(quality=dict(QUALITY, criteria=[basis]), evidence_groups=[basis],
+                       reviewed_conditions=[dict(id="AC-001", index=0, statement=label)])
+        for source in (label, "AC-001", action + " " + result):
+            self.result = dict(PLAN, points=[dict(POINT, source=source)])
+            self.assertEqual(model.plan(*self.args, brief, [], context)["points"][0]["source"], basis)
+        self.result = dict(PLAN, points=[dict(POINT, source=label)])
+        with self.assertRaises(agent_generation.InvalidResult):
+            model.plan(*self.args, brief, [], dict(context, evidence_groups=[]))
+
     def test_invalid_summary_and_unauthorized_decisions_cannot_be_used_as_review(self):
         for result in ({"summary": "请确认"}, dict(summary="误签署", issues=[], sign=True),
                        dict(summary="private", issues="[]"), dict(summary=self.args[1], issues=[]),

@@ -157,6 +157,8 @@ async function verifyGate(api, path, observed = requests) {
       if (run.kind === 'initial') {
         assert.ok(log.some(e => e.label === '验收条件语义复核' && e.kind === 'activity.completed'))
         assert.ok(log.some(e => e.kind === 'progress' && e.text.includes('冗余字段')))
+        assert.ok(log.some(e => e.kind === 'progress' && e.text.includes('AC-001 · 已将条件引用还原')))
+        assert.equal(log.filter(e => e.label === '测试点设计与历史复用' && e.kind === 'activity.started').length, 1)
       }
       console.log('Passed', process.platform, mode, 'P7 independent review, multi-quote evidence, source fallback and report')
     }

@@ -22,6 +22,9 @@ _ENTRY = re.compile(
     r"(?:首页|主页|页面|网页|网址|地址|链接|入口)|(?:进入|访问|打开)(?:网站|系统|应用|被测系统)|"
     r"(?:visit|open|view|go to) (?:the )?(?:home ?page|page|site|app|website|start page)", re.I)
 _ACTIONS = {"open", "click", "fill", "select", "check", "uncheck"}
+STEP_FIELDS = frozenset({"source_step", "method", "action", "selector", "path", "value", "auto"})
+_CLICK_BASIC = r"点击进入|点击|单击|点按|进入|打开|\b(?:click(?: on)?|press|tap)\b"
+_CLICK_ALIASES = r"轻触|点选|按动|按一下|按下|\b(?:activate|hit)\b"
 _ASSERTIONS = {"expect_" + name for name in ("visible", "hidden", "text", "value", "checked", "unchecked",
                                                "enabled", "disabled", "url")}
 _NEGATIVE = re.compile(r"不再|不得|禁止|不能|不可|不应|不要|不显示|未显示|没有|不存在|隐藏|"
@@ -96,7 +99,7 @@ def _action(text):
             return _op("open", path=_text(m[1]))
     if m := re.fullmatch(r"(?:打开|访问|进入|跳转到|open|visit|go to)\s*([/].*)", text, re.I):
         return _op("open", path=m[1])
-    if m := re.fullmatch(r"(?:点击进入|点击|单击|按下|点按|进入|打开|click(?: on)? |press |tap )\s*(.+)", text, re.I):
+    if m := re.fullmatch(rf"(?:{_CLICK_BASIC}|{_CLICK_ALIASES})\s*(.+)", text, re.I):
         return _op("click", _name(m[1]))
     if text in {"保存", "提交", "查询", "搜索", "确定", "取消", "下一步", "重置"}:
         return _op("click", text)
@@ -178,14 +181,24 @@ def _expect(text, previous):
 # The optional model may interpret unfamiliar phrasing, but it must point to
 # actual source literals. No extra action, path or assertion can be invented.
 _HINTS = {
-    "click": r"轻触|点选|按动|按一下|按下|触发|activate|hit",
-    "fill": r"录入|写入|键入|填上|write|populate",
-    "select": r"挑选|选取|choose|pick",
+    "click": _CLICK_ALIASES + r"|(?:^|(?<=请))触发",
+    "fill": r"录入|写入|键入|填上|\b(?:write|populate)\b",
+    "select": r"挑选|选取|\b(?:choose|pick)\b",
     "check": r"打勾|勾上|\btick\b",
     "uncheck": r"去掉勾|去勾|\buntick\b",
     "expect_text": r"呈现|文案|提示语|显示出|看见|可看到|读到|看到|message|reads|should see",
     "expect_visible": r"可看到|看见|看到|可找到|找得到|can see",
     "expect_value": r"填入了|保存为|填写内容|回填|value of",
+}
+# The final source check covers both deterministic syntax and the same
+# limited vocabulary accepted when grounding a model-assisted operation.
+ACTION_VERBS = {
+    "open": r"访问|打开|进入|跳转到|\b(?:go to|visit|open)\b",
+    "click": _CLICK_BASIC + "|" + _HINTS["click"],
+    "check": r"勾选|选中|\bcheck\b|" + _HINTS["check"],
+    "uncheck": r"取消勾选|取消选中|\buncheck\b|" + _HINTS["uncheck"],
+    "fill": r"填写|填入|输入(?!框)|设置|\b(?:enter|type|fill(?: in)?|set)\b|" + _HINTS["fill"],
+    "select": r"选择|\bselect\b|" + _HINTS["select"],
 }
 _GENERIC = re.compile(r"符合预期|^业务正常$|^正常$|^(?:一切)?正常运行$|全部通过|as expected", re.I)
 
@@ -230,7 +243,7 @@ def _step(source, op):
 
 def _proposal(item):
     if (not isinstance(item, dict)
-            or item.keys() - {"source_step", "method", "action", "selector", "path", "value", "auto"}
+            or item.keys() - STEP_FIELDS
             or type(item.get("source_step")) is not int or item.get("method", "UI") != "UI"
             or item.get("auto", True) is not True or not isinstance(item.get("action"), str)
             or not all(isinstance(item.get(k, ""), str) for k in ("selector", "value", "path"))):

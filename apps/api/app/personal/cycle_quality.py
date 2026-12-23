@@ -5,7 +5,7 @@ import html
 import re
 from collections import Counter
 
-from . import (case_quality, cycle_intent, cycle_runner, cycle_ui, delegate_acceptance, delegate_coverage,
+from . import (case_quality, cycle_intent, cycle_runner, cycle_ui, delegate_acceptance, delegate_coverage, delegate_explore,
                delegate_html, delegate_http)
 from .storage import Conflict
 
@@ -274,7 +274,15 @@ def _coverage(cycle, assessed, blockers):
     brief = "\n".join([d.get("requirement", ""), *d["answers"]])
     rows = [dict(source=c.get("basis", ""), content=c["content"]) for c in cases]
     bindings = delegate_coverage.links(rules, rows)
-    if d.get("html_probe"):
+    if "exploration" in d:
+        try:
+            drafts = [dict(point=c["point"], source=c["basis"], content=c["content"]) for c in cases]
+            delegate_explore.verify(cycle, drafts)
+            complete = all(c.get("explored_path") == link["path"]
+                           for c, link in zip(cases, d["exploration"]["links"], strict=True))
+        except (Conflict, ValueError, KeyError, TypeError):
+            complete = False
+    elif d.get("html_probe"):
         probe = delegate_html.probe(cycle)
         complete = bool(probe and len(cases) == 1 and rules == [probe["source"]])
     else:
@@ -315,8 +323,16 @@ def _delegated_scope(cycle, coverage):
     if d["code_summary"]:
         lines.append("- 代码影响 " + _md(d["code_summary"]))
     lines.extend("- 风险 " + _md(item) for item in d["risks"])
+    explored = "exploration" in d
+    if explored:
+        lines.extend(["", "### 自主探索范围", "", "- 原始目标 " + _md(d["requirement"]),
+                      "- 以下检查由已授权页面中的可见链接生成，只验证实际导航与链接声明的路径一致。"])
+    if d.get("repairs"):
+        lines.extend(["", "### 自动纠错与规划调整", ""])
+        lines.extend("- " + _md(message) for message in d["repairs"])
     if d.get("p7") and delegate_acceptance.valid(d):
-        lines.extend(["", "### 验收条件与需求原文", "",
+        lines.extend(["", "### 导航检查与探索依据" if explored else "### 验收条件与需求原文", "",
+                      "| 编号 | 导航检查 | 探索依据 | 复核说明 |" if explored else
                       "| 编号 | 验收条件 | 对应原文 | 复核说明 |", "| --- | --- | --- | --- |"])
         for card in d["acceptance"]:
             for span in card["evidence"]:
@@ -334,7 +350,8 @@ def _delegated_scope(cycle, coverage):
             for check in item["checks"]:
                 indices = "、".join(map(str, check["assertions"])) or "—"
                 lines.append(_row(*fields, numbers[check["case_id"]], check["step"], indices, _STATUS[check["status"]]))
-    lines.extend(["", "| 用例 | 纳入方式 | 原文依据 |", "| --- | --- | --- |"])
+    lines.extend(["", "| 用例 | 纳入方式 | 探索依据 |" if explored else "| 用例 | 纳入方式 | 原文依据 |",
+                  "| --- | --- | --- |"])
     for case in cycle["cases"]:
         origin = "复用" if case["reused"] else "自动生成"
         if prior := case.get("based_on"):

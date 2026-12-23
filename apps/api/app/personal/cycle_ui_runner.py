@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from contextlib import AsyncExitStack, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from io import BytesIO
 import ssl
 from time import monotonic
@@ -45,6 +45,7 @@ class _Traffic:
     re-dispatch a route handler on all redirects, so never fulfill a redirect.
     """
     observe_reads = frozenset()
+    explored_path = ""
 
     def __init__(self, origin, writes, stopping):
         self.url = httpx.URL(origin)
@@ -261,7 +262,9 @@ async def _drive(page, origin, step, target, scope, live):
     async def action():
         if scope.anchor and step.action == "expect_text":
             return await cycle_targets.anchor_assertion(page, scope.anchor, step, target, automatic=automatic)
-        if automatic:
+        if automatic and scope.explored_path and step.action == "click":
+            result = await cycle_targets.perform(page, origin, step.model_dump(), target, explored_path=scope.explored_path)
+        elif automatic:
             result = await cycle_targets.perform(page, origin, step.model_dump(), target)
         else:
             result = await _perform(page, origin, step, target)
@@ -341,7 +344,8 @@ async def _discover(page, step, scope, snapshot):
         await asyncio.gather(task, return_exceptions=True)
 
 
-async def _run(origin, steps, allow_writes, progress, frame, stopping, browser_path):
+@asynccontextmanager
+async def isolated_page(origin, allow_writes, stopping, browser_path):
     scope = _Traffic(origin, allow_writes, stopping)
 
     async def configure(context):
@@ -359,6 +363,12 @@ async def _run(origin, steps, allow_writes, progress, frame, stopping, browser_p
             raise _Unavailable(str(exc)) from None
         except (OSError, cycle_runner._Unverified) as exc:
             raise _Unavailable("浏览器或测试环境不可用，请检查本机安装和网络。") from exc
+        yield page, scope
+
+
+async def _run(origin, steps, allow_writes, progress, frame, stopping, browser_path, explored_path=""):
+    async with isolated_page(origin, allow_writes, stopping, browser_path) as (page, scope):
+        scope.explored_path = explored_path
         return await _run_steps(page, scope, origin, steps, progress, frame)
 
 
@@ -381,6 +391,8 @@ async def _run_steps(page, scope, origin, steps, progress, frame):
             elif step.selector:
                 target = page.locator("css=" + step.selector)
             await snapshot("before")
+            if scope.explored_path and step.action == "click" and page.url != origin + steps[0].path:
+                raise _Unavailable("探索入口已变化，未在其他页面执行点击。")
             status, actual = await _drive(page, origin, step, target, scope, lambda: snapshot("live"))
             image = await _capture(page, target, scope)
             if scope.pending:
@@ -428,10 +440,12 @@ def execute(origin: str, case: dict, progress: Callable[[dict], None], *, allow_
     if stopping():
         raise InterruptedError("cycle stopped")
     try:
-        evidence = asyncio.run(_run(origin, steps, allow_writes, progress, frame, stopping, browser_path))
+        evidence = asyncio.run(_run(origin, steps, allow_writes, progress, frame, stopping, browser_path,
+                                    case.get("explored_path", "")))
     except (ImportError, _Unavailable) as error:
         message = str(error) if isinstance(error, _Unavailable) else "请在个人版环境中安装 Playwright 浏览器依赖。"
         evidence = [_evidence(steps[0], 1, "unverified", message, start)]
         frame(_meta(steps[0], 1, "after", "unverified", message), None)
         progress(evidence[0].copy())
+        return {**_result(case, evidence, start), "runtime_unavailable": True}
     return _result(case, evidence, start)

@@ -16,6 +16,7 @@ const verdicts = {
 
 function Condition({ item, lines, expanded }: { item: Acceptance; lines: number[]; expanded?: boolean }) {
   const { id, statement, evidence, status, reason } = item
+  const explored = evidence[0]?.source === '只读探索设计'
   const quotes = evidence.map(({ source, start, end, quote }, index) => {
     const first = lines[start], last = lines[end - 1]
     return <blockquote key={index}>
@@ -24,11 +25,11 @@ function Condition({ item, lines, expanded }: { item: Acceptance; lines: number[
     </blockquote>
   })
   return <div className="dgCondition" data-status={status}>
-    <div className="dgVerdict"><strong>{id}</strong><span>{verdicts[status]}</span></div>
+    <div className="dgVerdict"><strong>{id}</strong><span>{explored ? '自主探索' : verdicts[status]}</span></div>
     <p>{statement}</p>
     {reason && <p className="dgReason">{reason}</p>}
     {evidence.length > 0 && (expanded ? quotes : <details>
-      <summary>原文证据 · {evidence.length} 段</summary>
+      <summary>{explored ? '探索依据' : '原文证据'} · {evidence.length} 段</summary>
       {quotes}
     </details>)}
   </div>
@@ -63,7 +64,7 @@ export function DelegateProgress({ cycle, ...controls }: Controls) {
           <ol>{data.repairs.map((text, i) => <li key={i}>{text}</li>)}</ol>
         </section>}
         {!!data.criteria.length && <section>
-          <h3>{data.acceptance?.length ? '验收条件与原文证据' : checks ? '验收条件与用例步骤' : '验收条件'} · {data.criteria.length}</h3>
+          <h3>{data.exploration ? '自主探索与导航检查' : data.acceptance?.length ? '验收条件与原文证据' : checks ? '验收条件与用例步骤' : '验收条件'} · {data.criteria.length}</h3>
           {checks && <small>这里展示用例设计中的预期。实际结果请查看“执行证据”。</small>}
           <ul className={data.acceptance?.length ? 'dgConditions' : undefined}>{data.criteria.map((criterion, i) => {
             const links = checks?.get(criterion)

@@ -183,3 +183,28 @@ def anchors_changed(statement: str, quotes: list[str]) -> bool:
     for quote in quotes:
         available.update(facts(quote))
     return not facts(statement).issubset(available)
+
+
+def reviewed_reference(source, conditions, rules):
+    """A planner may echo a reviewed label. Only a unique whole label can name a rule."""
+    if not conditions:
+        return None
+    # Explicit IDs take precedence. Never interpret a number as a list position.
+    for item in conditions:
+        if source == item["id"]:
+            return item
+    if source in rules:
+        return None
+    key = _key(source)[0].removesuffix(".")
+    if not key:
+        return None
+    matches = []
+    for item in conditions:
+        # Include the complete group, not its fragments. A model may have changed
+        # line breaks or punctuation when copying a reviewed multi-source rule.
+        for text in (item["statement"], rules[item["index"]]):
+            if (_key(text)[0].removesuffix(".") == key
+                    and not anchors_changed(source, [text]) and not anchors_changed(text, [source])):
+                matches.append(item)
+                break
+    return matches[0] if len(matches) == 1 else None

@@ -1,8 +1,10 @@
 """Compound UI acceptance through the real dispatcher, including legacy checkpoint retry."""
+import json
 import unittest
 from unittest.mock import patch
 
-from apps.api.app.personal import cycle_store, cycle_ui, delegate_coverage as coverage, delegate_scope, delegate_store
+from apps.api.app.personal import (cycle_store, cycle_ui, delegate_coverage as coverage, delegate_scope,
+                                   delegate_store, provider)
 from apps.api.personal_tests import test_delegate_flow as fixture
 
 
@@ -126,6 +128,79 @@ class CompoundDeliveryTests(unittest.TestCase):
         self.assertEqual(report["coverage"][0]["checks"][0]["assertions"], [4])
         self.assertIn("检查控件值", report["markdown"])
         return detail
+
+    def interpret(self, responses):
+        f = self.flow
+        step = dict(action="轻触『查询』以核对配送范围", expected="页面显示『可配送』")
+        rule = step["action"] + "，" + step["expected"] + "。"
+        with f.ws.transaction(write=True) as db:
+            db.execute("UPDATE designs SET requirement=? WHERE id='req'", (rule,))
+        requests = []
+
+        def generate(phase, user, data):
+            if phase == "analysis":
+                data.update(criteria=[rule])
+            elif phase == "planning":
+                data.update(points=[dict(title="查询", source=rule)])
+            elif phase == "generation":
+                data["items"][0]["cases"][0]["steps"] = [step]
+
+        def reply(url, key, body, on_delta=None):
+            inputs = json.loads(body["messages"][1]["content"])
+            if "steps" not in inputs:
+                return f.reply(url, key, body, on_delta)
+            requests.append(inputs)
+            self.assertEqual(inputs["steps"], [step])
+            self.assertNotIn("tools", body)
+            self.assertFalse(f.read()["cases"])
+            result = responses[len(requests) - 1]
+            if isinstance(result, provider.ModelError):
+                raise result
+            return dict(choices=[dict(message=dict(role="assistant", content=json.dumps(result)),
+                                      finish_reason="stop")])
+
+        f.hook = generate
+        self.enterContext(patch.object(provider, "post_chat", side_effect=reply))
+        f.start(model_planning=True)
+        return requests
+
+    def test_empty_ui_plan_retries_only_interpretation_with_feedback(self):
+        valid = [dict(source_step=1, action="click", selector="查询"),
+                 dict(source_step=1, action="expect_text", value="可配送")]
+        requests = self.interpret([dict(steps=[]), dict(steps=valid)])
+        detail = self.flow.run_once("awaiting_signoff")
+        self.assertEqual(self.flow.calls, ["analysis", "planning", "generation", "review"])
+        self.assertEqual(len(requests), 2)
+        self.assertNotIn("feedback", requests[0])
+        self.assertIn("steps", requests[1]["feedback"])
+        self.assertEqual(detail["runs"][0]["report"]["passed"], 1)
+        self.assertEqual(detail["cases"][0]["plan_source"], "model")
+        self.assertIn("自动纠错", str(detail["delegation"]["repairs"]))
+
+    def test_persistent_ui_format_error_stops_before_admitting_any_case(self):
+        requests = self.interpret([{}, dict(steps=[])])
+        detail = self.flow.run_once("blocked")
+        self.assertEqual(len(requests), 2)
+        self.assertFalse(detail["delegation"]["questions"])
+        self.assertFalse(detail["delegation"]["response_unknown"])
+        self.assertFalse(detail["cases"])
+        self.assertFalse(detail["runs"][0]["results"])
+
+    def test_uncertain_ui_response_keeps_billing_warning_and_never_retries(self):
+        requests = self.interpret([provider.ModelError("temporary-key", unknown=True)])
+        detail = self.flow.run_once("blocked")
+        self.assertEqual(len(requests), 1)
+        self.assertTrue(detail["delegation"]["response_unknown"])
+        self.assertIn("可能已计费", detail["delegation"]["issue"])
+        self.assertNotIn("temporary-key", str(detail))
+        self.assertFalse(detail["cases"])
+
+    def test_unexpected_ui_step_fields_are_not_retried_as_format_errors(self):
+        requests = self.interpret([dict(steps=[dict(source_step=1, action="click", selector="查询", script="x")])])
+        detail = self.flow.run_once("blocked")
+        self.assertEqual(len(requests), 1)
+        self.assertIn("未经允许", detail["delegation"]["issue"])
+        self.assertFalse(detail["cases"])
 
     def test_standalone_click_with_same_link_as_historical_chain_is_a_separate_case(self):
         f = self.flow

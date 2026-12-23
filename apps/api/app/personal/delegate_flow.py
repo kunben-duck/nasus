@@ -3,12 +3,13 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 
-from . import (agent_service, controller_plan, cycle_execution as execution, cycle_store as store,
-               delegate_acceptance as acceptance, delegate_checks as checks, delegate_clarify, delegate_contract, delegate_coverage, delegate_html,
+from . import (agent_service, controller_plan, cycle_execution as execution, cycle_intent, cycle_store as store,
+               delegate_acceptance as acceptance, delegate_checks as checks, delegate_clarify, delegate_contract,
+               delegate_coverage, delegate_explore, delegate_html,
                delegate_model as model,
                delegate_repair as repair, delegate_scope as scope,
                delegate_store as state, node_output, provider)
-from .agent_generation import InvalidResult, ReviewObjection
+from .agent_generation import InvalidResult, ReviewObjection, UnboundPoints
 from .storage import Conflict, new_id
 
 
@@ -29,8 +30,15 @@ class Node:
         ref = self.cycle["_controller" if controller else "_generator" if generator else "_model"]
         with self.service.ws.transaction() as db:
             config = agent_service.load_model(db, ref)
-        key = self.service.ws.model_keys.get(ref)
+        try:
+            key = self.service.ws.model_keys.get(ref)
+        except provider.ModelError as exc:
+            if function is model.schedule and not exc.unknown:
+                return None
+            raise
         if not key:
+            if function is model.schedule:
+                return None
             raise Conflict("请在模型设置中检查凭据。")
 
         def emit(**fields):
@@ -74,6 +82,31 @@ def _analysis(service, cycle, d, work, brief):
         return evidence
 
     restored = False
+    if topic := delegate_explore.supported(cycle):
+        controller_plan.require(cycle, "ui-automation")
+        if cycle.get("build_path"):
+            from .cycle_service import check_build
+            _, error = execution._verify(service, cycle, check_build, work.get("requires", []), "探索前检查构建")
+            if error:
+                raise Conflict(error)
+        evidence = collect()
+        quality.output(f"只读探索已授权的入口，查找与“{topic}”相关的可见同源链接。")
+        links = delegate_explore.inspect(service, cycle)
+        if not links:
+            message = f"已检查授权入口，未能唯一识别可安全验证的“{topic}”链接。请提供链接名称和预期页面。"
+            d.update(exploration_unresolved=True, questions=[message], summary=message)
+            quality.done(message)
+            return
+        d["exploration"] = dict(links=links, entry=cycle["entry_path"])
+        _, drafts, cards = delegate_explore.design(d)
+        summary = f"只读探索发现 {len(links)} 个匹配入口。每条从授权页重新开始，核对实际跳转与声明的目标路径。"
+        for item in links:
+            quality.output(f"发现链接 · {item['name']} → {item['path']}")
+        d.update(stage="planning", summary=summary, criteria=[r["source"] for r in drafts], acceptance=cards,
+                 p7=True, history_count=len(evidence["history"]), risks=["只验证入口导航，不提交表单，不判定后续业务成功。"])
+        work.update(context=evidence, requires=[quality.done(summary), context.ref[0]])
+        controller_plan.change(cycle, summary)
+        return
     probe = delegate_html.probe(cycle)
     if probe:
         evidence = collect()
@@ -81,6 +114,12 @@ def _analysis(service, cycle, d, work, brief):
         assessment = dict(criteria=[probe["source"]], questions=[], risks=[],
                           summary="已识别单次匿名 GET。检查 HTTP 200、text/html 媒体类型和正文中的 HTML 标记。")
         repair.note(d, quality, "本机按原文核对可用性。超时 5 秒，不跟随重定向，不重试。仅保留脱敏的开头片段。")
+    elif query := delegate_contract.visible_query(cycle):
+        evidence = collect()
+        work["independent"] = [query]
+        assessment = dict(criteria=[query["source"]], questions=[], risks=[],
+                          summary="按原文从当前授权入口直接点击查询类控件，只核对操作后页面上的指定文案。")
+        quality.output("使用入口初始状态，不追加原文未要求的数据准备或输入。")
     elif drafts := delegate_contract.independent(cycle):
         evidence = collect()
         rules = [draft["source"] for draft in drafts]
@@ -191,6 +230,12 @@ def _semantic(service, cycle, d, work, brief):
 
 def _planning(service, cycle, d, work, brief):
     planner = Node(service, cycle, "generator", "测试点设计与历史复用")
+    if "exploration" in d:
+        _, rows, _ = delegate_explore.design(d)
+        delegate_explore.verify(cycle, rows)
+        d.update(points=[r["point"] for r in rows], generated=len(rows), stage="review")
+        work.update(rows=rows, requires=[planner.done("按探索快照逐条生成独立的入口导航用例")])
+        return
     if d.get("html_probe"):
         row = delegate_html.probe(cycle)
         if not row:
@@ -202,17 +247,33 @@ def _planning(service, cycle, d, work, brief):
         if [row["source"] for row in drafts] != d["criteria"]:
             raise Conflict("当前验收条件已变化，请重新核对测试范围。")
         repair.plan_independent(d, work, drafts)
-        planner.output("按原文拆分每个请求和响应断言，保留完整页面操作，并逐项比对历史用例。")
+        planner.output("逐项核对原文中的操作、断言和可复用的历史用例。")
     else:
         plan = repair.explicit_ui_plan(d)
         literal = plan is not None
         if not literal:
+            if d.get("p7") and (work["quality"]["criteria"] != d["criteria"] or not acceptance.valid(d)):
+                raise Conflict("验收条件与已复核的原文关联发生变化，未生成测试点。")
             reviewed = [dict(id=c["id"], statement=c["statement"], index=i)
-                        for i, c in enumerate(d.get("acceptance", []))]
-            plan = planner.call(model.plan, brief, work["context"]["history"],
-                                dict(quality=work["quality"], code=d["code_summary"],
-                                     reviewed_conditions=reviewed, evidence_groups=list(acceptance.sources(d))),
-                                generator=True)
+                        for i, c in enumerate(d.get("acceptance", [])) if d.get("p7")]
+            try:
+                plan = planner.call(model.plan, brief, work["context"]["history"],
+                                    dict(quality=work["quality"], code=d["code_summary"],
+                                         reviewed_conditions=reviewed, evidence_groups=list(acceptance.sources(d))),
+                                    generator=True)
+            except UnboundPoints as exc:
+                if (exc.unknown or _can_retry(cycle, work) or not reviewed or d["questions"]
+                        or cycle.get("allow_writes") or "case-repair" not in cycle.get("_skills", {})):
+                    raise
+                controller_plan.require(cycle, "case-repair")
+                # Discard the entire proposal, including titles. The normal coverage
+                # pass rebuilds each missing point from the frozen checklist only.
+                planner = Node(service, cycle, "generator", "按已复核的原文重新规划")
+                message = "测试点依据纠错后仍无法定位，已丢弃该批建议，按已复核的验收条件重新规划。"
+                repair.note(d, planner, message)
+                controller_plan.change(cycle, message)
+                plan = dict(points=[], reuse=[], revisions=[], questions=[])
+                literal = True
         else:
             work.pop("feedback", None)
             planner.output("已逐项识别完整页面操作和断言，按整组操作比对历史用例。")
@@ -232,9 +293,15 @@ def _generation(service, cycle, d, work, brief):
     batch = Node(service, cycle, "generator", label)
     replacing = {(p["title"], p["source"]) for p in work.get("repair", [])}
     previous = [r["content"]["title"] for r in work["rows"] if (r["point"], r["source"]) not in replacing]
-    result = batch.call(model.generate, points,
-                        dict(requirement=brief, history=work["context"]["history"],
-                             previous=previous), generator=True)
+    context = dict(requirement=brief, history=work["context"]["history"], previous=previous)
+    if (not cycle.get("allow_writes") and d.get("p7") and not d["questions"]
+            and "case-repair" in cycle.get("_skills", {}) and acceptance.valid(d)):
+        controller_plan.require(cycle, "case-repair")
+        context.update(repair_sources=d["criteria"], repair_cards=d["acceptance"],
+                       targeted=bool(work.get("repair")), corrections=[])
+    result = batch.call(model.generate, points, context, generator=True)
+    for message in context.get("corrections", []):
+        repair.note(d, batch, message)
     rows = repair.merge(work, points, result)
     if not work.pop("repair", None):
         work["cursor"] += len(points)
@@ -281,7 +348,20 @@ def _review(service, cycle, d, work, brief):
             checks.check_source(cycle, row)
         return validator.done("原文、数据和断言依据已核对")
 
-    if d.get("html_probe"):
+    if "exploration" in d:
+        delegate_explore.verify(cycle, rows)
+        checks.validate_batch(cycle, rows)
+        prior = local()
+        report = dict(summary="本机已逐条比对链接名称、同源路径与导航断言，未增加输入或提交操作。", issues=[])
+    elif query := delegate_contract.visible_query(cycle):
+        if (len(rows) != 1 or rows[0]["source"] != query["source"]
+                or rows[0]["content"]["steps"] != query["content"]["steps"]
+                or rows[0]["content"]["precondition"].strip()):
+            raise Conflict("单步查询与原文的操作或文案不一致，未执行。")
+        checks.validate_batch(cycle, rows)
+        prior = local()
+        report = dict(summary="本机已核对单次点击与可见文案，未增加输入、前置条件或其他操作。", issues=[])
+    elif d.get("html_probe"):
         prior = local()
         if len(rows) != 1 or rows[0] != delegate_html.probe(cycle):
             raise Conflict("可用性检查的请求或预期与原文不符。")
@@ -291,7 +371,18 @@ def _review(service, cycle, d, work, brief):
             validation = pool.submit(local)
             report = reviewer.call(model.review, brief, rows)
             prior = validation.result()
-    d.update(review=report["summary"], questions=delegate_clarify.pending(d, report["issues"], brief, reviewer))
+    questions = report["issues"]
+    if questions and not report.get("repairs") and "case-repair" in cycle.get("_skills", {}):
+        remaining = delegate_clarify.navigation_questions(cycle, rows, questions)
+        if remaining != questions:
+            controller_plan.require(cycle, "case-repair")
+            note = "已对照每条原文核对独立导航场景。各自从授权入口开始，页面文案只核对可见文字，不限定标题或区域。"
+            repair.note(d, reviewer, note)
+            controller_plan.change(cycle, note)
+            if not remaining:
+                report["summary"] = note
+            questions = remaining
+    d.update(review=report["summary"], questions=delegate_clarify.pending(d, questions, brief, reviewer))
     if report.get("repairs"):
         if d.get("p6"):
             issues = [(item["row"] - 1, item["reason"]) for item in report["repairs"]]
@@ -307,7 +398,12 @@ def _compile(service, cycle, d, work, brief):
     index = len(work["plans"])
     row = work["rows"][index]
     node = Node(service, cycle, "analyst", f"执行计划核验 · {index + 1}/{len(work['rows'])}")
-    plan = checks.compile_case(service.ws, cycle, row, node.output)
+    try:
+        plan = checks.compile_case(service.ws, cycle, row, node.output, feedback=work.pop("feedback", ""))
+    except InvalidResult as exc:
+        node.output(str(exc), "activity.failed")
+        work["requires"] = [node.ref[0]]
+        raise
     if "_skills" in cycle:
         try:
             controller_plan.require(cycle, controller_plan.action(plan))
@@ -316,7 +412,7 @@ def _compile(service, cycle, d, work, brief):
     work["plans"].append(plan)
     label = "浏览器" if plan["auto_ui"] else "接口"
     work.setdefault("compiled", []).append(node.done(f"{label} · {len(plan['steps'])} 步 · " + row["point"]))
-    if ("_skills" in cycle and cycle["model_planning"] and not controller_plan.serial(cycle)
+    if ("_skills" in cycle and "exploration" not in d and cycle["model_planning"] and not controller_plan.serial(cycle)
             and len(work["plans"]) == len(work["rows"]) > 1):
         _schedule(service, cycle, work)
 
@@ -336,7 +432,7 @@ def _schedule(service, cycle, work):
         work["schedule"] = schedule
         text = "执行顺序 " + " → ".join(map(str, schedule["order"])) + f" · 最大并行 {schedule['parallelism']} 条"
     else:
-        text = "主控未返回有效的完整排序，沿用本机调度，不增加或删减用例"
+        text = "主控模型不可用或未返回有效的完整排序，沿用本机调度，不增加或删减用例"
         controller_plan.change(cycle, text)
     work["compiled"].append(node.done(text))
 
@@ -355,14 +451,20 @@ def _publish(db, cycle):
     if not acceptance.valid(d):
         raise Conflict("验收条件与已复核的原文关联发生变化，未纳入执行。")
     refs = scope.publish(db, cycle["project_id"], d["design_id"], d["design_revision"],
-                         state.requirement(cycle), work["rows"], cycle["id"], acceptance.sources(d))
+                         state.execution_basis(cycle), work["rows"], cycle["id"], acceptance.sources(d))
     if d.get("p6"):
         repair.bind(d, work["rows"], refs)
     store.bind(db, cycle, refs, browser_authorized=cycle["browser_authorized"])
-    for case, row, plan in zip(cycle["cases"], work["rows"], work["plans"], strict=True):
+    for index, (case, row, plan) in enumerate(zip(cycle["cases"], work["rows"], work["plans"], strict=True)):
         if case["content"] != row["content"]:
             raise Conflict("纳入内容已变化，请重新核对。")
         case.update(plan, basis=row["source"], reused=bool(row.get("case_id")))
+        if "exploration" in d:
+            path = d["exploration"]["links"][index]["path"]
+            if (not case["auto_ui"] or plan["steps"] != cycle_intent.plan(row["content"], cycle["entry_path"])
+                    or plan["steps"][-1]["path"] != path):
+                raise Conflict("导航计划与探索时的路径不一致，未执行。")
+            case["explored_path"] = path
         if row.get("based_on"):
             case["based_on"] = row["based_on"]
         payload = dict(**case["content"], id=case["case_id"], number=case["number"], point=row["point"],

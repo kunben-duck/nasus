@@ -337,15 +337,37 @@ def new(db, project, command, *, logins=None):
     return cycle
 
 
+def _can_watch_unverified(cycle, run):
+    """Only a completed read-only attempt may wait for a different build.
+
+    Missing plans, runtime setup failures and gaps in evidence require attention
+    on this machine. Never repeat those jobs merely because a build changed.
+    """
+    if not (cycle["authorized"] and cycle["auto_regress"] and cycle["build_path"]) or cycle["allow_writes"]:
+        return False
+    results = run["results"]
+    ids = {case["case_id"] for case in cycle["cases"]}
+    if (not run["finished_at"] or run["build"] != cycle["build"] or cycle.get("_bind_build")
+            or len(results) != len(ids) or ids != set(run.get("case_ids", ()))
+            or {r["case_id"] for r in results} != ids
+            or sum(r["status"] == "unverified" for r in results) != run["report"]["unverified"]):
+        return False
+    allowed = {"GET", "UI"} if cycle.get("browser_authorized") else {"GET"}
+    return (all(r["steps"] and not r.get("runtime_unavailable") for r in results)
+            and all(case["steps"] and all(s["method"] in allowed for s in case["steps"])
+                    for case in cycle["cases"]))
+
+
 def outcome(cycle):
-    report = cycle["runs"][-1]["report"]
+    run = cycle["runs"][-1]
+    report = run["report"]
     if cycle["stale_reason"]:
         return "stale"
     if report["eligible"]:
         return "awaiting_signoff"
     if any(i["state"] == "pending" for i in cycle["issues"]):
         return "awaiting_issue"
-    if cycle["runs"][-1]["error"] or report["unverified"]:
+    if run["error"] or (report["unverified"] and not _can_watch_unverified(cycle, run)):
         return "blocked"
     return "waiting_fix"
 
@@ -401,7 +423,7 @@ def act(db, cycle, command, *, logins=None):
         previous = cycle.pop("_paused_from")
         cycle["status"] = "queued" if previous == "running" else previous
         record(cycle, "已恢复")
-    elif kind == "retry" and state == "blocked":
+    elif kind == "retry" and (state == "blocked" or (state == "waiting_fix" and run["report"]["unverified"])):
         queue(cycle, "retry", cycle["build"], note or "人工确认重新执行")
     elif kind == "regress" and state in ("waiting_fix", "awaiting_signoff", "blocked"):
         build = command.build.strip()

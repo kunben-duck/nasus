@@ -164,6 +164,14 @@ def valid(d):
     """Recompute bindings before publication and again for each report and sign-off."""
     if not d.get("p7"):
         return True
+    if "exploration" in d:
+        from . import delegate_explore
+        from .storage import Conflict
+        try:
+            _, rows, cards = delegate_explore.design(d)
+            return d["criteria"] == [row["source"] for row in rows] and d["acceptance"] == cards
+        except (KeyError, TypeError, ValueError, Conflict):
+            return False
     brief = "\n".join([d["requirement"], *d["answers"]])
     try:
         cards = d["acceptance"]

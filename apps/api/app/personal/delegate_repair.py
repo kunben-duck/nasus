@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from . import case_quality, delegate_checks as checks, delegate_coverage, delegate_http
+from . import case_quality, cycle_intent, delegate_checks as checks, delegate_coverage, delegate_evidence, delegate_http
 from .design import Case
 
 # Per clarified brief. Each format failure gets one retry at most, and a
@@ -21,13 +21,29 @@ def _retry_key(d, work):
     stage = d["stage"]
     if work.get("semantic", {}).get("remaining"):
         return "semantic:" + work["semantic"]["remaining"][0]
+    if stage == "generation" and work.get("repair"):
+        return "repair"
+    if stage == "admission":
+        return f"admission:{len(work['plans'])}"
     return f"generation:{work['cursor']}" if stage == "generation" else stage
 
 
+def _budget(key):
+    # Preserve the original shared design budget, with separate bounded
+    # allowances for additional batches, the targeted batch and UI compilation.
+    if key == "repair" or key.startswith("admission:"):
+        return key.partition(":")[0]
+    if key.startswith("generation:") and key != "generation:0":
+        return "additional"
+    return "design"
+
+
 def retry_available(d, work):
+    if not d.get("p6"):
+        return False
     tried = work.get("retried", [])
-    return (d.get("p6") and not work.get("repair") and _retry_key(d, work) not in tried
-            and len(tried) < MAX_FORMAT_RETRIES)
+    key = _retry_key(d, work)
+    return key not in tried and sum(_budget(prior) == _budget(key) for prior in tried) < MAX_FORMAT_RETRIES
 
 
 def format_retry(d, work, error):
@@ -35,7 +51,12 @@ def format_retry(d, work, error):
     if error.unknown or not retry_available(d, work):
         return False
     work.setdefault("retried", []).append(_retry_key(d, work))
-    work["feedback"] = str(error)[:300]
+    # A malformed response to a targeted request must not erase the original
+    # reviewer's instruction for this group.
+    feedback = str(error)
+    if work.get("repair"):
+        feedback += "\n" + work.get("repair_feedback", "")
+    work["feedback"] = feedback[:300]
     return True
 
 
@@ -171,13 +192,95 @@ def _prepared(d, work, rows, points, node=None):
     work.update(points=pending, rows=rows, cursor=0)
 
 
+def _reference(expected, card, cards, source):
+    """Only a complete, unique identifier or reviewed label can name the bound rule."""
+    if re.fullmatch(r"AC-[0-9]+", expected):
+        return expected == card["id"]
+    # Labels with their own concrete values or negation must pass the real
+    # assertion comparison instead of relying on a reviewer's interpretation.
+    if (delegate_evidence.anchors_changed(expected, []) or cycle_intent._NEGATIVE.search(source)
+            or cycle_intent._NEGATIVE.search(expected) or re.search(r"[不未否]|拒绝|禁止", expected)):
+        return False
+    return (card["status"] == "verified" and card["statement"] == expected
+            and sum(c["statement"] == expected for c in cards) == 1)
+
+
+def _read_matches(content, source, brief, canonical, status_only):
+    """Compare the complete typed request, including JSON types and the original path."""
+    step, = content["steps"]
+    expected = step["expected"]
+    # The reviewer already requested a new draft for this point. If the model
+    # still returned just the correct status, restore the omitted explicit field.
+    if status_only:
+        request, = delegate_http.plan(canonical, source, requirement=brief)
+        return bool(request["field"]) and request["status"] == int(status_only[1])
+    # Normalize just the order of two complete clauses, then run the standard
+    # request validator. No string replacement inside JSON values.
+    if match := re.fullmatch(r"(.+?)(?:[，,]|且|并且)\s*(HTTP\s+[2-4][0-9]{2})[。.]?", expected, re.I):
+        step["expected"] = f"{match[2]}，{match[1]}"
+    return bool(delegate_http.plan(content, source, requirement=brief))
+
+
+_ENVIRONMENT = re.compile(
+    r"(?:无|无特殊(?:要求|前置条件)|(?:系统)?已授权(?:访问)?(?:测试)?入口|"
+    r"(?:被测|目标|测试)?(?:环境|服务|系统|接口)(?:已启动|已就绪|可用|正常运行|可正常访问|可访问)|"
+    r"已打开(?:授权|测试)?入口(?:页面)?)[。.]?")
+
+
+def restore_expectation(context, case, source, label):
+    """Rebuild a single grounded read-only assertion before the ordinary evidence check."""
+    rules, cards = context["repair_sources"], context["repair_cards"]
+    if len(case.steps) != 1 or rules.count(source) != 1:
+        return
+    step, = case.steps
+    if condition := case.precondition.strip():
+        # A model sometimes echoes the authorization or assumes the service is
+        # available. Never delete a user condition or a real setup operation.
+        brief = context["requirement"]
+        if (not _ENVIRONMENT.fullmatch(condition) or condition.rstrip("。.") in brief
+                or source not in brief.splitlines()):
+            return
+        read = delegate_http.explicit_read(source, brief, case.title)
+        if not read or read["steps"][0]["action"] != step.action:
+            return
+        case.precondition = ""
+        context["corrections"].append(f"{label}，已去除模型附加的环境说明，按原文核对 GET 请求。")
+    status_only = context["targeted"] and re.fullmatch(r"HTTP\s+([2-4][0-9]{2})[。.]?", step.expected, re.I)
+    if not status_only and (case_quality.quoted(step.expected, source)
+                            or delegate_evidence.locate(source, step.expected)):
+        return  # Preserve literal excerpts and the existing typography-only repair.
+    card = cards[rules.index(source)]
+    reference = _reference(step.expected, card, cards, source)
+    brief = context["requirement"]
+    try:
+        if read := delegate_http.explicit_read(source, brief, case.title):
+            original, = read["steps"]
+            if step.action != original["action"]:
+                return
+            if not reference and not _read_matches(case.model_dump(), source, brief, read, status_only):
+                return
+        elif original := delegate_coverage.ui_step(source, min_actions=1):
+            if step.action != original["action"]:
+                return
+            if not reference and (cycle_intent.plan(case.model_dump(), "/")
+                                  != cycle_intent.plan(dict(steps=[original]), "/")):
+                return
+        else:
+            return
+    except (ValueError, RecursionError):
+        return  # Any discrepancy must face the unchanged strict quotation check.
+    if not case_quality.quoted(original["expected"], source) or step.expected == original["expected"]:
+        return
+    step.expected = original["expected"]
+    context["corrections"].append(f"{label}，第 1 步已按 {card['id']} 的原文恢复完整预期，等待整体复核。")
+
+
 def split_read_assertions(rows, brief):
     """Fix one unambiguous formatting error without inferring missing assertions."""
     count = 0
     for row in rows:
         content = row["content"]
-        if (row.get("case_id") or row.get("based_on") or content["precondition"].strip()
-                or len(content["steps"]) != 1):
+        if row.get("case_id") or row.get("based_on") or len(content["steps"]) != 1:
             continue
         step = content["steps"][0]
         if step["expected"].strip().rstrip("。.") != row["source"].strip().rstrip("。."):
@@ -241,6 +344,7 @@ def target(d, work, issues, node):
     work["repair"] = [dict(title=name, source=source) for name, source in groups]
     work["feedback"] = "仅按原文重新生成以下测试点，保留所有要求。\n" + "\n".join(
         f"第 {i} 点：{reason}" for i, reason in enumerate(groups.values(), 1))
+    work["repair_feedback"] = work["feedback"]
     work["repaired"] = True
     d["stage"] = "generation"
     note(d, node, "局部重新生成 " + "、".join(names)[:200] + "，其余用例保留，随后整体复核。")
@@ -264,6 +368,7 @@ def merge(work, points, result):
     if len(merged) > 50:
         raise checks.NeedsInput("生成范围超过 50 条，请拆分需求或明确本轮范围。")
     work["rows"] = merged
+    work.pop("repair_feedback", None)
     return added
 
 

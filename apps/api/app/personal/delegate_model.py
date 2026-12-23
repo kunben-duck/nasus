@@ -25,8 +25,8 @@ def schedule(config, key, items, *, feedback=""):
         'parallelism 为首条完成后允许的并行数，取 1 到 3，独立任务尽量并行。'
     )
     result = agent_generation.request_result(config, key, None, instruction, {"jobs": items},
-                                             _Schedule, delegated=True, feedback=feedback)
-    if sorted(result.order) == list(range(1, len(items) + 1)):
+                                             _Schedule, delegated=True, feedback=feedback, optional=True)
+    if result is not None and sorted(result.order) == list(range(1, len(items) + 1)):
         return result.model_dump()
 
 _DECISIONS = (
@@ -75,15 +75,16 @@ _EXECUTION = (
     '每个接口单独摘录其请求及预期作为 source。每步一个请求，操作逐字引用如 GET /items/42 或'
     ' POST /items，JSON 请求体 {"city":"上海"}，预期逐字引用如 HTTP 200，data.name = "x"。'
     '仅在 action 中写请求方法和路径，expected 只摘录状态码与响应断言，不能重复整句请求。'
+    '原文未指定前置条件时 precondition 返回空字符串，不要附加服务可用或已授权访问等说明。'
     '一个请求最多一个字段断言，不可混入浏览器操作。不得推测路径、参数、请求体或响应。'
     '以上示例仅用于说明格式，不得用作需求依据、目标或预期。'
 )
 _SCOPE = (
-    '如有 context.reviewed_conditions，statement 仅用于理解语义。对同一条件可直接返回其 id 作为 source，'
-    '本机会按对应编号还原原文，不能使用改写后的描述作执行依据。'
+    '优先将 context.reviewed_conditions 中对应的 id 单独填入 points、reuse 和 revisions 的 source，'
+    '例如 "source":"AC-001"。不要在编号后追加说明。statement 仅用于理解，系统会按编号还原原文。'
     'context.evidence_groups 中的多段依据已经复核，可逐字复制一整组作为 source（保留换行），不能自行拼接。'
     '逐条规划完整需求，每一个明确的验收条件都必须有测试点或复用、修订建议。'
-    '每项 source 逐字摘录 requirement 中对应场景的连续原文，包含操作与预期，不拼接、不改写。'
+    '无法用一个编号表示时，source 逐字摘录 requirement 中对应场景的连续原文，包含操作与预期，不拼接、不改写。'
     '一个结果依赖的多次点击、填值等操作只规划为一个测试点。仅有解释或限制的补充作为约束，不单独规划。'
     '质量分析与代码摘要仅作旁证。仅对历史未覆盖的场景输出 points，最多 24 个，合并重复项。'
     '按前置条件、输入和操作比对 history，同一场景只做一次决定。仅在操作相符且每个预期'
@@ -99,6 +100,8 @@ _REVIEW = (
     '阻止任何与原文无关的操作、臆造的目标或写入、凭据使用、脚本、混合接口与页面步骤、'
     '把动作移到前置条件、用输入回显冒充业务结果等情况。'
     'issues 只列出阻止本轮验证的业务问题，可选建议仅写入 summary。'
+    '各条独立的导航用例默认从已授权入口重新开始。页面显示某文案仅要求该文案可见，无需用户指定标题或区域，'
+    '链接是否存在由执行器验证。不得把不同用例串成前置条件，也不要重复询问已有的操作和文案。'
     '原文已经明确且可定位到具体用例的生成缺陷只写入 repairs。row 是该用例在 cases 中从 1 开始的序号，'
     '每条用例最多一项，reason 只说明待修正的问题。不得以修正为由新增要求、扩大权限或改变验收条件。'
     '仅在全部覆盖且可核验时两个数组才能同时为空。不得调用工具、声称测试已执行或批准准出。'
@@ -197,7 +200,8 @@ def generate(config: ModelConfig, key: str, points: list, context: dict,
     data = {k: context[k] for k in ("requirement", "previous") if k in context}
     data["history"] = [item for item in context.get("history", []) if item.get("confirmed") is True]
     return agent_generation.generate(config, key, meter, points=points, context=data,
-                                     execution_guide=_EXECUTION, delegated=True, feedback=feedback)
+                                     execution_guide=_EXECUTION, delegated=True, feedback=feedback,
+                                     repair_context=context if context.get("repair_sources") else None)
 
 
 def review(config: ModelConfig, key: str, requirement: str, rows: list,

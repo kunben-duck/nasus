@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import re
 
-from . import case_quality, cycle_planning, cycle_ui, delegate_acceptance, delegate_html, delegate_http, delegate_store
+from . import (case_quality, cycle_intent, cycle_planning, cycle_ui, delegate_acceptance, delegate_html,
+               delegate_http, delegate_store)
 from .design import Case
 from .storage import Conflict
 
@@ -71,14 +72,6 @@ def _validate_targets(steps, source, writes, *, requirement=None):
     end = (r"(?=$|[\s，,。；;、.!！?？)]|后|之后|时|并|再|然后|接着|则|应|页面|点击|显示|出现|提示|返回|"
            r"不应|必须|自动|即可|可以|应当|(?:能|可|会)(?:生成|查看|显示|看到|提交|打开|跳转|进入|保存))")
     controls = r"(?:输入框|下拉框|下拉列表|复选框|文本框|字段|按钮|链接|菜单|选项|控件|field|input|button|link|dropdown|checkbox)"
-    verbs = {
-        "open": r"访问|打开|进入|跳转到|\b(?:go to|visit|open)\b",
-        "click": r"点击进入|点击|单击|点按|按下|打开|进入|轻触|点选|按一下|\b(?:click(?: on)?|press|tap|hit)\b",
-        "check": r"勾选|选中|打勾|勾上|\b(?:check|tick)\b",
-        "uncheck": r"取消勾选|取消选中|去掉勾|去勾|\b(?:uncheck|untick)\b",
-        "fill": r"填写|填入|输入(?!框)|设置|录入|键入|写入|\b(?:enter|type|fill(?: in)?|set|write)\b",
-        "select": r"选择|选取|挑选|\b(?:select|choose|pick)\b",
-    }
     forbidden = re.compile(
         r"(?:禁止|严禁|不要|不能|不应|不允许|不可|不需要|不必|不得|避免|勿|无需|无须|"
         r"\b(?:not|never|without|avoid|forbidden|mustn't|don't)\b)[^，,。；;！!？?\n]{0,24}$", re.I)
@@ -91,7 +84,7 @@ def _validate_targets(steps, source, writes, *, requirement=None):
         value = step["value"]
         if not name and (writes or action not in ("fill", "select")):
             raise NeedsInput("请在需求中明确给出控件名称和测试输入。")
-        verb = "(?i:" + verbs[action] + ")"
+        verb = "(?i:" + cycle_intent.ACTION_VERBS[action] + ")"
         label = literal(name) if action == "open" else (
             r"(?i:(?:the\s+)?(?:" + controls + r"\s*)?" + literal(name) + r"(?:\s*" + controls + ")?)")
         patterns = [verb + r"\s*" + label]
@@ -110,6 +103,11 @@ def _validate_targets(steps, source, writes, *, requirement=None):
         if action == "click" and name in {"保存", "提交", "查询", "搜索", "确定", "取消", "下一步", "重置"}:
             patterns.append(r"(?:^|[，,；;。\n]|用户|然后|并|再)\s*" + re.escape(name) + r"(?=后|时|[，,；;。])")
         boundary = r"(?=$|[\s，,。；;、!！)]|后|时|并|再|然后|点击|页面)" if action == "open" else end
+        if action == "click":
+            # A quoted name can be followed by an explanation of intent.
+            # Never let that shortcut match a prefix of an unquoted control.
+            purpose = r"""(?<=[”’」』】"'])(?:\s*""" + controls + r")?(?=以(?:核对|检查|验证))"
+            boundary = "(?:" + boundary + "|" + purpose + ")"
         pattern = re.compile("(?:" + "|".join(patterns) + ")" + boundary)
         match = pattern.search(source, offset)
         if not match:
@@ -135,17 +133,17 @@ def _validate_targets(steps, source, writes, *, requirement=None):
 def check_source(cycle, row):
     spans = delegate_acceptance.sources(cycle["delegation"]).get(row["source"])
     quotes = [s["quote"] for s in spans] if spans else [row["source"]]
-    if not all(_positive(q, delegate_store.requirement(cycle)) for q in quotes):
+    if not all(_positive(q, delegate_store.execution_basis(cycle)) for q in quotes):
         raise NeedsInput("操作依据有歧义，请明确所需执行的操作。")
     issues = case_quality.evidence_issues(row)
     if issues:
         raise NeedsInput(issues[0])
 
 
-def compile_case(ws, cycle, row, notify):
+def compile_case(ws, cycle, row, notify, *, feedback=""):
     """Validate the operation plan before any admission or browser request."""
     content, source = row["content"], row["source"]
-    requirement = delegate_store.requirement(cycle)
+    requirement = delegate_store.execution_basis(cycle)
     try:
         if cycle["delegation"].get("html_probe"):
             steps = delegate_html.plan(cycle, row)
@@ -157,10 +155,9 @@ def compile_case(ws, cycle, row, notify):
         raise NeedsInput(str(exc)[:240]) from None
     if steps is not None:
         return dict(auto_ui=False, steps=steps, plan_source="local")
-    steps, mode, error = cycle_planning.prepare(ws, cycle, dict(content=content, steps=[]), notify)
+    steps, mode, error = cycle_planning.prepare(ws, cycle, dict(content=content, steps=[]), notify,
+                                                delegated=True, feedback=feedback)
     if not steps:
-        if "模型" in error or "计费" in error:
-            raise Conflict(error)
         raise NeedsInput(error)
     cycle_ui.check_coverage(steps, content, cycle["entry_path"])
     _validate_targets(steps, source, cycle["allow_writes"], requirement=requirement)

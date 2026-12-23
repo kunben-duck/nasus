@@ -107,6 +107,10 @@ class ReviewObjection(InvalidResult):
     """An unresolved objection can be corrected, but must never be discarded."""
 
 
+class UnboundPoints(InvalidResult):
+    """Only new points were proposed, with no history decisions or open questions."""
+
+
 def _check_visible(value):
     # A hidden value must not become feedback merely because another field is
     # missing or malformed. Never execute a silently redacted instruction.
@@ -129,7 +133,7 @@ def _recent_clarifications(rounds):
 
 
 def request_result(config, key, meter, instruction, inputs, schema, *, delegated: bool, feedback: str = "",
-                   clarifications: list[dict] | None = None):
+                   clarifications: list[dict] | None = None, optional: bool = False):
     """One structured request. Only the caller can authorize another attempt."""
     from . import agent_model
 
@@ -160,8 +164,15 @@ def request_result(config, key, meter, instruction, inputs, schema, *, delegated
         "response_format": {"type": "json_object"},
     }
     # The ledger must see the actual response, even when its JSON fails validation.
-    with node_output.structured():
-        reply = agent_model._complete(config, key, body, role="generator", meter=meter)
+    try:
+        with node_output.structured():
+            reply = agent_model._complete(config, key, body, role="generator", meter=meter)
+    except ModelError as exc:
+        # Optional ordering may fall back to the host on a known provider failure.
+        # Never suppress uncertain calls, invalid messages, tools or hidden output.
+        if optional and type(exc) is ModelError and not exc.unknown:
+            return None
+        raise
     if reply.tool_calls:
         raise ModelError("生成模型应只返回 JSON 对象，不能调用工具。" if generation else "分析节点不允许发起工具调用。")
     if delegated:
@@ -235,6 +246,35 @@ def _check_expectations(case, source, previous=None, *, delegated=False):
         raise InvalidResult("用例预期遗漏并列结果，请核对拒绝后的状态或不变条件。")
 
 
+def _bind_plan_sources(result, requirement, answer, context):
+    """Resolve references before checking history decisions and revised expectations."""
+    from . import delegate_evidence
+
+    conditions = context.get("reviewed_conditions", ()) if context else ()
+    rules = context["quality"]["criteria"] if conditions else ()
+    groups = context.get("evidence_groups", ()) if context else ()
+    categories = {"points": "新增测试点", "revisions": "修订建议", "reuse": "复用建议"}
+    for kind, label in categories.items():
+        for number, item in enumerate(getattr(result, kind), 1):
+            if not item.source:
+                continue  # Optional on reuse. Delegation checks the pinned case separately.
+            ref = delegate_evidence.reviewed_reference(item.source, conditions, rules)
+            if ref:
+                item.source = rules[ref["index"]]
+                node_output.publish("progress", f"{ref['id']} · 已将条件引用还原为复核通过的原文依据。")
+            if item.source in groups or _quoted(item.source, requirement) or _quoted(item.source, answer):
+                continue
+            if context is not None and (span := delegate_evidence.locate(requirement, item.source)):
+                item.source = span["quote"]
+                if _quoted(item.source, requirement):
+                    continue
+            if not conditions:
+                raise InvalidResult("测试点或修订依据必须逐字摘录需求或澄清回答原文，不能引用问题、历史或报告。")
+            error = InvalidResult if result.questions or result.reuse or result.revisions else UnboundPoints
+            raise error(f"第 {number} 条{label}的 source 无法定位。请返回对应验收条件的完整编号"
+                        "（context.reviewed_conditions 中的 id），不要改写原文或引用问题、历史和报告。")
+
+
 def plan(config: ModelConfig, key: str, meter, *, requirement: str, answer: str, question: str,
          history: list, context: dict, execution_guide: str = "", delegated: bool = False, feedback: str = "",
          clarifications: list[dict] | None = None) -> dict:
@@ -252,21 +292,7 @@ def plan(config: ModelConfig, key: str, meter, *, requirement: str, answer: str,
         raise InvalidResult("生成模型未提供测试点、澄清问题或历史用例处理建议。")
     _unique(result.questions, "问题")
     _unique((p.title for p in result.points), "测试点")
-    for item in [*result.points, *result.revisions, *(r for r in result.reuse if r.source)]:
-        if delegated:
-            for condition in context.get("reviewed_conditions", ()):
-                if item.source == condition["id"]:
-                    item.source = context["quality"]["criteria"][condition["index"]]
-                    node_output.publish("progress", f"{condition['id']} · 已将条件编号还原为复核通过的原文依据。")
-                    break
-        if delegated and item.source in context.get("evidence_groups", ()):
-            continue
-        if delegated and not _quoted(item.source, requirement):
-            from . import delegate_evidence
-            if span := delegate_evidence.locate(requirement, item.source):
-                item.source = span["quote"]
-        if not _quoted(item.source, requirement) and not _quoted(item.source, answer):
-            raise InvalidResult("测试点或修订依据必须逐字摘录需求或澄清回答原文，不能引用问题、历史或报告。")
+    _bind_plan_sources(result, requirement, answer, context if delegated else None)
     revised_sources = {item.source for item in result.revisions}
     if any(point.source in revised_sources for point in result.points):
         raise InvalidResult("同一原文依据同时用于新增和修订，请分别明确各场景的范围。")
@@ -289,7 +315,8 @@ def plan(config: ModelConfig, key: str, meter, *, requirement: str, answer: str,
 
 
 def generate(config: ModelConfig, key: str, meter, *, points: list, context: dict,
-             execution_guide: str = "", delegated: bool = False, feedback: str = "") -> list[list[dict]]:
+             execution_guide: str = "", delegated: bool = False, feedback: str = "",
+             repair_context: dict | None = None) -> list[list[dict]]:
     """Generate a single numbered batch and restore the caller's point order."""
     if not 1 <= len(points) <= planning.BATCH_SIZE:
         raise ModelError("每批需要 1 到 3 个测试点。")
@@ -317,11 +344,23 @@ def generate(config: ModelConfig, key: str, meter, *, points: list, context: dic
         group = [group_readback(case) for case in numbered[number]]
         if len(group) > 3:
             raise InvalidResult("每个测试点只允许生成 1 到 3 条用例。")
-        for case in group:
+        for case_index, case in enumerate(group, 1):
             title, scenario = _normalized(case.title), _scenario(case)
-            if title in titles or scenario in scenarios:
-                raise InvalidResult("用例标题或场景与历史或本批重复。同场景请复用，预期冲突请修订原用例。")
-            _check_expectations(case, point.source, delegated=delegated)
+            label = f"本批第 {number} 个测试点，第 {case_index} 条用例"
+            try:
+                if title in titles or scenario in scenarios:
+                    raise InvalidResult("用例标题或场景与历史或本批重复。同场景请复用，预期冲突请修订原用例。")
+                if delegated and repair_context:
+                    from . import delegate_repair
+                    delegate_repair.restore_expectation(repair_context, case, point.source, label)
+                _check_expectations(case, point.source, delegated=delegated)
+            except InvalidResult as exc:
+                if not delegated:
+                    raise
+                if repair_context and repair_context["repair_sources"].count(point.source) == 1:
+                    index = repair_context["repair_sources"].index(point.source)
+                    label = f"{repair_context['repair_cards'][index]['id']} · {label}"
+                raise InvalidResult(f"{label}，{exc}", unknown=exc.unknown) from None
             titles.add(title)
             scenarios.add(scenario)
         groups.append([case.model_dump() for case in group])

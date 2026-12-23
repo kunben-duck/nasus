@@ -196,7 +196,9 @@ function CycleDetails({ cycle, path, onAsk, start, supplement, ...controls }: Co
       {status === 'paused' && <p className="cyHint">已暂停调度。已发出的请求会保留结果。</p>}
       {cycle.login_required && <CycleLogin key={status} cycle={cycle} {...controls} />}
       {cycle.stale_reason && <p className="cyWarn">{cycle.stale_reason}</p>}
-      {cycle.watch_message && <p className="cyHint">{cycle.watch_message}</p>}
+      {status === 'waiting_fix' && cycle.auto_regress && <p className="cyHint">
+        {cycle.watch_message || '正在等待新构建，检测到后自动回归。'}
+      </p>}
       <div className="cyLine cyActions">
         {status === 'stale' && <button disabled={controls.disabled} onClick={start}>基于最新版本新建周期</button>}
         {status === 'returned' && <button onClick={supplement} disabled={controls.disabled}>补充测试并重新执行</button>}
@@ -257,7 +259,7 @@ export function RunControls({ cycle, send, disabled }: Controls & { cycle: Cycle
       <button onClick={() => void send({ action: 'pause' })} disabled={disabled}>暂停</button>}
     {status === 'paused' &&
       <button onClick={() => void send({ action: 'resume' })} disabled={disabled}>恢复执行</button>}
-    {status === 'blocked' &&
+    {(status === 'blocked' || (status === 'waiting_fix' && !!cycle.runs.at(-1)?.report?.unverified)) &&
       <button disabled={disabled} onClick={() => choose('retry')}>重试当前构建</button>}
     {['waiting_fix', 'awaiting_signoff', 'blocked'].includes(status) &&
       <button disabled={disabled} onClick={() => choose('regress')}>新构建回归</button>}

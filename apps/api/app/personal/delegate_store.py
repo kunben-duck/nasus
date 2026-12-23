@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 
 from . import (controller_plan, cycle_events, cycle_runner, cycle_store as store, delegate_clarify,
-               delegate_contract, delegate_coverage, delegate_html, delegate_scope, skill_registry)
+               delegate_contract, delegate_coverage, delegate_explore, delegate_html, delegate_scope, skill_registry)
 from .storage import Conflict, one
 
 _TEMPLATE = ("environment", "build_path", "build_field", "auto_regress", "auto_bug",
@@ -70,6 +70,13 @@ def requirement(cycle):
     return "\n".join([data["requirement"], *data["answers"]])
 
 
+def execution_basis(cycle):
+    if "exploration" in cycle["delegation"]:
+        from . import delegate_explore
+        return delegate_explore.verify(cycle, cycle["_work"]["rows"])
+    return requirement(cycle)
+
+
 def stale(db, cycle):
     d = cycle["delegation"]
     try:
@@ -91,6 +98,8 @@ def can_continue(cycle):
             and not any(c["status"] in ("conflict", "missing") for c in d.get("acceptance", []))
             and bool(d["questions"]) and not cycle["cases"] and not cycle["runs"][-1]["results"]
             and (delegate_html.probe(cycle) is not None or
+                 (d["stage"] in ("analysis", "planning", "admission") and delegate_contract.visible_query(cycle) is not None) or
+                 (d["stage"] == "analysis" and not d.get("exploration_unresolved") and delegate_explore.supported(cycle)) or
                  (d["stage"] in ("analysis", "planning") and bool(delegate_contract.independent(cycle))) or
                  (d["stage"] == "analysis" and (delegate_coverage.explicit_echo(cycle) is not None
                                                 or bool(delegate_coverage.explicit_navigation(cycle))))))
@@ -132,6 +141,8 @@ def continue_design(cycle, command):
             cycle["_work"]["cache"] = {"rows": rows, "context": old["context"]}
         d.update(_initial())
         d.pop("html_probe", None)
+        d.pop("exploration", None)
+        d.pop("exploration_unresolved", None)
         note = "已补充需求，将重新评估并复核覆盖"
     elif command.action == "retry" and not d["questions"]:
         d["issue"] = ""

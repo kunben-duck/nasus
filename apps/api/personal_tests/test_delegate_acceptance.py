@@ -4,7 +4,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from apps.api.app.personal import cycle_events, cycle_quality, delegate_acceptance as ac, provider
+from apps.api.app.personal import cycle_events, cycle_quality, delegate_acceptance as ac, provider, skill_registry
 from apps.api.personal_tests import test_delegate_flow as fixture
 
 RULE = fixture.SOURCE
@@ -122,6 +122,67 @@ class AcceptanceCycleTests(unittest.TestCase):
         self.assertEqual(d["acceptance"][0]["status"], "fallback")
         self.assertEqual(d["criteria"], [RULE])
         self.assertTrue(any("AC-001" in n and "证据未定位" in n for n in d["repairs"]))
+
+    def override_plan(self, source, **fields):
+        attempts = []
+
+        def override(phase, user, data):
+            self.hook(phase, user, data)
+            if phase == "planning":
+                attempts.append(user)
+                data.update(points=[dict(title="建议的测试点", source=source)], **fields)
+            if phase == "generation":
+                self.assertEqual(user["points"][0]["source"], RULE)
+
+        self.f.hook = override
+        return attempts
+
+    def test_planner_echoing_reviewed_statement_uses_the_original_without_retry(self):
+        attempts = self.override_plan(self.criteria[0]["statement"])
+        result = self.run_cycle()
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(result["cases"][0]["basis"], RULE)
+        self.assertEqual(result["runs"][0]["report"]["passed"], 1)
+        self.assertEqual(self.f.calls, ["analysis", "planning", "generation", "review"])
+
+    def test_repeated_unbound_points_discard_the_plan_and_recheck_only_the_verified_get(self):
+        invented = "点击不存在的菜单后显示一个新地址"
+        attempts = self.override_plan(invented)
+        result = self.run_cycle()
+        self.assertEqual(len(attempts), 2)
+        self.assertIn("第 1 条新增测试点", attempts[1]["feedback"])
+        self.assertNotIn(invented, attempts[1]["feedback"])
+        self.assertEqual(self.f.calls, ["analysis", "planning", "planning", "review"])
+        self.assertEqual(self.f.visit.call_count, 1)
+        case, = result["cases"]
+        self.assertEqual(case["basis"], RULE)
+        self.assertNotEqual(case["point"], "建议的测试点")
+        self.assertEqual(case["steps"][0]["path"], "/delivery")
+        report = result["runs"][0]["report"]
+        self.assertNotIn(invented, report["markdown"])
+        self.assertIn("按已复核的验收条件重新规划", report["markdown"])
+        self.assertEqual(report["passed"], 1)
+
+    def test_unbound_points_do_not_discard_questions_or_history_decisions(self):
+        for fields in [dict(questions=["哪种配送方式？"]),
+                       dict(reuse=[dict(case_id="unavailable", reason="历史相同", source=RULE)])]:
+            with self.subTest(fields=fields):
+                self.override_plan("无依据的新增点", **fields)
+                detail = self.run_cycle("blocked")
+                self.assertFalse(detail["cases"])
+                self.assertEqual(detail["delegation"]["stage"], "planning")
+                self.f.visit.assert_not_called()
+
+    def test_no_plan_rebuild_when_repair_disabled_or_writes_enabled(self):
+        attempts = self.override_plan("无依据的新增点")
+        self.f.start(allow_writes=True)
+        self.f.run_once("blocked")
+        self.assertEqual(len(attempts), 2)
+        with self.f.ws.transaction(write=True) as db:
+            skill_registry.configure(db, self.f.pid, "case-repair", version="1.0.0", enabled=False)
+        self.run_cycle("blocked")
+        self.assertEqual(len(attempts), 3)
+        self.f.visit.assert_not_called()
 
     def test_business_conflict_has_two_exact_sources_and_no_auto_continue(self):
         other = RULE.replace("true", "false")

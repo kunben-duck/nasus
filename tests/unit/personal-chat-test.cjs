@@ -83,7 +83,7 @@ test('chat offers JSON-only models a separate proposal, restores attached cycles
   const { TaskPanel } = await server.ssrLoadModule('/src/personal/TaskPanel.tsx')
   const { I18nProvider } = await server.ssrLoadModule('/src/shared/i18n/I18nProvider.tsx')
   const { ChatTest } = await server.ssrLoadModule('/src/personal/ChatTest.tsx')
-  const { ReportView } = await server.ssrLoadModule('/src/personal/TestCycles.tsx')
+  const { ReportView, RunControls } = await server.ssrLoadModule('/src/personal/TestCycles.tsx')
   const props = { project: '项目 A', projectId: 'p', designs: [design], busy: false,
     models: [{ id: 'json', name: 'JSON', active: true }], config: { capabilities: {} } }
   for (const options of [{ mode: 'auto' }, { mode: 'auto', intent: 'delegate' }]) {
@@ -120,4 +120,9 @@ test('chat offers JSON-only models a separate proposal, restores attached cycles
   const historical = render(element(ReportView, { ...view, cycle: old, run: { ...run, report: { ...report, coverage } } }))
   assert.match(historical, /搜索订单/)
   assert.doesNotMatch(historical, /AC-001|按编号查询订单/)
+  const watching = unverified => render(element(RunControls, { cycle: {
+    status: 'waiting_fix', auto_regress: true, cases: [], runs: [{ report: { unverified } }],
+  } }))
+  assert.match(watching(1), /暂停.*重试当前构建.*新构建回归/)
+  assert.doesNotMatch(watching(0), /重试当前构建/)
 })

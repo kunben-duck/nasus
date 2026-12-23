@@ -235,7 +235,7 @@ class ControllerDesignTests(unittest.TestCase):
         self.assertEqual(reviews[0][0], reviews[1][0])
         self.assertEqual(f.visit.call_count, 2)
 
-    def schedule(self, reply, *, count=2, allow_writes=False):
+    def schedule(self, reply, *, count=2, allow_writes=False, status="awaiting_signoff"):
         f = self.flow
         self.prepare_areas(count)
         with f.ws.transaction(write=True) as db:
@@ -252,6 +252,8 @@ class ControllerDesignTests(unittest.TestCase):
             self.assertNotIn("127.0.0.1", str(body))
             f.visit.assert_not_called()
             requests.append(json.loads(body["messages"][1]["content"]))
+            if isinstance(reply, provider.ModelError):
+                raise reply
             text = json.dumps(reply)
             if on_delta:
                 on_delta(text)
@@ -259,7 +261,7 @@ class ControllerDesignTests(unittest.TestCase):
 
         with patch.object(provider, "post_chat", side_effect=respond):
             f.start(model_planning=True, allow_writes=allow_writes)
-            detail = f.run_once("awaiting_signoff")
+            detail = f.run_once(status)
         paths = [call.args[1].path for call in f.visit.call_args_list]
         return detail, requests, paths
 
@@ -278,6 +280,28 @@ class ControllerDesignTests(unittest.TestCase):
         self.assertEqual(len(requests), 1)
         self.assertEqual(detail["runs"][-1]["plan"]["source"], "local")
         self.assertEqual(paths, ["/area/1", "/area/2"])
+
+    def test_unavailable_controller_uses_local_order_without_another_model_call(self):
+        detail, requests, paths = self.schedule(provider.ModelError("offline"))
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(paths, ["/area/1", "/area/2"])
+        plan = detail["runs"][0]["plan"]
+        self.assertEqual(plan["source"], "local")
+        self.assertIn("本机调度", str(plan["changes"]))
+
+    def test_unknown_controller_call_stops_before_admission(self):
+        detail, requests, paths = self.schedule(provider.ModelError("offline", unknown=True), status="blocked")
+        self.assertEqual(len(requests), 1)
+        self.assertFalse(paths)
+        self.assertTrue(detail["delegation"]["response_unknown"])
+        self.assert_not_admitted(detail)
+
+    def test_unauthorized_schedule_fields_cannot_trigger_fallback(self):
+        response = dict(order=[2, 1], parallelism=2, execute=True)
+        detail, requests, _ = self.schedule(response, status="blocked")
+        self.assertEqual(len(requests), 1)
+        self.assertFalse(detail["delegation"]["response_unknown"])
+        self.assert_not_admitted(detail)
 
     def test_out_of_range_parallelism_discards_the_whole_schedule(self):
         detail, requests, paths = self.schedule(dict(order=[2, 1], parallelism=4))

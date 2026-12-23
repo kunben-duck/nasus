@@ -25,6 +25,33 @@ def _ui(rule):
     return draft
 
 
+def visible_query(cycle):
+    """One named read-only query and an exact visible outcome in the authorized initial state."""
+    d = cycle["delegation"]
+    if (not d.get("p6") or not cycle.get("authorized") or not cycle.get("browser_authorized")
+            or cycle.get("allow_writes") or cycle.get("login_required") or d.get("include_code") or d["answers"]):
+        return None
+    rule = d["requirement"].strip()
+    quote = cycle_intent._QUOTE.pattern
+    if not re.fullmatch(r"(?:" + cycle_intent.ACTION_VERBS["click"] + r")\s*(?:" + quote
+                        + r")(?:按钮)?[，,]\s*页面(?:显示|展示|出现)\s*(?:" + quote + r")[。.]?", rule, re.I):
+        return None
+    try:
+        content = _ui(rule)
+        if not content:
+            return None
+        ops = cycle_intent.plan(content, "/")[1:]
+        if (len(ops) != 2 or ops[0]["action"] != "click" or ops[1]["action"] != "expect_text"
+                or ops[1]["selector"] or not ops[1]["value"]
+                or not re.fullmatch(r"查询|搜索|检索|查找|查看|预览|刷新|search|find|preview|refresh",
+                                    ops[0]["selector"], re.I)):
+            return None
+        case_quality.check_batch([Case.model_validate(content)])
+    except ValueError:
+        return None
+    return dict(point=rule, source=rule, content=content)
+
+
 def independent(cycle):
     """Use the local planner only when every line is accounted for, in original order.
 

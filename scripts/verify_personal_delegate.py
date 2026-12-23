@@ -29,7 +29,11 @@ def respond(url, key, body, *, on_delta=None):
             dict(id="AC-001", verdict="supported", reason="操作、城市与结果一致。"),
             dict(id="AC-002", verdict="rewrite", reason="响应状态码应按原文取 200。", evidence=[api])])
     elif "revisable_ids" in user:
-        result = dict(questions=[], points=[dict(title="配送查询", source=ui), dict(title="配送接口", source=api)],
+        # Reproduce a planner copying a reviewed statement in place of a source quote.
+        first, second = user["context"]["reviewed_conditions"]
+        assert first["statement"] != ui and "feedback" not in user
+        result = dict(questions=[], points=[dict(title="配送查询", source=first["statement"]),
+                                           dict(title="配送接口", source=second["id"])],
                       reuse=[], revisions=[])
     elif "points" in user:
         cases = {
