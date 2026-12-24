@@ -34,7 +34,7 @@ export function ScopeEditor({ design, busy, model, submit, dirty, setDirty }: {
             {j + 1}. {text}</label>)}
         </details>
       </section>)}
-      <button disabled={points.length >= 24} onClick={() => {
+      <button type="button" onClick={() => {
         setPoints([...points, { title: '', criteria: [], included: true }])
         setDirty(true)
       }}><i>add</i>新增测试点</button>

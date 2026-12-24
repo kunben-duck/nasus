@@ -126,8 +126,8 @@ def validate(db, project, context):
 def publish(db, project, design_id, design_revision, requirement, rows, cycle_id, groups=None) -> list[cycle_store.CaseRef]:
     """Validate the whole batch first. Caller binds and queues it in this write transaction."""
     original, source_id = _brief(db, project, design_id, design_revision)
-    if not requirement.startswith(original) or not 1 <= len(rows) <= 50:
-        raise Conflict("需求原文或测试范围不符，每轮只可自动纳入 1 至 50 条用例。")
+    if not requirement.startswith(original) or not rows:
+        raise Conflict("需求原文与授权版本不符或没有可纳入的用例。")
     if db.execute("SELECT 1 FROM designs WHERE id=?", (cycle_id,)).fetchone():
         raise Conflict("本次测试设计已纳入，不可重复发布。")
     _approved(db, project, [r for r in rows if r.get("case_id")])
@@ -151,6 +151,7 @@ def publish(db, project, design_id, design_revision, requirement, rows, cycle_id
     # Own only new cases (including proposed changes). Never append revisions
     # to historical records or change the source requirement's version.
     criteria = list(dict.fromkeys(row["source"] for row in rows if not row.get("case_id")))
+    indices = {source: i for i, source in enumerate(criteria, 1)}
     if criteria:
         db.execute("""INSERT INTO designs(id,project_id,requirement,source_id,criteria,status,mode)
             VALUES(?,?,?,?,?,'confirmed','delegated')""",
@@ -165,7 +166,7 @@ def publish(db, project, design_id, design_revision, requirement, rows, cycle_id
         if key not in points:
             points[key] = new_id()
             db.execute("INSERT INTO points(id,design_id,title,criteria) VALUES(?,?,?,?)",
-                       (points[key], cycle_id, row["point"], encode([criteria.index(row["source"]) + 1])))
+                       (points[key], cycle_id, row["point"], encode([indices[row["source"]]])))
         cid = insert_case(db, points[key], case, reference=design_id)
         db.execute("UPDATE revisions SET confirmed=1 WHERE case_id=? AND revision=1", (cid,))
         refs.append(cycle_store.CaseRef(case_id=cid, revision=1, design_revision=1))

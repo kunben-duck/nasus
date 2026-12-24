@@ -48,7 +48,7 @@ class Point(Contract):
 
 
 class Design(Contract):
-    points: list[Point] = Field(min_length=1, max_length=24)
+    points: list[Point] = Field(min_length=1)
 
     def validate_coverage(self, count: int) -> None:
         covered = {i for point in self.points for i in point.criteria}

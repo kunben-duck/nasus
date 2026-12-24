@@ -46,8 +46,8 @@ def covers(criterion, rows):
 
 def coverage(criteria, rows):
     """Require a source for each identified acceptance condition; never silently trim scope."""
-    if not 1 <= len(rows) <= 50:
-        raise NeedsInput("请将需求拆分为每次 1 至 50 条可独立验证的用例。")
+    if not rows:
+        raise NeedsInput("未生成可独立验证的用例。")
     for i, criterion in enumerate(criteria, 1):
         if not covers(criterion, rows):
             raise NeedsInput(f"第 {i} 条验收条件缺少对应的测试点，请补充具体操作与预期。")

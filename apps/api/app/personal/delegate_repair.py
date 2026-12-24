@@ -28,8 +28,10 @@ def _retry_key(d, work):
         return "strategy:" + pending[0]["id"]
     if work.get("semantic", {}).get("remaining"):
         return "semantic:" + work["semantic"]["remaining"][0]
+    if stage == "review" and "review_parts" in work:
+        return f"review:{work['review_parts']['cursor']}:{int(bool(work.get('repaired')))}"
     if stage == "generation" and work.get("repair"):
-        return "repair"
+        return f"repair:{work['repair_index']}" if work.get("repair_index") else "repair"
     if stage == "admission":
         return f"admission:{len(work['plans'])}"
     return f"generation:{work['cursor']}" if stage == "generation" else stage
@@ -38,6 +40,8 @@ def _retry_key(d, work):
 def _budget(key):
     # Preserve the original shared design budget, with separate bounded
     # allowances for additional batches, the targeted batch and UI compilation.
+    if key.startswith(("review:", "repair:")):
+        return key
     if key == "repair" or key.startswith("admission:"):
         return key.partition(":")[0]
     if key.startswith("generation:") and key != "generation:0":
@@ -214,7 +218,7 @@ def plan(d, work, brief, plan, node, *, literal=False):
         for i, rule in enumerate(d["criteria"], 1):
             if checks.covers(rule, [*rows, *points]):
                 continue
-            if len(rows) + len(points) >= 50 or len(rule) > 2000:
+            if len(rule) > 2000:
                 raise checks.NeedsInput("有未覆盖的验收条件，请拆分需求或明确测试范围。")
             title = f"补充验证 · 条件 {i}"
             read = delegate_http.explicit_read(rule, brief, title)
@@ -231,8 +235,6 @@ def plan(d, work, brief, plan, node, *, literal=False):
         if gaps:
             work["strategy"] = dict(remaining=gaps, unresolved=[], objections=[], revisited=[])
             note(d, node, "单独推导未覆盖条件的操作与断言 · " + "、".join(g["id"] for g in gaps))
-    if len(rows) + len(points) > 50:
-        raise checks.NeedsInput("生成范围超过 50 条，请拆分需求或明确本轮范围。")
     _prepared(d, work, rows, points, node)
 
 
@@ -374,7 +376,7 @@ def local_issues(d, rows):
 
 
 def target(d, work, issues, node):
-    """Discard only invalid draft groups. Regenerate at most one short batch."""
+    """Queue only invalid groups, preserving their review feedback across batches."""
     groups = {}
     historical = False
     for index, reason in issues:
@@ -386,8 +388,6 @@ def target(d, work, issues, node):
         d["questions"].append("历史用例或修订需要核对。" + issues[0][1][:250])
     elif work.get("repaired"):
         d["questions"].append("局部纠错后仍需核对。" + issues[0][1][:250])
-    elif len(groups) > MAX_REPAIR_POINTS:
-        d["questions"].append("需调整的测试点超过单批上限，请核对需求。" + issues[0][1][:200])
     if d["questions"]:
         # The rejected points cannot enter the clarification cache, even if
         # their original titles and source fragments stay exactly the same.
@@ -395,14 +395,27 @@ def target(d, work, issues, node):
         work["requires"] = [node.done("未通过用例质量检查，保留问题与原始依据")]
         return
     names = [p for p, _ in groups]
-    work["repair"] = [dict(title=name, source=source) for name, source in groups]
-    work["feedback"] = "仅按原文重新生成以下测试点，保留所有要求。\n" + "\n".join(
-        f"第 {i} 点：{reason}" for i, reason in enumerate(groups.values(), 1))
-    work["repair_feedback"] = work["feedback"]
+    work["repair_queue"] = [dict(title=title, source=source, reason=reason)
+                            for (title, source), reason in groups.items()]
+    work["repair_index"] = 0
+    next_repair(work)
     work["repaired"] = True
     d["stage"] = "generation"
     note(d, node, "局部重新生成 " + "、".join(names)[:200] + "，其余用例保留，随后整体复核。")
     work["requires"] = [node.done("已定位需修正的测试点")]
+
+
+def next_repair(work):
+    if not work.get("repair_queue"):
+        return False
+    queue = work["repair_queue"]
+    batch = queue[:MAX_REPAIR_POINTS]
+    del queue[:len(batch)]
+    work["repair"] = [dict(title=item["title"], source=item["source"]) for item in batch]
+    work["feedback"] = "仅按原文重新生成以下测试点，保留所有要求。\n" + "\n".join(
+        f"第 {i} 点：{item['reason']}" for i, item in enumerate(batch, 1))
+    work["repair_feedback"] = work["feedback"]
+    return True
 
 
 def merge(work, points, result):
@@ -419,8 +432,6 @@ def merge(work, points, result):
         else:
             merged.append(row)
     merged.extend(row for group in replacements.values() for row in group)
-    if len(merged) > 50:
-        raise checks.NeedsInput("生成范围超过 50 条，请拆分需求或明确本轮范围。")
     work["rows"] = merged
     work.pop("repair_feedback", None)
     return added

@@ -36,7 +36,7 @@ def _validate_input(text):
 
 def _initial():
     return dict(stage="analysis", summary="", risks=[], criteria=[], acceptance=[], strategies=[], response_unknown=False,
-                questions=[], points=[],
+                questions=[], points=[], planning_batches=[],
                 review="", history_count=0, code_summary="", reused=0, generated=0, issue="")
 
 
@@ -54,7 +54,7 @@ def start(db, cycle, command):
         raise Conflict("请先在模型设置中配置分析和用例生成模型，可共用启用模型。")
     cycle.update(browser_authorized=True, _model=models[0], _generator=models[1], _work={},
                  _controller=models[2], _skills=skill_registry.snapshot(db, pid),
-                 delegation=dict(_initial(), p6=True, repairs=[], coverage=[], decisions=[], clarification_rounds=0,
+                 delegation=dict(_initial(), p6=True, batched_planning=True, repairs=[], coverage=[], decisions=[], clarification_rounds=0,
                                  design_id=command.design_id, design_revision=command.design_revision,
                                  requirement=text, answers=[], include_code=command.include_code))
     cycle["title"] = command.title.strip() or "全程测试 · " + " ".join(text.split())[:70]
@@ -219,6 +219,10 @@ def continue_design(cycle, command):
 def block(db, cycle, message, *, questions=(), unknown=False):
     controller_plan.blocked(cycle, message)
     d = cycle["delegation"]
+    if unknown:
+        for item in [*d.get("planning_batches", []), *cycle.get("_work", {}).get("planning_jobs", [])]:
+            if item["status"] == "running":
+                item.update(status="blocked", issue="本批模型响应未知，未自动重发。")
     d.update(issue=message, questions=list(questions), response_unknown=unknown)
     cycle.update(status="stale" if cycle["stale_reason"] else "blocked", _active=False)
     if (questions and "decisions" in d and not d.get("pending_decisions")

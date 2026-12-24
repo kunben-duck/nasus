@@ -5,11 +5,12 @@ import { CycleBrowser } from './CycleBrowser'
 import type { BrowserTarget } from './browserTracks'
 import { followOutput, type OutputEvent } from './nodeOutput'
 import { latestActivities } from './delegation'
+import { PlanningBatches } from './PlanningBatches'
 
 const NodeMonitor = lazy(() => import('./NodeMonitor').then(module => ({ default: module.NodeMonitor })))
 
 type Props = { cycle: Cycle; target?: BrowserTarget }
-type Mode = 'browser' | 'output'
+type Mode = 'browser' | 'output' | { activityId: string }
 const labels: Record<string, string> = {
   'activity.completed': '已完成', 'activity.started': '进行中', 'activity.failed': '失败',
   'activity.unknown': '待核实', 'activity.blocked': '已阻塞', 'activity.waiting': '等待中',
@@ -62,6 +63,7 @@ function CycleWatch({ cycle, mode, target, onClose }: Props & { mode?: Mode; onC
   if (!mode) return <CycleBrowser key={latest} compact events={events} runId={latest} connection={connection} />
   return <Suspense fallback={<small>正在打开周期节点记录…</small>}>
     <NodeMonitor events={events} currentTurn={latest} cycleRuns={cycle.runs}
+      initialActivityId={typeof mode === 'object' ? mode.activityId : undefined}
       cycleBrowser={supportsBrowser(cycle) ? { initial: mode === 'browser', target } : undefined}
       connection={connection} canStart={false} onClose={onClose} />
   </Suspense>
@@ -76,6 +78,9 @@ export function CycleOutput({ cycle, target }: Props) {
   const focus = target !== dismissed ? target : undefined
   const mode = focus ? 'browser' : opened
   return <>
+    {cycle.delegation?.planning_batches && <PlanningBatches key={'planning-' + cycle.id}
+      batches={cycle.delegation.planning_batches} planning={cycle.delegation.stage === 'planning'}
+      inspect={activityId => open({ activityId })} />}
     <div className="taskAction">
       <span>{latest ? runLabels[latest.kind] + ' · ' + latest.build + ' · 共 ' + cycle.runs.length + ' 次运行'
         : '等待首个运行节点'}</span>

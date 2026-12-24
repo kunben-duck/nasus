@@ -11,7 +11,7 @@ from types import UnionType
 from typing import Annotated, Union, get_args, get_origin
 import unicodedata
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from . import node_output
 from .provider import ModelError
@@ -52,6 +52,20 @@ class Objection(FieldConflict):
     """An explicit veto outside its schema cannot be erased by a local fallback."""
 
 
+class InvalidPoints(FieldConflict):
+    """A strictly points-only response can be replanned from the reviewed conditions."""
+
+
+def check_visible(value):
+    # Hidden content may never become feedback or be executed after redaction.
+    try:
+        if json.loads(node_output.safe_json(value)) == value:
+            return
+    except (ValueError, RecursionError):
+        pass
+    raise ModelError("分析结果包含敏感信息或隐藏内容，已停止自动推进。")
+
+
 class _Object(dict):
     """Detect duplicate keys before normal JSON decoding can overwrite one."""
     def __init__(self, pairs):
@@ -64,6 +78,80 @@ class _Object(dict):
                 raise ModelError("模型回复包含未经允许的授权、执行、工具或敏感字段，已停止自动推进。")
             if name in {"action", "actions", "steps", "operation", "操作", "步骤"}:
                 self.actions.add(key)
+
+
+def _decode(text, path=None):
+    # Check every value (including duplicate keys) again after decoding any
+    # stringified array. Escaped values cannot bypass the original checks.
+    try:
+        values = json.loads(text, object_pairs_hook=lambda pairs: [v for _, v in pairs])
+        check_visible(values)
+        return json.loads(text, object_pairs_hook=_Object)
+    except (ValueError, RecursionError):
+        check_visible(text)
+        if path:
+            raise FieldConflict(f"{path} 为不完整或无效的 JSON 字符串，请直接返回完整数组。") from None
+        raise FieldConflict("模型回复不是完整的 JSON 对象，请按指定格式返回。") from None
+
+
+def _plan_arrays(data, fields):
+    """Unwrap only complete top-level arrays and unambiguous single records."""
+    changes = []
+    if not isinstance(data, _Object):
+        return changes
+    for key, value in data.items():
+        name = key if key in fields else _ALIASES.get(key)
+        if name not in fields:
+            continue
+        encoded = isinstance(value, str) and value.lstrip().startswith(("[", "{"))
+        if encoded:
+            value = _decode(value, "$." + name)
+        singleton = isinstance(value, _Object) and name != "questions"
+        if singleton:
+            value = [value]
+        if encoded or singleton:
+            data[key] = value
+            cause = "JSON 字符串" if encoded else "单个对象"
+            changes.append(f"已将 {name} 从{cause}还原为数组（{len(value)} 项）")
+    return changes
+
+
+def _points_only(plan):
+    # Never discard missing or malformed decisions, unknown fields or nested
+    # payloads by treating them as a recoverable list-shape error.
+    if not isinstance(plan, dict) or plan.keys() != {"questions", "points", "reuse", "revisions"}:
+        return False
+    if any(plan[key] != [] for key in ("questions", "reuse", "revisions")):
+        return False
+    points = plan["points"]
+    for item in points if isinstance(points, list) else [points]:
+        if isinstance(item, list) or (isinstance(item, str) and item.lstrip().startswith(("[", "{"))):
+            return False
+        if isinstance(item, dict) and (item.keys() - {"title", "source"}
+                                       or any(isinstance(v, (list, dict)) for v in item.values())):
+            return False
+    return True
+
+
+def _veto(key, item):
+    return ((key in {"passed", "approved_by_review", "valid"} and item in (False, "false", "no"))
+            or (key in {"conflict", "conflicts", "blockers", "blocking_issues"} and item))
+
+
+def _check_plan_extra(key, item, path, *, explained=False):
+    """Reject misplaced decisions or additional points even inside discarded metadata."""
+    if (key in {"error", "errors", "objection", "objections"} and item) or (_veto(key, item) and not explained):
+        raise Objection(f"模型回复 {path} 包含未处理的错误或否决意见，请明确问题并重新规划。")
+    if item and _ALIASES.get(key, key) in {"points", "reuse", "revisions", "questions", "issues", "repairs"}:
+        raise FieldConflict(f"模型回复 {path} 包含位置错误的规划字段，请保留所有决定并重新规划。")
+    if isinstance(item, _Object):
+        if item.duplicates or {"title", "source"} <= item.keys():
+            raise FieldConflict(f"模型回复 {path} 的附加字段存在歧义，请核对所有测试点。")
+        for nested, child in item.items():
+            _check_plan_extra(nested, child, path)
+    elif isinstance(item, list):
+        for child in item:
+            _check_plan_extra(None, child, path)
 
 
 def _has_actions(item):
@@ -83,6 +171,26 @@ def _contract(annotation):
         return annotation
 
 
+def _detail(error):
+    # Do not interpolate values or Pydantic error messages.
+    if "input" not in error:
+        return ""
+    value = error["input"]
+    expected = {"list_type": "数组", "model_type": "对象", "string_type": "字符串"}.get(error["type"])
+    if expected:
+        actual = ("数组" if isinstance(value, list) else "对象" if isinstance(value, dict)
+                  else "字符串" if isinstance(value, str) else "布尔值" if isinstance(value, bool)
+                  else "null" if value is None else "数字")
+        return f"（应为{expected}，实际为{actual}）"
+    if error["type"] == "too_long" and isinstance(value, list):
+        return f"（实际 {len(value)} 项，最多 {error['ctx']['max_length']} 项）"
+    if error["type"] == "string_too_long":
+        return f"（实际 {len(value.strip())} 字，最多 {error['ctx']['max_length']} 字）"
+    if error["type"] == "string_too_short":
+        return "（不能为空）"
+    return ""
+
+
 def feedback(schema, errors):
     """Report at most three actionable paths. Suppress values and union branch labels."""
     findings = []
@@ -100,16 +208,17 @@ def feedback(schema, errors):
             elif not model or key != model.__name__:
                 break
         else:
-            if path != "$":
+            detail = _detail(error)
+            if path != "$" or detail:
                 issue = "缺少" if error["type"] == "missing" else "检查"
-                findings.append(issue + " " + path)
+                findings.append(issue + " " + path + detail)
                 if len(findings) == 3:
                     break
     return "、".join(findings) + "。" if findings else ""
 
 
-def validate(schema, text):
-    """The caller has checked all raw values, including duplicates, for hidden content."""
+def validate(schema, text, *, plan=False):
+    """Check visibility before projection, then validate the complete typed reply."""
     dropped = mapped = wrapped = 0
     names, aliases = set(), set()
 
@@ -128,10 +237,11 @@ def validate(schema, text):
             if name not in fields:
                 if key in value.actions or _has_actions(item):
                     raise ModelError("模型回复在未授权的位置包含执行步骤，已停止自动推进。")
-                if ((key in {"passed", "approved_by_review", "valid"} and item in (False, "false", "no"))
-                        or (key in {"conflict", "conflicts", "blockers", "blocking_issues"} and item)):
-                    if not any(value.get(k) for k in ("issues", "repairs", "questions") if k in fields):
-                        raise Objection(f"模型回复 {path} 包含未说明的否决意见，请按当前格式明确业务问题或修正项。")
+                explained = any(value.get(k) for k in ("issues", "repairs", "questions") if k in fields)
+                if plan:
+                    _check_plan_extra(key, item, path, explained=explained)
+                elif _veto(key, item) and not explained:
+                    raise Objection(f"模型回复 {path} 包含未说明的否决意见，请按当前格式明确业务问题或修正项。")
                 if key in {"questions", "issues", "repairs", "expected", "expected_result"} and item:
                     raise FieldConflict(f"模型回复 {path} 的 {key} 位置不符合约定，请按当前节点格式返回。")
                 dropped += 1
@@ -151,10 +261,17 @@ def validate(schema, text):
             result[name] = part
         return result
 
-    data = json.loads(text, object_pairs_hook=_Object)
-    result = schema.model_validate(project(data, schema, "$"))
-    if dropped or mapped or wrapped:
-        changes = []
+    data = _decode(text)
+    changes = _plan_arrays(data, schema.model_fields) if plan else []
+    projected = project(data, schema, "$")
+    try:
+        result = schema.model_validate(projected)
+    except ValidationError as exc:
+        if plan and not dropped and _points_only(projected):
+            hint = feedback(schema, exc.errors())
+            raise InvalidPoints("测试点设计结果的字段校验未通过。" + hint) from None
+        raise
+    if changes or dropped or mapped or wrapped:
         if dropped:
             known = f"（含{'、'.join(sorted(names))}）" if names else ""
             changes.append(f"已过滤 {dropped} 个冗余字段{known}")

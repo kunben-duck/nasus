@@ -16,6 +16,12 @@ export type DesignStrategy = {
   source: 'local' | 'model'; reason: string; action?: string; expected?: string
 }
 
+export type PlanningBatch = {
+  id: string; criteria: string[]; activity_id?: string
+  status: 'pending' | 'running' | 'retrying' | 'completed' | 'fallback' | 'blocked'
+  attempts: number; points: number; issue?: string
+}
+
 export type PendingDecision = {
   id: string; question: string; kind: 'missing' | 'conflict'; reason: string; criteria: string[]
   options: string[]; multiple: boolean; recommendation: string
@@ -33,6 +39,7 @@ export type Delegation = {
   summary: string; risks: string[]; criteria: string[]; questions: string[]; answers: string[]
   acceptance?: Acceptance[]
   strategies?: DesignStrategy[]
+  planning_batches?: PlanningBatch[]
   exploration?: { entry: string; links: { name: string; path: string }[] }
   response_unknown?: boolean
   clarifications?: { stage: string; questions: string[]; answer: string; replies?: Reply[] }[]

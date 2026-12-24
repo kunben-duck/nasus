@@ -16,6 +16,7 @@ on:
       - apps/api/app/personal/agent_generation.py
       - apps/api/app/personal/model_fields.py
       - apps/api/personal_tests/test_delegate*.py
+      - apps/api/personal_tests/test_p14*.py
       - apps/api/personal_tests/test_model_fields.py
       - tests/unit/personal-delegate.cjs
       - apps/api/app/personal/cycle_*.py
@@ -113,7 +114,9 @@ jobs:
           if (-not (Test-Path -LiteralPath $chrome -PathType Leaf)) { throw 'Missing Chrome or Edge' }
           $env:NASUS_PERSONAL_CHROMIUM = $chrome
           python -m unittest -v apps.api.personal_tests.test_delegate_p14 `
-            apps.api.personal_tests.test_delegate_strategy apps.api.personal_tests.test_delegate_preflight
+            apps.api.personal_tests.test_delegate_strategy apps.api.personal_tests.test_delegate_preflight `
+            apps.api.personal_tests.test_delegate_planning_batches apps.api.personal_tests.test_p14_plan_fields `
+            apps.api.personal_tests.test_p14_large_cycles
       - name: Test Windows startup, design inference, browser self-check, login, clarification, automatic regression and signoff
         if: runner.os == 'Windows'
         env:

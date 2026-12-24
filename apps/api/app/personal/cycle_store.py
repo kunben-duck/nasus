@@ -206,9 +206,13 @@ def save(db, cycle, *, bump=True):
 def candidates(db, project, ids=None):
     query = """SELECT c.id AS case_id,c.number,d.id AS design_id,d.revision AS design_revision,
         d.requirement,p.title AS point,r.revision,r.content""" + EFFECTIVE_CASES + " AND r.confirmed=1"
+    params = [project]
     if ids:
-        query += " AND c.id IN (" + ",".join("?" for _ in ids) + ")"
-    for row in db.execute(query + " ORDER BY d.updated_at DESC,c.rowid", (project, *(ids or []))):
+        # Freeze the entire scope in one query without relying on SQLite's
+        # platform-dependent limit on the number of bound variables.
+        query += " AND c.id IN (SELECT value FROM json_each(?))"
+        params.append(encode(list(ids)))
+    for row in db.execute(query + " ORDER BY d.updated_at DESC,c.rowid", params):
         yield {**dict(row), "content": json.loads(row["content"]),
                "number": row["number"] or "TC-" + row["case_id"][:12]}
 
@@ -261,8 +265,10 @@ def detail(db, project, identifier):
 def bind(db, cycle, items, *, browser_authorized=False):
     cases = cycle["cases"]
     ids = [item.case_id for item in items]
-    if len(cases) + len(ids) > 50 or len(set(ids + [c["case_id"] for c in cases])) != len(cases) + len(ids):
+    if "delegation" not in cycle and len(cases) + len(ids) > 50:
         raise Conflict("每个周期最多选择 50 条不同用例。")
+    if len(set(ids + [c["case_id"] for c in cases])) != len(cases) + len(ids):
+        raise Conflict("同一周期不能重复纳入同一用例。")
     if not items:
         return
     available = {c["case_id"]: c for c in candidates(db, cycle["project_id"], ids)}

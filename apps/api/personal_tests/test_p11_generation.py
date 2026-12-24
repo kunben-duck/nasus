@@ -96,6 +96,10 @@ class GenerationFlowTests(unittest.TestCase):
 
     def test_four_batches_with_paraphrases_need_no_regeneration(self):
         def fault(phase, user, data):
+            if phase == "planning":
+                # Each concurrent planner proposes points for its own reviewed conditions.
+                assigned = user["context"]["quality"]["criteria"]
+                data["points"] = [p for p in data["points"] if p["source"] in assigned]
             if phase == "generation":
                 self.assertNotIn("repair_sources", user["context"])
                 self.assertNotIn("repair_cards", user["context"])
@@ -107,6 +111,7 @@ class GenerationFlowTests(unittest.TestCase):
         t.update = fault
         self.f.start()
         detail = self.f.run_once("awaiting_signoff")
+        self.assertEqual(self.f.calls.count("planning"), 2)
         self.assertEqual(t.batches, [[1, 2, 3], [4, 5, 6], [7, 8, 9], [10]])
         self.assertEqual([len(rows) for rows in t.reviews], [10])
         self.assertEqual(self.f.visit.call_count, 10)

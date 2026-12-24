@@ -18,6 +18,7 @@ const artifacts: Record<string, View> = {
 
 type Props = {
   events: OutputEvent[]; canStart: boolean; connection: string; currentTurn: string; onClose: () => void
+  initialActivityId?: string
   cycleBrowser?: { initial: boolean; target?: BrowserTarget }
   cycleRuns?: Pick<CycleRun, 'id' | 'kind' | 'build'>[]
 }
@@ -226,6 +227,10 @@ function NodeView({ events, count, replay, selected, show }: {
   const nodes = useMemo(() => activitiesAt(events, count), [events, count])
   const list = [...nodes.values()]
   const [left, pin] = useState(selected ?? list[0]?.id)
+  const anchor = useRef<HTMLButtonElement>(null)
+  useEffect(() => {
+    if (selected) anchor.current?.scrollIntoView({ block: 'nearest' })
+  }, [selected])
   const [right, compare] = useState<string>()
   const [split, setSplit] = useState(false)
   const [filters, setFilters] = useState(new Map<string, string>())
@@ -245,7 +250,8 @@ function NodeView({ events, count, replay, selected, show }: {
           const last = n.entries.findLast(e => e.kind !== 'activity.completed' ||
             !['已完成', '本轮已完成', '已归档本轮报告'].includes(e.text))
           const parent = nodes.get(n.first.parent_activity_id ?? '')
-          return <button type="button" key={n.id} data-side={side} aria-pressed={side !== -1}
+          return <button type="button" key={n.id} ref={n.id === selected ? anchor : undefined}
+            data-side={side} aria-pressed={side !== -1}
             onClick={() => {
               if (!split) pin(n.id)
               else if (n.id !== first.id) compare(n.id)
@@ -306,7 +312,8 @@ function NodeView({ events, count, replay, selected, show }: {
   </div>
 }
 
-function RunView({ run, latest, followLatest, freeze, canStart, cycle }: {
+function RunView({ run, latest, followLatest, freeze, canStart, cycle, initialActivityId }: {
+  initialActivityId?: string
   canStart: boolean; cycle?: { view: View; show: (view: View) => void; browser: boolean; target?: BrowserTarget }
   run: Run; latest: boolean; followLatest: () => void; freeze: () => void
 }) {
@@ -320,7 +327,7 @@ function RunView({ run, latest, followLatest, freeze, canStart, cycle }: {
     if (next === 'browser') focusOn(frameSeq ? { seq: frameSeq } : undefined)
     switchView(next)
   }
-  const [selected, select] = useState<string>()
+  const [selected, select] = useState(initialActivityId)
   const events = run.events
   const total = events.length
   const cursor = Math.min(total, position ?? total)
@@ -402,14 +409,18 @@ function RunView({ run, latest, followLatest, freeze, canStart, cycle }: {
   </>
 }
 
-export function NodeMonitor({ events, currentTurn, connection, onClose, canStart, cycleRuns, cycleBrowser }: Props) {
+export function NodeMonitor({ events, currentTurn, connection, onClose, canStart, cycleRuns, cycleBrowser, initialActivityId }: Props) {
   const dialog = useRef<HTMLDialogElement>(null)
   const runs = useMemo(() => runsOf(events), [events])
   const [selection, pick] = useState<string>()
   // Evidence may be in a later page of the event stream. Never substitute an
   // earlier build's image while the explicitly requested run is still loading.
   const target = selection === undefined ? cycleBrowser?.target : undefined
-  const picked = selection ?? (target ? runs.find(r => r.events[0].run_id === target.runId)?.key : '')
+  // Retries may share a label, and a later regression can outlive planning.
+  // Wait for the requested activity's actual run, even if it arrives in a later page.
+  const activity = selection === undefined ? initialActivityId : undefined
+  const picked = selection ?? (activity ? runs.find(r => r.events.some(e => e.activity_id === activity))?.key
+    : target ? runs.find(r => r.events[0].run_id === target.runId)?.key : '')
   // A new build resets playback but keeps the operator's graph or artifact tab.
   const [cycleView, setCycleView] = useState<View>(cycleBrowser?.initial ? 'browser' : 'output')
   // The first events of an automatic regression can arrive before the cycle summary refresh.
@@ -440,10 +451,11 @@ export function NodeMonitor({ events, currentTurn, connection, onClose, canStart
       </select>
       <button type="button" onClick={onClose} aria-label="关闭节点实时输出"><i aria-hidden="true">close</i>关闭</button>
     </div>
-    {selected ? <RunView key={selected.key} run={selected} canStart={canStart}
+    {selected ? <RunView key={selected.key} run={selected} canStart={canStart} initialActivityId={activity}
       cycle={cycleRuns && { view: cycleView, show: setCycleView, browser: !!cycleBrowser, target }}
       latest={selected === latest && !picked}
       freeze={() => pick(selected.key)} followLatest={() => pick('')} />
+      : activity ? <div className="nmEmpty">等待该批次的节点记录</div>
       : cycleRuns ? <div className="nmEmpty">等待本周期的运行记录</div>
       : <div className="nmEmpty">当前轮暂无节点记录。{runs.length ? '可以切换查看以往运行。' : '历史任务可能只保留了执行步骤。'}</div>}
   </dialog>, document.body)

@@ -12,7 +12,7 @@ from .provider import ModelConfig, ModelError
 
 
 class _Schedule(Contract):
-    order: list[int] = Field(min_length=2, max_length=50)
+    order: list[int] = Field(min_length=2)
     parallelism: int = Field(ge=1, le=3)
 
 
@@ -83,10 +83,10 @@ _SCOPE = (
     '优先将 context.reviewed_conditions 中对应的 id 单独填入 points、reuse 和 revisions 的 source，'
     '例如 "source":"AC-001"。不要在编号后追加说明。statement 仅用于理解，系统会按编号还原原文。'
     'context.evidence_groups 中的多段依据已经复核，可逐字复制一整组作为 source（保留换行），不能自行拼接。'
-    '逐条规划完整需求，每一个明确的验收条件都必须有测试点或复用、修订建议。'
+    '逐条规划本次分配的验收条件，每个明确的条件都必须有测试点或复用、修订建议。'
     '无法用一个编号表示时，source 逐字摘录 requirement 中对应场景的连续原文，包含操作与预期，不拼接、不改写。'
     '一个结果依赖的多次点击、填值等操作只规划为一个测试点。仅有解释或限制的补充作为约束，不单独规划。'
-    '质量分析与代码摘要仅作旁证。仅对历史未覆盖的场景输出 points，最多 24 个，合并重复项。'
+    '质量分析与代码摘要仅作旁证。仅对历史未覆盖的场景输出 points，合并重复项。'
     '按前置条件、输入和操作比对 history，同一场景只做一次决定。仅在操作相符且每个预期'
     '都有 source 逐字依据时复用已确认用例。原场景的预期改变时，只能对 revisable_ids 中的用例'
     '提出 revisions，保留原前置条件和操作，按原文更新预期，返回完整 content。'
@@ -117,7 +117,7 @@ class _Quality(Contract):
     summary: Text
     risks: list[Text] = Field(max_length=24)
     questions: list[Text] = Field(max_length=5)
-    criteria: list[Text | _Criterion] = Field(max_length=50)
+    criteria: list[Text | _Criterion]
 
 
 class _Incremental(_Quality):
@@ -143,8 +143,8 @@ class _Repair(Contract):
 
 class _Review(Contract):
     summary: Text
-    issues: list[Text] = Field(max_length=50)
-    repairs: list[_Repair] = Field(default_factory=list, max_length=50)
+    issues: list[Text]
+    repairs: list[_Repair] = Field(default_factory=list)
 
 
 def quality(config: ModelConfig, key: str, requirement: str, meter=None, *, feedback: str = "",
@@ -193,11 +193,24 @@ def plan(config: ModelConfig, key: str, requirement: str, history: list, context
          meter=None, *, feedback: str = "", clarifications: list[dict] | None = None, output_limit=None, memory=None) -> dict:
     eligible = [item for item in history if item.get("confirmed") is True]
     keys = ("quality", "code", "evidence_groups", "reviewed_conditions")
+    guide = _EXECUTION + _SCOPE
+    if context.get("partitioned"):
+        guide += ("本次只处理 context.reviewed_conditions 列出的编号，每项 source 仅填其中一个编号。"
+                  "完整需求只用于理解共同背景、先后依赖和约束。不处理或追问其他批次的场景。"
+                  "每个问题标注对应编号。保留该场景真实存在的业务冲突。")
+    else:
+        guide += "逐条规划完整需求。"
     result = agent_generation.plan(config, key, meter, requirement=requirement, question="", answer="",
                                    history=eligible, context={k: context[k] for k in keys if k in context},
-                                   execution_guide=_EXECUTION + _SCOPE, delegated=True, feedback=feedback,
+                                   execution_guide=guide, delegated=True, feedback=feedback,
                                    clarifications=clarifications, output_limit=output_limit, memory=memory)
     by_id = {item["case_id"]: item for item in eligible}
+    if context.get("partitioned"):
+        allowed = set(context["quality"]["criteria"])
+        if any(item.get("source") not in allowed for kind in ("points", "reuse", "revisions")
+               for item in result[kind]):
+            error = InvalidResult if any(result[key] for key in ("questions", "reuse", "revisions")) else agent_generation.UnboundPoints
+            raise error("存在不属于本批的依据，请只引用本批 reviewed_conditions 中的完整编号。")
     evidence = delegate_coverage.evidence_text(requirement)
     if any(item.get("source") and item["source"] not in evidence
            and item["source"] not in context.get("evidence_groups", [])
@@ -222,12 +235,20 @@ def generate(config: ModelConfig, key: str, points: list, context: dict,
                                      repair_context=context if context.get("repair_sources") else None)
 
 
+REVIEW_SIZE = 16
+
+
 def review(config: ModelConfig, key: str, requirement: str, rows: list,
-           meter=None, *, feedback: str = "", clarifications: list[dict] | None = None, output_limit=None, memory=None) -> dict:
-    if not 1 <= len(rows) <= 50:
-        raise ModelError("复核范围须包含 1 至 50 条用例。")
+           meter=None, *, feedback: str = "", clarifications: list[dict] | None = None, output_limit=None, memory=None,
+           partitioned=False) -> dict:
+    if not rows:
+        raise ModelError("复核范围不能为空。")
     cases = [{field: row[field] for field in ("point", "source", "content")} for row in rows]
-    result = agent_generation.request_result(config, key, meter, _REVIEW, {"requirement": requirement, "cases": cases},
+    instruction = _REVIEW
+    if partitioned:
+        instruction += ("只核对所给 cases 对应的验收范围，其他场景由其他批次或本机全局覆盖检查负责。"
+                        "勿因未提供其他批次用例而要求澄清，跨场景的明确冲突仍需指出。")
+    result = agent_generation.request_result(config, key, meter, instruction, {"requirement": requirement, "cases": cases},
                                              _Review, delegated=True, feedback=feedback, clarifications=clarifications,
                                              output_limit=output_limit, memory=memory)
     indices = [repair.row for repair in result.repairs]

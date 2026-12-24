@@ -185,7 +185,7 @@ def explicit_navigation(cycle):
             or cycle.get("allow_writes") or not cycle.get("authorized") or not cycle.get("browser_authorized")):
         return []
     rules = [line.strip() for line in d["requirement"].splitlines() if line.strip()]
-    if not 2 <= len(rules) <= 50:
+    if len(rules) < 2:
         return []
     seen = set()
     for rule in rules:

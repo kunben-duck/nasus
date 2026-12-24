@@ -175,7 +175,7 @@ function DelegateForm({ projectId, project, initialId, batch, chat, reconcile, d
           : <p className="csWarn">请先在模型设置中添加并启用支持 JSON 输出的模型。</p>}
         <p>将向所选外部模型发送需求和补充说明{!off.has('history-search') && '、相关已确认用例'}{include_code && '、项目代码分析摘要'}。模型调用可能计费。</p>
         <p>nasus 会根据需求原文和已确认的规则补全测试操作和预期。遇到业务信息缺失或需求冲突时会请你确认。
-          设计补全、独立复核和自动纠错可能额外调用模型并产生费用。</p>
+          分批并行设计、独立复核和自动纠错可能额外调用模型并产生费用。</p>
         {!off.has('ui-automation') && <p>设计阶段，nasus 可先只读查看授权入口，将与需求匹配的可见控件名称和角色发送给所选模型，辅助推导操作。探索时不点击、不填写、不提交。</p>}
         {rows && <>
           <p>本批次统一使用上述环境和权限。模型调用可能按需求分别计费。每份需求单独生成报告、分别签署准出。</p>
@@ -183,7 +183,7 @@ function DelegateForm({ projectId, project, initialId, batch, chat, reconcile, d
             : '匿名只读时，nasus 可同时推进两份独立需求。'}
             {!allow_writes && !off.has('history-search') && '遇到相同场景，可复用本批已复核的用例设计，各需求分别执行并留存证据。'}</p>
         </>}
-        <p>本机主控会自主制定计划，纳入复核通过的用例（{rows && '每份需求'}最多 50 条）。测试按本轮授权使用隔离浏览器或需求中明确的接口，在本机保存证据和截图。最终准出由你签署。</p>
+        <p>nasus 会按验收条件分批设计测试，合并测试点后纳入复核通过的用例。测试按本轮授权使用隔离浏览器或需求中明确的接口，在本机保存证据和截图。最终准出由你签署。</p>
         {!off.has('ui-automation') && !allow_writes && data.login === 'off' &&
           <p>仅指定注册、帮助、文档或关于入口的导航目标时，nasus 可逐条检查可见同源链接的跳转。</p>}
         {data.login !== 'off' && <p>{authenticated

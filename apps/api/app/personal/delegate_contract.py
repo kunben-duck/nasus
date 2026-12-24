@@ -74,7 +74,7 @@ def independent(cycle):
             if coverage.scope_only(rule):
                 notes.append(rule)
                 continue
-            if len(rule) > 2000 or len(rows) >= 50 or rule not in coverage.evidence_text(rule):
+            if len(rule) > 2000 or rule not in coverage.evidence_text(rule):
                 return []
             if re.match(r"GET\s+/", rule, re.I):
                 content = delegate_http.explicit_read(rule, brief, rule)

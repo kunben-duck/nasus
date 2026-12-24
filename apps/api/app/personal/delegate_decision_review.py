@@ -35,7 +35,7 @@ class _Review(Contract):
     id: Text
     verdict: Literal["requirement", "history", "automatic", "excluded", "missing", "conflict"]
     reason: Text
-    criteria: list[Text] = Field(default_factory=list, max_length=50)
+    criteria: list[Text] = Field(default_factory=list)
     memory_id: str = Field(default="", max_length=100)
     answer: str = Field(default="", max_length=2000)
     category: str = Field(default="", max_length=40)

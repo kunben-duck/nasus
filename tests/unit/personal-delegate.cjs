@@ -105,7 +105,7 @@ test('evidence locations count code points and restart line numbers at each answ
   assert.equal(lines[brief.indexOf('上')], 2)
 })
 
-async function progressRenderer(t) {
+async function componentRenderer(t, name) {
   const path = require('node:path')
   const root = path.resolve(__dirname, '../../apps/portal')
   const portal = require('node:module').createRequire(path.join(root, 'package.json'))
@@ -116,9 +116,45 @@ async function progressRenderer(t) {
     optimizeDeps: { noDiscovery: true },
   })
   t.after(() => server.close())
-  const { DelegateProgress } = await server.ssrLoadModule('/src/personal/DelegateProgress.tsx')
-  return cycle => renderToStaticMarkup(createElement(DelegateProgress, { cycle, disabled: false }))
+  const component = await server.ssrLoadModule('/src/personal/' + name + '.tsx')
+  return props => renderToStaticMarkup(createElement(component[name], props))
 }
+
+async function progressRenderer(t) {
+  const render = await componentRenderer(t, 'DelegateProgress')
+  return cycle => render({ cycle, disabled: false })
+}
+
+test('P14 shows independent design batches and retries, retaining every batch and its original condition IDs', async t => {
+  const render = await componentRenderer(t, 'PlanningBatches')
+  assert.equal(render({ batches: [] }), '')
+  const batches = Array.from({ length: 60 }, (_, i) => ({
+    id: 'b' + i, status: 'completed', attempts: 1, criteria: ['AC-' + (i + 1)], points: 3, activity_id: 'job' + i,
+  }))
+  batches[0].attempts = 2
+  batches[0].criteria = ['AC-001', 'AC-002', 'AC-004']
+  batches[1].status = 'running'
+  Object.assign(batches[2], { status: 'retrying', issue: '纠正格式' })
+  batches[3].status = 'fallback'
+  Object.assign(batches[4], { status: 'blocked', issue: '模型响应未知' })
+  Object.assign(batches[5], { status: 'pending', activity_id: undefined })
+  const panel = render({ batches, planning: true })
+  assert.match(panel, /已处理 56\/60 批 · 设计中 1 · 局部纠错中 1 · 转入原文推导 1 · 受阻 1/)
+  assert.match(panel, /重试后完成.*3 个测试点.*已尝试 2 次.*纠正格式.*模型响应未知/s)
+  assert.match(panel, /仅看未处理完的批次.*AC-001、AC-002、AC-004.*查看 AC-60 节点输出/s)
+  assert.doesNotMatch(panel, /查看 AC-6 节点输出|授权重试|提交并继续/)
+  const history = render({ batches: batches.slice(0, 1), planning: false })
+  assert.doesNotMatch(history, /<details[^>]* open|仅看未处理完/)
+  assert.match(history, /已处理 1\/1 批.*查看 AC-001 至 AC-004 节点输出/s)
+})
+
+test('P14 keeps the scope editor open for additional points above the old outline limit', async t => {
+  const render = await componentRenderer(t, 'ScopeEditor')
+  const scope = Array.from({ length: 25 }, (_, i) => ({ title: '测试' + i, criteria: [1], included: true }))
+  const panel = render({ design: { scope, criteria: ['查询记录'] }, busy: false, dirty: false })
+  assert.match(panel, /已选 25\/25/)
+  assert.match(panel, /<button type="button"><i>add<\/i>新增测试点/)
+})
 
 const pending = [
   { id: 'Q-001', question: '保存成功以什么为准？', kind: 'conflict', reason: '请求成功与更新成功并不等价。',

@@ -8,7 +8,7 @@ from . import cycle_intent, delegate_clarify, delegate_contract, delegate_covera
 from .storage import Conflict
 
 MAX_ROUNDS = 2
-_LABEL = re.compile(r"(?<![\w-])AC-\d{3}(?!\d)", re.ASCII)
+_LABEL = re.compile(r"(?<![\w-])AC-\d{3,}(?!\d)", re.ASCII)
 _NUMBERED = re.compile(r"(?:^|\s)(\d{1,3})[.、)）．](?!\d)\s*")
 _UNCLEAR = re.compile(r"(?:不知道|不清楚|待定|再说|不确定|随便|默认就行|直接执行|按默认|同上|暂不确定|待确认|未确定|无所谓|跳过|继续|不明|[?？]+)(?:[，,、 ]*直接执行)?[.。!！]?")
 _EXCLUDE = re.compile(r"^(?:本轮|本次|明确|完全|全部|本轮明确)?(?:不纳入|不验收|不测试|排除|排除该项|不在范围内|排除隐藏能力|隐藏能力排除)[。.]?$")
@@ -183,7 +183,7 @@ def submit(d, command):
     affected.update(c["id"] for c in cards if c["status"] in ("conflict", "missing"))
     if not affected <= {c["id"] for c in cards}:
         return None
-    return dict(previous=deepcopy(cards), affected=sorted(affected), risks=d["risks"])
+    return dict(previous=deepcopy(cards), affected=[c["id"] for c in cards if c["id"] in affected], risks=d["risks"])
 
 
 def conditions(cards):

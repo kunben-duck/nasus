@@ -13,7 +13,7 @@ BATCH_SIZE = 3
 OUTLINE = (
     '仅设计测试点，不要生成用例。格式 {"points":[{"title":"要验证的具体行为","criteria":[1]}]}。'
     "criteria 是对应条件编号的整数数组。从 1 开始，必须覆盖全部条件且不得越界。"
-    "合并同一行为的重复条件，标题简洁且互不重复，不超过 20 个测试点。"
+    "合并同一行为的重复条件，标题简洁且互不重复。"
 )
 BATCH = (
     '仅为本批次 points 中的测试点生成手工测试用例。返回 {"items":[{"number":1,'
@@ -37,7 +37,7 @@ class ScopePoint(Contract):
 
 
 class Outline(Contract):
-    points: list[ScopePoint] = Field(min_length=1, max_length=24)
+    points: list[ScopePoint] = Field(min_length=1)
 
     def validate_links(self, count: int, *, generated=False):
         allowed = set(range(1, count + 1))

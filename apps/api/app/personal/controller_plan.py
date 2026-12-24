@@ -126,6 +126,11 @@ def complete_step(cycle, stage):
     if d["questions"]:
         return
     if stage == "planning":
+        if work.get("planning_jobs") and d["stage"] == stage:
+            batches = d["planning_batches"]
+            finished = sum(item["status"] in {"completed", "fallback"} for item in batches)
+            task.update(reason=f"已处理 {finished}/{len(batches)} 批测试设计", status="pending")
+            return
         if d["stage"] == "review":
             tasks["generation"].update(status="skipped", reason="已具备可复核用例，无需调用生成模型")
         task["reason"] = f"拆分为 {len(d['points'])} 个测试点，复用 {d['reused']} 条用例"
