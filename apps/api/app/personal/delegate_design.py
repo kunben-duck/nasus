@@ -233,6 +233,11 @@ def advance(service, cycle, d, work, brief):
     designer.output("根据已复核原文、业务决策和控件线索推导 " + "、".join(i["id"] for i in items))
     proposed, remaining = {}, []
     for item in items:
+        if correcting and retries[item["id"]]["code"] == "expected_evidence":
+            # Do not ask the model to paraphrase the same rule again. Provide
+            # only this AC's exact results, never a sibling or a previous draft.
+            if steps := strategy.source_steps(item["rule"]):
+                item = dict(item, expected_quotes=[step["expected"] for step in steps])
         content = None if correcting else strategy.local(
             item["rule"], brief, "补充验证 · " + item["id"], allow_writes=cycle["allow_writes"])
         if content:

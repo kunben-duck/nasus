@@ -665,3 +665,54 @@ test('P19 preparation diagnostics stay separate from execution and preserve retr
   assert.match(queued, /上次准备受阻时的诊断报告.*下载诊断报告/s)
   assert.doesNotMatch(queued, /本轮未执行用例|先处理直接原因|授权重试测试准备/)
 })
+
+test('a preparation stop names the rejected expectations beside retry without suggesting more grants', async t => {
+  const render = await componentRenderer(t, 'DelegateProgress')
+  const roots = ['AC-001', 'AC-002', 'AC-003']
+  const cause = { code: 'expected_evidence', reason: '第 1 步预期未能在需求依据中定位。', suggestion: '逐字摘录本项预期。' }
+  const delegation = {
+    stage: 'planning', design_revision: 1, requirement: '对话', risks: [], criteria: [], points: [],
+    answers: [], questions: [], deferred_questions: ['待核对'], issue: '执行能力受限，当前没有可独立执行的场景。共 3 项受限。',
+    impacts: [{ ...cause, roots, affected: [] }],
+    scenarios: roots.map(id => ({ id, status: 'blocked', depends_on: [], ...cause })),
+    strategies: roots.map(id => ({ id, source: 'model', status: 'unsupported', attempts: 2, activity_id: id, ...cause })),
+  }
+  const cycle = {
+    status: 'blocked', cases: [], runs: [{ id: 'run' }], allow_writes: true, prepare_sessions: true, delegation,
+    preparation_report: { current: true, at: '2026-01-01T01:00:00Z', run_id: 'run', direct: 3, dependent: 0,
+      next_step: '请先处理直接原因。', markdown: '# 诊断' },
+  }
+  const html = render({ cycle, inspect() {} })
+  const decision = html.slice(html.indexOf('<fieldset class="dgNeed"'))
+  assert.match(decision, /AC-001、AC-002、AC-003 · 第 1 步预期未能在需求依据中定位。.*expected_evidence.*AC-001 已尝试 2 次.*查看 AC-001 策略节点输出/s)
+  assert.match(decision, /同源写入已授权 · 独立会话准备已授权.*对照验收原文.*重新评估需求.*授权重试测试准备/s)
+  assert.doesNotMatch(html, /补充写入授权|补充独立会话准备授权|请先处理直接原因|<textarea/)
+  assert.match(decision, /测试设计受限 · 用例预期未匹配验收原文/)
+  assert.doesNotMatch(decision, /当前没有可独立执行的场景/)
+  assert.match(html, /查看全部原因与证据/)
+})
+
+test('legacy stops identify a direct cause before dependent rows and honor grant availability', async t => {
+  const render = await progressRenderer(t)
+  const delegation = {
+    stage: 'planning', design_revision: 1, requirement: '发送消息', risks: [], criteria: [], points: [],
+    answers: [], questions: [], deferred_questions: ['待核对'], issue: '当前没有可独立执行的场景。',
+    scenarios: [
+      { id: 'AC-001', status: 'dependent', depends_on: ['AC-002'], reason: '前置场景受限' },
+      { id: 'AC-002', status: 'blocked', depends_on: [], code: 'write_denied', reason: 'AC-002 · 未授权写入。' },
+    ],
+  }
+  const cycle = { status: 'blocked', cases: [], runs: [{ id: 'run' }], entry_path: '/chat', allow_writes: false, delegation }
+  const decision = value => render(value).split('<fieldset class="dgNeed"').at(-1)
+  assert.match(decision(cycle), /AC-002 · 未授权写入。.*连带影响 AC-001.*同源写入未授权 · 独立会话准备未授权/s)
+  assert.doesNotMatch(decision(cycle), /补充写入授权|AC-002 · AC-002/)
+  assert.match(decision({ ...cycle, can_grant_writes: true }), /核对上方“补充写入授权”/)
+  assert.doesNotMatch(decision({ ...cycle, can_grant_writes: true, write_grant_pending: true }), /核对上方/)
+  for (const changes of [
+    { response_unknown: true }, { scenarios: [] }, { scenarios: [...delegation.scenarios,
+      { id: 'AC-003', status: 'ready', depends_on: [], reason: '正常' }] },
+  ]) {
+    const partial = { ...delegation, issue: '模型调用中断。', ...changes }
+    assert.doesNotMatch(decision({ ...cycle, delegation: partial }), /当前没有可独立执行的场景|诊断代码/)
+  }
+})

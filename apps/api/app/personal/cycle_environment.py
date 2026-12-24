@@ -100,8 +100,8 @@ async def verify_before_send(page, scope):
             baseline = state.before.get("会话标题", state.before.get("对话标题"))
         if baseline is not None and await _title(page) != baseline:
             raise runner._Unavailable("首问前的会话标题与约定的初始标题不符，未发送消息。")
-        if state.agent_name and await page.locator(_MESSAGES).filter(visible=True).count():
-            raise runner._Unavailable("切换 Agent 后会话已出现消息，无法确认首问前提，未发送消息。")
+        if (state.agent_name or state.immediate_topic) and await page.locator(_MESSAGES).filter(visible=True).count():
+            raise runner._Unavailable("会话已出现消息，无法确认首问前提，未发送消息。")
     await verify(page, scope)
 
 
@@ -129,6 +129,8 @@ class Environment:
             raise runner._Unavailable("未确认本轮自主准备会话、写入授权或执行范围，未操作页面。")
         self.mode, self.instance = env["mode"], env["instance"]
         self.initial_title = env.get("initial_title")
+        if any(s.action == "expect_topic" for s in steps) and (self.mode != "fresh" or self.initial_title != ""):
+            raise runner._Unavailable("首问主题核验须使用空标题的独立新会话，未操作页面。")
         if self.initial_title is not None and (self.mode != "fresh" or not isinstance(self.initial_title, str)
                                                or not placeholder(self.initial_title)):
             raise runner._Unavailable("初始标题与新会话准备计划不一致，未操作页面。")

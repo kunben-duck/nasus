@@ -3,10 +3,10 @@ from __future__ import annotations
 
 import re
 
-from . import cycle_files, cycle_intent as intent
+from . import cycle_files, cycle_intent as intent, dialogue_titles
 
 ACTIONS = {"capture", "send", "upload", "download", "press", "drag"}
-ASSERTIONS = {"expect_changed", "expect_unchanged", "expect_title", "expect_length",
+ASSERTIONS = {"expect_changed", "expect_unchanged", "expect_title", "expect_topic", "expect_length",
               "expect_reply", "expect_download"}
 _LITERAL = "(?:" + intent._QUOTE.pattern + ")"
 _FILE = rf"(?:{_LITERAL}|[\w.-]+\.\w+)"
@@ -16,6 +16,10 @@ _KEYS = {"enter": "Enter", "回车": "Enter", "tab": "Tab", "escape": "Escape", 
          "arrowup": "ArrowUp", "arrowdown": "ArrowDown"}
 _LABEL = re.compile(r"^(?:(?:场景|验收条件)\s*(?:\d+|[一二三四五六七八九十]{1,3})\s*[：:]|操作[：:])?"
                     r"\s*(?:当)?(?:用户|使用者)?\s*")
+_MODE_NAME = r"(?:普通对话|默认对话|知识问答|智能体对话|Agent对话|[\w-]{1,24} Agent)"
+_MODE = re.compile(rf"^({_MODE_NAME})\s*[：:]\s*(?=点击|单击|发送|提问|在[“\"「])")
+_AGENT_TRIGGER = re.compile(rf"(?:点击|单击)\s*({_LITERAL})\s*(?:按钮)?(?:后)?")
+_AGENT_CHOICE = re.compile(rf"(?:再)?选择\s*({_LITERAL})\s*(?:选项)?")
 # Merely rendering a control named “上传” must not produce an upload operation.
 _TRIGGER = re.compile(r"上传|下载|发送|提问|拖动|拖拽|按下?\s*(?:回车|Enter|Tab|Esc|Arrow)|"
                       r"不变|未变化|发生变化|未改变|发生改变|不超过|不得超过|不能超过|≤|不大于|至多|上限|回复", re.I)
@@ -75,7 +79,17 @@ def _boundary_text(size, whitespace):
 
 def _actions(text):
     actions = []
-    for part in intent._parts(text):
+    parts = list(intent._parts(text))
+    # Only a named Agent trigger, a literal menu choice and a message
+    # together describe a chat mode switch. Keep regular form selects intact.
+    if len(parts) == 3 and (choice := _AGENT_CHOICE.fullmatch(parts[1])):
+        trigger = _AGENT_TRIGGER.fullmatch(parts[0])
+        if (not trigger or intent._text(trigger[1]).casefold() not in {"agent", "智能体"}
+                or not _SEND.fullmatch(parts[2])):
+            raise ValueError("选择智能体需要明确的入口、选项和发送内容。")
+        actions.extend([intent._op("click", intent._text(trigger[1])), intent._op("click", intent._text(choice[1]))])
+        parts = parts[2:]
+    for part in parts:
         part = re.sub(r"^(?:再|接着|随后|请)\s*", "", part)
         plain = intent._QUOTE.sub("□", part)
         if (_FORBID.search(plain) or intent._NEGATIVE.search(plain)
@@ -104,18 +118,37 @@ def _actions(text):
     return actions
 
 
+def dialogue_mode(steps, label):
+    """A mode label must agree with the actual controls. It never supplies a missing click."""
+    if _FORBID.search(label) or intent._NEGATIVE.search(label) or "仅供参考" in label:
+        return None
+    targets = [op["selector"] for op in steps if op["action"] == "click"]
+    if not targets:
+        return "普通对话" if label in {"", "普通对话", "默认对话"} else None
+    if (len(targets) != 2 or targets[0].casefold() not in {"agent", "智能体"}
+            or label in {"普通对话", "默认对话"}):
+        return None
+    selected = targets[1]
+    if label in {"", selected, selected + " Agent", "智能体对话", "Agent对话"}:
+        return selected
+
+
 def compile_step(row):
     """Compile one complete trigger and all its observations. None leaves legacy syntax intact."""
     if not relevant(row["action"]) and not _DYNAMIC_RESULT.search(intent._QUOTE.sub("□", row["expected"])):
         return None
     action = _LABEL.sub("", row["action"].strip())
+    mode = _MODE.match(action)
+    if mode:
+        action = action[mode.end():]
     setup = _SETUP.match(action)
     captures, assertions = {}, []
     if setup:
         captures["会话标题"] = "empty" if setup[1] in {"会话不存在", "没有会话", "无会话"} else ""
         action = action[setup.end():]
     actions = _actions(action)
-    for part in intent._parts(row["expected"]):
+    expected, revised_word = dialogue_titles.split(row["expected"], dialogue_mode(actions, ""))
+    for part in intent._parts(expected):
         part = re.sub(r"^(?:则|预期(?:结果)?[：:]?)?\s*(?:应该|应当|应)?\s*", "", part)
         if match := _DOWNLOAD.fullmatch(part):
             if actions[-1]["action"] != "click":
@@ -155,7 +188,17 @@ def compile_step(row):
         assertions.append(op)
     if not assertions:
         raise ValueError("缺少可核对的预期。")
+    if revised_word:
+        if (setup or [op["action"] for op in assertions] != ["expect_reply", "expect_changed", "expect_text"]
+                or assertions[-1]["value"] != revised_word or assertions[-1]["selector"] != assertions[1]["selector"]
+                or not first_turn(actions + assertions) or actions[-1]["action"] != "send"):
+            raise ValueError("标题补充只适用于同一首问的明确回复、标题变化和原关键词。")
+        label = assertions[-1]["selector"]
+        captures[label] = "empty"
+        assertions[-1] = intent._op("expect_topic", label)
     ops = [intent._op("capture", k, v) for k, v in captures.items()] + actions + assertions
+    if mode and (not first_turn(ops) or not dialogue_mode(ops, mode[1])):
+        raise ValueError("对话模式与首问操作不一致。")
     return ops if dynamic(ops) else None
 
 
@@ -167,6 +210,9 @@ def _split(text):
         pair = dict(action=text[:sep.start()].strip(), expected=text[sep.end():].strip())
         if not pair["action"] or not pair["expected"]:
             continue
+        # Keep the literal response excerpt when its field name has a line of its own.
+        if "标题" in pair["expected"] and re.search(r"发送|提问", protected[:sep.start()]):
+            pair["expected"] = re.sub(r"^预期(?:结果)?[：:]\s*\n\s*(?=(?:系统|模型)?回复)", "", pair["expected"])
         try:
             if compile_step(pair):
                 return pair
@@ -184,7 +230,7 @@ def first_turn(steps):
     for op in steps:
         if op["action"] in {"open", "click", "send", "expect_reply"}:
             continue
-        if (op["action"] not in {"capture", "expect_changed", "expect_title", "expect_length", "expect_text"}
+        if (op["action"] not in {"capture", "expect_changed", "expect_title", "expect_topic", "expect_length", "expect_text"}
                 or op["selector"] not in {"会话标题", "对话标题"}
                 or (op["action"] == "expect_text" and not op["value"].strip())):
             return False
@@ -267,10 +313,13 @@ def _prohibited(steps, brief):
     # Do not match verbs inside literal data, or mix prohibitions for different files.
     for clause in re.split(r"[。；;\n]", brief):
         masked = intent._QUOTE.sub(lambda m: "□" * len(m[0]), clause)
-        for step in steps:
+        for index, step in enumerate(steps):
             verb = _VERBS.get(step["action"])
             if not verb:
                 continue
+            if (step["action"] == "click" and index and steps[index - 1]["action"] == "click"
+                    and steps[index - 1]["selector"].casefold() in {"agent", "智能体"}):
+                verb += "|选择"
             for match in re.finditer(verb, masked):
                 prefix = masked[:match.start()].rstrip()
                 if not (_FORBID.search(prefix) or prefix.endswith(("不", "未"))):

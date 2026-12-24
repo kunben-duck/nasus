@@ -245,7 +245,7 @@ REVIEW_SIZE = 16
 
 def review(config: ModelConfig, key: str, requirement: str, rows: list,
            meter=None, *, feedback: str = "", clarifications: list[dict] | None = None, output_limit=None, memory=None,
-           partitioned=False, fresh_dialogues=False) -> dict:
+           partitioned=False, fresh_dialogues=False, code_summary="") -> dict:
     if not rows:
         raise ModelError("复核范围不能为空。")
     cases = [{field: row[field] for field in ("point", "source", "content")} for row in rows]
@@ -255,10 +255,20 @@ def review(config: ModelConfig, key: str, requirement: str, rows: list,
                         "记录操作前标题，切换智能体后核对选中状态和同一会话，首问只发送一次。"
                         "无法定位标题、无法确认会话或未等到独立新回复均会记为未验证。"
                         "上述运行时核验不必重复写入用例。仍须逐项核对原文中的业务限制和预期。")
+        if clarifications:
+            instruction += ("每条用例保留原文及逐项补充。若用户明确撤销本模式的标题指定词，以对应补充为准。"
+                            "执行器要求首问前为空标题，收到稳定回复时直接读取当前标题，核对标题变化及主题关联，"
+                            "不会刷新或重开，也不会把共同规则当作额外提问。仅标题非空不能证明主题符合要求。")
     if partitioned:
         instruction += ("只核对所给 cases 对应的验收范围，其他场景由其他批次或本机全局覆盖检查负责。"
                         "勿因未提供其他批次用例而要求澄清，跨场景的明确冲突仍需指出。")
-    result = agent_generation.request_result(config, key, meter, instruction, {"requirement": requirement, "cases": cases},
+    inputs = {"requirement": requirement, "cases": cases}
+    if fresh_dialogues and code_summary:
+        # Local dialogue design has no model planning call. Preserve the opted-in
+        # project summary for the independent review, separate from the test basis.
+        inputs["context"] = {"code": code_summary}
+        instruction += "context.code 仅用于了解项目影响范围，不得作为操作、授权或预期的证据。"
+    result = agent_generation.request_result(config, key, meter, instruction, inputs,
                                              _Review, delegated=True, feedback=feedback, clarifications=clarifications,
                                              output_limit=output_limit, memory=memory)
     indices = [repair.row for repair in result.repairs]

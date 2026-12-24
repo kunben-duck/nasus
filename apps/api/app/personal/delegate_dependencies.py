@@ -281,7 +281,11 @@ def analyze(cycle, pending=()):
 def _dialogue_scope(cycle, scenes):
     """Exempt only the setup already accounted for by the complete host-side contract."""
     d = cycle["delegation"]
-    if not d.get("dialogue_contract") or d.get("answers") or not delegate_environment.enabled(cycle):
+    if not d.get("dialogue_contract") or not delegate_environment.enabled(cycle):
+        return False
+    # An old flag cannot stand in for the code context collected for this assessment.
+    if d.get("include_code") and (not d.get("code_summary") or
+            d["code_summary"] != cycle.get("_work", {}).get("context", {}).get("code_summary")):
         return False
     from . import delegate_dialogue
     rows = delegate_dialogue.contract(cycle)

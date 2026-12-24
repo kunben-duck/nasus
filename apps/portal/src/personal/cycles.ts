@@ -31,6 +31,7 @@ export const browserLabels = {
   upload: '上传合成测试文件', download: '下载文件', expect_download: '核对下载文件',
   capture: '记录操作前状态', expect_changed: '检查内容已变化', expect_unchanged: '检查内容保持不变',
   expect_title: '核对完整标题', expect_length: '核对字符数上限', send: '发送消息并等待回复',
+  expect_topic: '核对首问回复时的标题主题',
   expect_reply: '核对最新回复', press: '按键', drag: '拖动',
 } as const
 export type UIStep = {

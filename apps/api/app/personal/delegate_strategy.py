@@ -28,6 +28,7 @@ _GUIDE = (
     '接口操作需要有明确的方法、相对路径、请求数据和状态码。writes_allowed 为假时只能设计只读检查。'
     '不得创造接口或额外请求。'
     'expected 逐字摘录该项 rule 的结果，保留否定、阈值和并列要求。不能以读取输入框代替业务验证。'
+    '若提供 expected_quotes，按顺序原样复制到每步 expected，不得转述、追加断言或添加步骤。'
     '可点击明确的导出按钮核对下载。仅写入授权后可上传生成的指定名称测试文件、按顺序发送明确的消息、拖动或按回车。'
     '仅原文明示字符数时可生成等长测试消息，保留指定的换行和多余空格。'
     '保留已有会话或无会话的前提，可检查标题原值不变、变化、完整标题、长度上限和最后回复包含的文字。'
@@ -246,6 +247,40 @@ def grounded(rule, brief, content, *, allow_writes=False):
     return issue is None
 
 
+def source_steps(rule):
+    """Parse the whole AC, including grouped actions separated by 然后, 并 or 后.
+
+    The UI compiler normalizes action separators. Check the unmodified action
+    prefix against the compiled operations rather than searching for a new
+    comma-joined string in the source. All assertions stay verbatim.
+    """
+    if (not rule or len(rule) > 2000 or delegate_coverage.evidence_text(rule) != rule
+            or delegate_http._SIGNAL.search(rule)):
+        return []
+    steps = cycle_business.draft(rule) or _sequence(rule) or [_grounded_step(rule)]
+    if not all(steps):
+        return []
+    for step in steps:
+        if not case_quality.quoted(step["expected"], rule):
+            return []
+        if not case_quality.quoted(step["action"], rule):
+            # Only the deterministic group parser may normalize a sequence.
+            # A newly inferred click, missing action or changed literal is not a source quote.
+            try:
+                parts = list(cycle_intent._parts(step["action"]))
+            except ValueError:
+                return []
+            if len(parts) < 2:
+                return []
+            pos = 0
+            for part in parts:
+                span = delegate_evidence.locate(rule, part, after=pos)
+                if not span or span["quote"] != part:
+                    return []
+                pos = span["end"]
+    return steps
+
+
 def recover_literal(rule, brief, identity, code, *, allow_writes):
     """Switch from a rejected generated expectation to a source-only UI plan.
 
@@ -256,13 +291,10 @@ def recover_literal(rule, brief, identity, code, *, allow_writes):
         return None
     if _rule_gap(rule, allow_writes) or delegate_http._SIGNAL.search(rule):
         return None
-    title = "原文核验 · " + identity
-    content = cycle_business.plan(rule, title)
-    if not content:
-        step = _grounded_step(rule)
-        if not step or not case_quality.quoted(step["action"], rule):
-            return None
-        content = dict(title=title, precondition="", steps=[step])
+    steps = source_steps(rule)
+    if not steps:
+        return None
+    content = dict(title="原文核验 · " + identity, precondition="", steps=steps)
     if not diagnose(rule, brief, content, allow_writes=allow_writes):
         return content
 

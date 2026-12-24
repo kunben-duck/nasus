@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import re
 
-from . import case_quality, cycle_business, cycle_intent, delegate_coverage, delegate_environment
+from . import (case_quality, cycle_business, cycle_intent, delegate_acceptance, delegate_coverage,
+               delegate_environment, dialogue_titles)
+from .agent_generation import InvalidResult
 from .design import Case
 
 # These are descriptive labels, never a source of actions. Any unrecognized
@@ -15,7 +17,8 @@ _SUMMARY = re.compile(
     r"(?:用户在[a-zA-Z0-9_.-]{1,40}中)?(?:用户)?(?:可以|可)?(?:通过|使用)?普通对话(?:或|和|及|或者)(?:选择)?"
     r"(?P<agent>[\w-]{1,24}?)(?:Agent|智能体)(?:发起)?提问[，,](?:系统)?(?:应|需)?(?:正确|正常)?(?:响应|回答)(?:用户的?)?(?:问题)?[，,]?"
     r"(?:并)?(?:根据|基于)(?:首次提问|首问)(?:的内容)?自动(?:生成|总结)(?:会话|对话)?标题", re.I)
-_HEADING = re.compile(r"(?:场景|用例|验收条件)\s*(?:[一二三四五六七八九十]+|\d+)\s*[：:]\s*([\w-]{1,24})")
+_HEADING = re.compile(r"(?:场景|用例|验收条件)\s*(?:[一二三四五六七八九十]+|\d+)"
+                      r"(?:\s*[：:]\s*([\w-]{1,24}(?:\s+Agent)?)?)?")
 _CONTEXT = re.compile(r"(?:前置条件|测试环境说明|运行条件|环境约定)(?:（仅说明运行环境，无需单独验收）)?[：:]?")
 _NOTE = re.compile(
     r"(?:(?:两个场景|各场景|普通对话和(?P<peer>[\w-]{1,24}))(?:各|分别)(?:使用|用)?一个独立的新(?:会话|对话)|"
@@ -29,7 +32,20 @@ _BASELINE = re.compile(
     r"(?:(?:默认|初始)标题为|标题变化以本次提问前的|比较基准为本次发送前的默认标题)"
     r"“(新对话|新会话|新建对话|新建会话|未命名会话|未命名|New Chat)”(?:为基准)?")
 _ACTION = re.compile(r"^(?:点击|单击|发送|提问|在[“\"「])")
-_ASSERT = re.compile(r"^(?:(?:系统|模型)?回复|收到回复|(?:当前)?(?:会话|对话)(?:的)?标题)")
+_ASSERT = re.compile(r"^(?:预期(?:结果)?[：:]\s*)?(?:(?:系统|模型)?回复|收到回复|(?:当前)?(?:会话|对话)(?:的)?标题)")
+
+
+def _heading(text):
+    """Discard Markdown markers on heading lines only, never inside an action or literal."""
+    value = re.sub(r"^#{1,6}\s+", "", text)
+    if marked := re.fullmatch(r"(\*\*|__)(.+)\1[：:]?", value):
+        value = marked[2].strip()
+    return value
+
+
+def _action(line):
+    line = cycle_business._LABEL.sub("", line)
+    return _ACTION.match(cycle_business._MODE.sub("", line))
 
 
 def _notes(line):
@@ -40,7 +56,7 @@ def _notes(line):
 def initial_title(requirement):
     """Only a declared, fixed placeholder may become a pre-send check."""
     for line in requirement.splitlines():
-        if _ACTION.match(cycle_business._LABEL.sub("", delegate_coverage._BULLET.sub("", line))):
+        if _action(delegate_coverage._BULLET.sub("", line)):
             break
         for clause in _notes(line):
             if match := _BASELINE.fullmatch(clause):
@@ -55,19 +71,49 @@ def _row(source, heading, cycle, index):
     steps = cycle_intent.plan(content, cycle["entry_path"])
     if not cycle_business.first_turn(steps):
         return None
-    targets = [op["selector"] for op in steps if op["action"] == "click"]
-    if targets and (len(targets) != 2 or targets[0].casefold() not in {"agent", "智能体"}):
+    mode = cycle_business.dialogue_mode(steps, heading)
+    if not mode:
         return None
-    if heading:
-        labels = {"普通对话", "默认对话"} if not targets else {targets[-1], "智能体对话", "Agent对话"}
-        if heading not in labels:
-            return None
-    cycle_business.validate_targets(steps, source, True, cycle["delegation"]["requirement"])
+    d = cycle["delegation"]
+    cycle_business.validate_targets(steps, source, True, "\n".join([d["requirement"], *d.get("answers", [])]))
     signature = delegate_environment.submission(source, steps)
-    mode = targets[-1] if targets else "普通对话"
     title = f"{mode} · 首问回复与标题 · {index}"
     content["title"] = title
     return dict(point=title, source=source, content=content), signature, mode
+
+
+def _amended(cycle, rows, modes):
+    """Apply only complete, mode-specific title changes. Never discard an unknown answer."""
+    d = cycle["delegation"]
+    answers = d["answers"]
+    lines = [line for text in answers for line in text.splitlines() if line.strip()]
+    if not lines or len(set(modes)) != len(rows) or initial_title(d["requirement"]) is not None:
+        return []
+    for item in d.get("decisions", []):
+        if item.get("status") == "superseded":
+            continue
+        answer = item.get("answer")
+        if item.get("status") != "resolved" or not answer:
+            return []
+        # One saved answer may cover several lines. Reused evidence still
+        # has to be an exact excerpt of the brief or a submitted answer.
+        if item.get("source") == "requirement" and answer in d["requirement"]:
+            continue
+        if not any(f"\n{answer}\n" in f"\n{text}\n" for text in answers):
+            return []
+    words = {mode: dialogue_titles.keyword(row["content"]["steps"][0]["expected"])
+             for mode, row in zip(modes, rows)}
+    bound = dialogue_titles.bind(lines, words)
+    if not bound or not all(words.values()):
+        return []
+    result = []
+    for i, (mode, row) in enumerate(zip(modes, rows), 1):
+        source = "\n".join([row["source"], *bound[mode]])
+        revised = _row(source, mode, cycle, i)
+        if not revised or case_quality.evidence_issues(revised[0]):
+            return []
+        result.append(revised[0])
+    return result
 
 
 def contract(cycle):
@@ -77,44 +123,49 @@ def contract(cycle):
     dependency or a missing oracle needs the general planning flow.
     """
     d = cycle["delegation"]
-    if (not delegate_environment.enabled(cycle) or d.get("answers") or d.get("include_code")
-            or not d.get("p6") or d.get("decisions")):
+    if (not delegate_environment.enabled(cycle) or not d.get("p6") or d.get("pending_decisions")
+            or (d.get("decisions") and not d.get("answers"))):
         return []
     brief = d["requirement"]
     if "回复" not in brief or "标题" not in brief or len(brief) > 24000:
         return []
     groups, notes = [], []
-    heading, body, outcomes = "", [], False
+    heading, body, outcomes = None, [], False
     required_modes = set()
     for original in brief.splitlines():
         text = original.strip()
         if not text:
             continue
         line = delegate_coverage._BULLET.sub("", text)
-        if _ASSERT.match(line):
+        if _ASSERT.match(line) or re.fullmatch(r"预期(?:结果)?[：:]", line):
             if not body:
                 return []
             outcomes = True
             body.append(original)
             continue
         if body and outcomes:
-            groups.append(("\n".join(body).strip(), heading))
-            body, heading, outcomes = [], "", False
-        if _ACTION.match(cycle_business._LABEL.sub("", line)):
+            groups.append(("\n".join(body).strip(), heading or ""))
+            heading, body, outcomes = None, [], False
+        if _action(line) or (body and re.match(r"^(?:再)?选择", line)):
             body.append(original)
             outcomes = "回复" in cycle_intent._QUOTE.sub("", line)
             continue
-        if body or heading:
+        if body or heading is not None:
             return []
-        if match := _HEADING.fullmatch(text):
-            heading = match[1]
+        label = _heading(text)
+        if not groups and (_TOPIC.fullmatch(label) or _CONTEXT.fullmatch(label)
+                           or label in {"验收条件", "验收条件：", "验收条件:"}):
+            continue
+        if match := _HEADING.fullmatch(label):
+            heading = match[1] or ""
+            continue
+        if re.fullmatch(cycle_business._MODE_NAME + r"[：:]?", label):
+            heading = label.rstrip("：:")
             continue
         if groups:
             return []
         if match := _SUMMARY.fullmatch(re.sub(r"\s+", "", text).rstrip("。")):
             required_modes.update(("普通对话", match["agent"]))
-        elif _TOPIC.fullmatch(text) or _CONTEXT.fullmatch(text):
-            continue
         else:
             for clause in _notes(text):
                 if note := _NOTE.fullmatch(clause):
@@ -127,12 +178,12 @@ def contract(cycle):
                 notes.append(clause)
     if not body:
         return []
-    groups.append(("\n".join(body).strip(), heading))
+    groups.append(("\n".join(body).strip(), heading or ""))
     if len(groups) > 50 or len({m[1] for s in notes if (m := _BASELINE.fullmatch(s))}) > 1:
         return []
     if any("两" in s for s in notes) and len(groups) != 2:
         return []
-    rows, modes, submissions = [], set(), set()
+    rows, modes, submissions = [], [], set()
     try:
         for index, (source, label) in enumerate(groups, 1):
             built = _row(source, label, cycle, index)
@@ -142,16 +193,25 @@ def contract(cycle):
             if not signature or signature in submissions or case_quality.evidence_issues(row):
                 return []
             submissions.add(signature)
-            modes.add(mode)
+            modes.append(mode)
             rows.append(row)
         case_quality.check_batch([Case.model_validate(row["content"]) for row in rows])
-        if not required_modes <= modes:
+        if not required_modes <= set(modes):
             return []
         sources = [r["source"] for r in rows]
         if delegate_coverage.checklist(brief, sources) != sources:
             return []
+        if answers := d.get("answers"):
+            rows = _amended(cycle, rows, modes)
+            if not rows:
+                return []
+            sources = [r["source"] for r in rows]
+            full = "\n".join([brief, *answers])
+            if delegate_coverage.checklist(full, sources, answers=answers) != sources:
+                return []
+            delegate_acceptance.bound_turns(full, answers, sources)
         if not all(delegate_coverage.links(sources, rows)):
             return []
-    except ValueError:
+    except (ValueError, InvalidResult):
         return []
     return rows

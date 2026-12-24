@@ -131,7 +131,10 @@ def _regroup_dialogues(cycle):
     # The complete original brief was just parsed without dropping any line.
     # Never reinterpret an unresolved decision or reuse a stale generated case.
     rules = [row["source"] for row in rows]
-    cards, pending = delegate_acceptance.prepare(d["requirement"], rules, [], retry=False)
+    if d["answers"]:
+        cards, pending = delegate_acceptance.bound_turns(delegate_store.requirement(cycle), d["answers"], rules), []
+    else:
+        cards, pending = delegate_acceptance.prepare(d["requirement"], rules, [], retry=False)
     if pending or not delegate_acceptance.valid(dict(d, criteria=rules, acceptance=cards)):
         return
     d.update(dialogue_contract=True, criteria=rules, acceptance=cards)

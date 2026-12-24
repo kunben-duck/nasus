@@ -74,6 +74,21 @@ def prepare(brief, proposed, answers, *, retry):
     return records, review
 
 
+def bound_turns(brief, answers, rules):
+    """Bind a locally compiled turn to its original instruction and exact answer lines."""
+    records = []
+    for i, rule in enumerate(rules, 1):
+        lines = rule.splitlines()
+        spans = _spans(brief, lines, answers)
+        if (len(spans) != len(lines) or [s["quote"] for s in spans] != lines
+                or basis(brief, spans) != rule or spans[0]["source"] != "需求原文"
+                or spans[-1]["source"] == "需求原文"):
+            raise InvalidResult("首问操作与标题补充未能逐段绑定原文。")
+        record = _record(rule, spans, "fallback", "按逐项补充核验标题主题，保留原文记录，原指定关键词不再必需。")
+        records.append(dict(id=f"AC-{i:03d}", **record))
+    return records
+
+
 def items(records, ids):
     return [dict(id=r["id"], statement=r["statement"], evidence=[span["quote"] for span in r["evidence"]],
                  candidates_only=r.get("suggested", False)) for r in records if r["id"] in ids]

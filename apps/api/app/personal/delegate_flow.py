@@ -75,6 +75,8 @@ class Node:
                     kwargs["allow_writes"] = self.cycle["allow_writes"]
                 if function is model.review and self.cycle["delegation"].get("dialogue_contract"):
                     kwargs["fresh_dialogues"] = True
+                    if self.cycle["delegation"].get("include_code"):
+                        kwargs["code_summary"] = work["context"]["code_summary"]
                 if function is model.review and (work.get("review_parts")
                                                   or self.cycle["delegation"].get("deferred_criteria")):
                     kwargs["partitioned"] = True
@@ -192,6 +194,11 @@ def _decide(service, cycle, d, work, brief):
 def _analysis(service, cycle, d, work, brief):
     if work.get("semantic"):
         return _semantic(service, cycle, d, work, brief)
+    # Rebind all turns together if a clarification changes their shared title
+    # rule. Do not splice new evidence into the old, separately counted ACs.
+    dialogues = delegate_dialogue.contract(cycle)
+    if dialogues:
+        work.pop("incremental", None)
     delta = work.get("incremental")
     quality = Node(service, cycle, "analyst", "增量需求分析" if delta else "需求质量与风险评估")
     if delta:
@@ -239,7 +246,7 @@ def _analysis(service, cycle, d, work, brief):
         assessment = dict(criteria=[probe["source"]], questions=[], risks=[],
                           summary="已识别单次匿名 GET。检查 HTTP 200、text/html 媒体类型和正文中的 HTML 标记。")
         repair.note(d, quality, "本机按原文核对可用性。超时 5 秒，不跟随重定向，不重试。仅保留脱敏的开头片段。")
-    elif not delta and (dialogues := delegate_dialogue.contract(cycle)):
+    elif dialogues:
         controller_plan.require(cycle, "ui-automation")
         evidence = collect()
         work["independent"] = dialogues
@@ -247,6 +254,9 @@ def _analysis(service, cycle, d, work, brief):
         assessment = dict(criteria=[row["source"] for row in dialogues], questions=[], risks=[],
                           summary=f"已按首问合并 {len(dialogues)} 个独立对话场景，每个场景只发送一次。")
         quality.output("按授权分别准备空白会话。记录发送前的标题，核对本轮新回复和同一会话的标题变化。")
+        if d["answers"]:
+            repair.note(d, quality, "已将共用标题规则绑定到各首问。按补充要求核对空标题和回复稳定时的主题，"
+                                    "不再强制原指定词，不刷新或重开。无法在本机确认主题关联时保留为未验证。")
     elif not delta and (query := delegate_contract.visible_query(cycle)):
         evidence = collect()
         work["independent"] = [query]
@@ -294,7 +304,10 @@ def _analysis(service, cycle, d, work, brief):
         work.update(requires=[quality.done("补充影响范围有变化，重新核对完整需求。"), context.ref[0]])
         return
     try:
-        records, ids = acceptance.prepare(brief, assessment["criteria"], d["answers"], retry=_can_retry(cycle, work))
+        if d.get("dialogue_contract") and d["answers"]:
+            records, ids = acceptance.bound_turns(brief, d["answers"], assessment["criteria"]), []
+        else:
+            records, ids = acceptance.prepare(brief, assessment["criteria"], d["answers"], retry=_can_retry(cycle, work))
     except InvalidResult as exc:
         quality.output(str(exc), "activity.failed")
         work["requires"] = [quality.ref[0], context.ref[0]]

@@ -50,7 +50,11 @@ def _mode(rule, steps):
 
 def _independent(d, identity, rule, steps):
     env = dict(instance=identity, mode=_mode(rule, steps))
-    if env["mode"] == "fresh" and d.get("dialogue_contract") and not d.get("answers"):
+    if any(step["action"] == "expect_topic" for step in steps):
+        if env["mode"] != "fresh":
+            raise Conflict("标题主题核验要求首次提问前为空标题。")
+        env["initial_title"] = ""
+    elif env["mode"] == "fresh" and d.get("dialogue_contract") and not d.get("answers"):
         from . import cycle_environment, delegate_dialogue
         if title := delegate_dialogue.initial_title(d["requirement"]):
             if not cycle_environment.placeholder(title):

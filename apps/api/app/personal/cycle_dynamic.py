@@ -8,7 +8,9 @@ from time import monotonic
 
 from . import cycle_files, cycle_intent, cycle_targets as targets, cycle_ui_runner as runner
 
-_TITLES = {"capture", "expect_title", "expect_changed", "expect_unchanged", "expect_length", "title_contains"}
+_TITLES = {"capture", "expect_title", "expect_changed", "expect_unchanged", "expect_length", "title_contains",
+           "expect_topic"}
+_AT_REPLY = {"expect_changed", "expect_topic"}
 ACTIONS = _TITLES | {"send", "expect_reply", "press", "drag", "upload", "download", "expect_download"}
 _TITLE = ('[data-testid="conversation-title"],[data-testid="chat-title"],[data-nasus-title],'
           '[data-conversation-title],[data-chat-title],#conversation-title,#chat-title,.conversation-title,.chat-title')
@@ -57,8 +59,8 @@ def _contains_title(step, case):
 
 @dataclass
 class State:
-    before: dict[str, str] = field(default_factory=dict)
-    reply: str = ""
+    before: dict[str, str] = field(default_factory=dict, repr=False)
+    reply: str = field(default="", repr=False)
     turns: int = 0
     download: tuple[str, int] | None = None
     status: str = ""
@@ -73,8 +75,14 @@ class State:
     agent_name: str = ""
     agent_button: object = field(default=None, repr=False)
     chat_started: bool = False
+    immediate_topic: bool = False
+    document: object = field(default=None, repr=False)
+    query: str = field(default="", repr=False)
+    title_at_reply: str | None = field(default=None, repr=False)
 
     def begin(self, step, steps, case):
+        if step.action == "open":
+            self.immediate_topic = any(s.action == "expect_topic" for s in steps)
         if self.source != step.source_step:
             self.source = step.source_step
             self.pending_files.clear()
@@ -100,12 +108,16 @@ class State:
                        "send": f"正在识别第 {self.turns + 1} 轮消息输入框与发送按钮。",
                        "download": "正在核对导出入口与下载来源。",
                        "capture": "正在核对场景前提与操作前状态。"}.get(step.action, "")
-        if self.chat_started and self.action in _TITLES and self.action != "capture":
+        if self.immediate_topic and self.action in _AT_REPLY:
+            self.status = "正在核对首次收到稳定回复时的会话标题。"
+        elif self.chat_started and self.action in _TITLES and self.action != "capture":
             self.status = "正在等待会话标题稳定并核对预期。"
 
     def wait_seconds(self):
         if self.action == "send":
             return runner.REPLY_SECONDS
+        if self.immediate_topic and self.action in _AT_REPLY:
+            return 0
         if self.chat_started and self.action in _TITLES - {"capture", "expect_unchanged"}:
             return runner.TITLE_SECONDS
         return runner.ASSERT_SECONDS
@@ -134,6 +146,12 @@ class State:
             raise runner._Unavailable("上传请求返回失败，无法确认本次上传。")
 
 
+async def _rendered_empty(locator):
+    return await locator.count() == 1 and await locator.evaluate("""el =>
+        el.matches('h1,h2,[role=heading],div,span') && !el.textContent.trim() &&
+        el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible'""")
+
+
 async def _title(page, name, capture):
     label = targets._name(name)
     match = page.get_by_label(label).or_(page.get_by_test_id(name)).or_(page.get_by_title(label))
@@ -142,11 +160,12 @@ async def _title(page, name, capture):
         return visible
     # An empty h1 collapses to zero height. Require a unique, explicitly
     # labelled, rendered placeholder rather than treating absence as empty.
-    if capture and await match.count() == 1 and await match.evaluate("""el =>
-        el.matches('h1,h2,[role=heading],div,span') && !el.textContent.trim() &&
-        el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible'"""):
+    if capture and await _rendered_empty(match):
         return match
-    semantic = page.locator(_TITLE).or_(page.get_by_label(_CHAT_TITLE)).filter(visible=True)
+    titles = page.locator(_TITLE).or_(page.get_by_label(_CHAT_TITLE))
+    if capture and await _rendered_empty(titles):
+        return titles
+    semantic = titles.filter(visible=True)
     if await semantic.count() or name.casefold() not in {"标题", "title", "页面标题"}:
         return semantic
     return page.locator("h1,[role=heading][aria-level='1'],#title,[data-testid=title]").filter(visible=True)
@@ -199,6 +218,9 @@ async def _candidate(page, action, name):
 async def resolve(page, action, name, state=None):
     if action in {"expect_reply", "expect_download"}:
         return None
+    if state and state.immediate_topic and action in _AT_REPLY:
+        # Never wait for a late title or sample a replacement as proof.
+        return None
     end = monotonic() + targets.RESOLVE_SECONDS
     while True:
         locator = await _candidate(page, action, name)
@@ -229,10 +251,39 @@ async def _value(locator):
     return text
 
 
+async def _same_document(state):
+    if not state.document or not await state.document.evaluate("doc => doc === document"):
+        raise runner._Unavailable("无法核对首问前后的同一页面，未刷新或重开会话。")
+
+
+async def _compare_snapshot(page, state, step):
+    from . import cycle_environment
+
+    await _same_document(state)
+    title = state.title_at_reply
+    if (title is None or step.selector not in {"会话标题", "对话标题"} or state.before.get(step.selector) != ""
+            or state.turns != 1 or not state.reply):
+        raise runner._Unavailable("缺少首次收到稳定回复时的会话标题证据。")
+    if (cycle_environment.placeholder(title) or _PLACEHOLDER.fullmatch(title.strip())
+            or _TITLE_LOADING.fullmatch(title.strip())):
+        raise runner._AssertionMismatch("首次收到稳定回复时，标题仍为空或占位内容，未立即更新。")
+    # Re-reading can invalidate a snapshot, but cannot replace it with a later success.
+    if await cycle_environment._title(page) != title:
+        raise runner._Unavailable("首次回复后的会话标题已变化或无法核对，不采用后来的标题。")
+    if step.action == "expect_changed":
+        return "首次收到稳定回复时，空标题已更新。"
+    from .dialogue_titles import topic_match
+    if not topic_match(state.query, title):
+        raise runner._Unavailable("本机无法确认标题与首次提问的主题一致，保留为未验证。")
+    return "首次回复时的标题与首次提问主题一致。"
+
+
 async def _compare(page, scope, step):
     from . import cycle_environment
     state = scope.dynamic
     name, action = step.selector, state.action
+    if state.immediate_topic and action in _AT_REPLY:
+        return await _compare_snapshot(page, state, step)
     before = state.before.get(name)
     if action in {"expect_changed", "expect_unchanged"} and before is None:
         raise runner._Unavailable("缺少本场景操作前的对照值。")
@@ -251,6 +302,10 @@ async def _compare(page, scope, step):
             await asyncio.sleep(0.1)
             continue
         if action == "capture":
+            if state.immediate_topic:
+                if name not in {"会话标题", "对话标题"} or current != "":
+                    raise runner._Unavailable("首次提问前未确认会话标题为空，未发送消息。")
+                state.document = await page.evaluate_handle("document")
             fresh = (scope.environment and scope.environment.mode == "fresh" and not state.turns
                      and _TITLE_LABEL.fullmatch(name) and cycle_environment.placeholder(current))
             if step.value == "empty":
@@ -283,13 +338,16 @@ async def _compare(page, scope, step):
         await asyncio.sleep(0.12)
 
 
-async def _latest(page):
+async def _latest(page, *, require_complete=False):
     # Generic live regions and the tail of a chat log can be a user's own
     # bubble, a transient notification or a typing indicator.
     replies = page.locator(_REPLIES).filter(visible=True)
     count = await replies.count()
     if not count or await replies.last.evaluate("""el => !!el.closest(
         '[data-role=user],[data-message-author-role=user],[data-message-role=user],.user-message,[data-author=user]')"""):
+        return 0, ""
+    if require_complete and await replies.last.evaluate("""(el, busy) =>
+        !!(el.closest(busy) || el.querySelector(busy))""", _BUSY):
         return 0, ""
     text = (await _value(replies.last)).strip()
     return count, "" if _PLACEHOLDER.fullmatch(text) else text
@@ -352,6 +410,12 @@ async def _verify_agent(page, scope):
 async def _send(page, control, scope, message):
     from . import cycle_environment
     state = scope.dynamic
+    if state.immediate_topic:
+        env = scope.environment
+        if (not env or env.mode != "fresh" or env.initial_title != "" or state.turns
+                or state.before.get("会话标题", state.before.get("对话标题")) != "" or "POST" not in scope.methods):
+            raise runner._Unavailable("未确认独立新会话、空标题基准及写入授权，未发送消息。")
+        await _same_document(state)
     state.reply = ""
     state.status = f"正在准备第 {state.turns + 1} 轮消息。"
     before = scope.write_count
@@ -393,6 +457,9 @@ async def _send(page, control, scope, message):
         raise runner._Unavailable("填写期间已出现写入请求，无法确定是否已提交，未重复发送。")
     if scope.environment:
         await cycle_environment.verify_before_send(page, scope)
+    if state.immediate_topic:
+        await _same_document(state)
+        state.query = message
     state.chat_started = True
     if button:
         await button.click()
@@ -404,13 +471,21 @@ async def _send(page, control, scope, message):
     seen, since = None, monotonic()
     while monotonic() < end:
         scope.check()
-        latest = await _latest(page)
-        busy = (scope.pending or await page.locator(_BUSY).filter(visible=True).count()
+        # The reply deadline is independent of pending title/background requests.
+        # The runner still settles all writes before accepting this step.
+        latest = await _latest(page, require_complete=state.immediate_topic)
+        busy = (not state.immediate_topic and (scope.pending or await page.locator(_BUSY).filter(visible=True).count())
                 or await page.get_by_role("button", name=_STOP).count())
         if latest != seen or busy:
             seen, since = latest, monotonic()
         elif (latest[0] >= prior[0] and latest != prior and latest[1] and latest[1] != message.strip()
               and monotonic() - since >= 0.7):
+            if state.immediate_topic:
+                state.title_at_reply = await cycle_environment._title(page)
+                await _same_document(state)
+                await cycle_environment.verify(page, scope)
+                if await _latest(page, require_complete=True) != latest:
+                    raise runner._Unavailable("采集标题时首轮回复已变化，无法确认同时更新。")
             state.reply = latest[1]
             return ("已核对 Agent 选中状态。" if state.agent_name else "") + f"第 {state.turns} 轮已收到新的稳定回复。"
         await asyncio.sleep(0.1)

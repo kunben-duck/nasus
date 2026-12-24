@@ -4,7 +4,7 @@ import { cycleRoles } from './nodeOutput'
 import { ClarificationPanel, DecisionHistory } from './ClarificationPanel'
 import {
   canRedesign, clarificationHistory, designChecks, designContinuation, diagnosticHistory, hasCoverageGap, position,
-  scenarioRows, sourceLines, stages,
+  preparationStop, responseUnknown, scenarioRows, sourceLines, stages,
   type Acceptance, type Delegation, type DesignCheck, type FieldDiagnostic,
 } from './delegation'
 import './delegation.css'
@@ -151,8 +151,8 @@ function StrategyRow({ row, lines, inspect, steps }: Inspector & {
   </section>
 }
 
-function Strategies({ data, lines, inspect, checks }: Inspector & {
-  data: Delegation; lines: number[]; checks?: Map<string, DesignCheck[]>
+function Strategies({ data, lines, inspect, checks, summarized }: Inspector & {
+  data: Delegation; lines: number[]; checks?: Map<string, DesignCheck[]>; summarized: boolean
 }) {
   const [issuesOnly, filter] = useState(false)
   const scenarios = data.scenarios ?? []
@@ -172,14 +172,15 @@ function Strategies({ data, lines, inspect, checks }: Inspector & {
   const canFilter = issues.length > 0 && issues.length < rows.length
   const renderRow = (row: typeof rows[number]) => <StrategyRow key={row.id} row={row} lines={lines} inspect={inspect}
     steps={row.scenario && checks?.get(row.scenario.rule)} />
-  return <details className="dgHistory" open={!!(retrying || restricted.length || failed)}>
+  return <details className="dgHistory" open={!summarized && !!(retrying || restricted.length || failed)}>
     <summary><span role="status">{scenarios.length ? <>场景依赖与执行策略 · 共 {scenarios.length} 项
       {!!isolated && ' · 已隔离 ' + isolated + ' 项'}
       {!!dependent && ' · 前置受限 ' + dependent + ' 项'}
       {!!failed && ' · 执行异常 ' + failed + ' 项'}</> : <>自主测试设计 · 已补全 {designed} 项</>}
       {!!pending && ' · 待核对 ' + pending + ' 项'}
       {!!retrying && ' · 自主纠错中 ' + retrying + ' 项'}
-      {!!unsupported && !scenarios.length && ' · 受限 ' + unsupported + ' 项'}</span></summary>
+      {!!unsupported && !scenarios.length && ' · 受限 ' + unsupported + ' 项'}
+      {summarized && ' · 查看全部原因与证据'}</span></summary>
     <div className="dgBody">
       {!!data.impacts?.length && <section className="dgImpacts" aria-label="受限根因及影响范围">
         <h3>受限根因及影响范围 · {data.impacts.length} 组</h3>
@@ -207,6 +208,11 @@ function Strategies({ data, lines, inspect, checks }: Inspector & {
   </details>
 }
 
+function canOfferGrant(cycle: Cycle) {
+  return cycle.can_grant_writes && !cycle.write_grant_pending && !cycle.prepare_sessions
+    && !cycle.signature && !cycle.stale_reason && !!cycle.entry_path && !!cycle.runs?.length
+}
+
 function WriteGrant({ cycle, send, disabled }: Controls) {
   const [confirmed, confirm] = useState(false)
   const [prepare, choose] = useState(true)
@@ -215,7 +221,7 @@ function WriteGrant({ cycle, send, disabled }: Controls) {
   </p>
   const run = cycle.runs?.at(-1)
   const d = cycle.delegation
-  if (!cycle.can_grant_writes || !run || !d || !cycle.entry_path || cycle.signature || cycle.stale_reason) return null
+  if (!canOfferGrant(cycle) || !run || !d) return null
   return <details className="dgHistory" open={cycle.status === 'blocked'}>
     <summary>{cycle.allow_writes ? '补充独立会话准备授权' : '补充写入授权'}</summary>
     <fieldset className="dgBody" disabled={disabled}>
@@ -241,7 +247,7 @@ function WriteGrant({ cycle, send, disabled }: Controls) {
   </details>
 }
 
-function PreparationDiagnostic({ report }: { report: PreparationReport }) {
+function PreparationDiagnostic({ report, summarized }: { report: PreparationReport; summarized: boolean }) {
   const [expanded, expand] = useState(false)
   function download() {
     const link = document.createElement('a')
@@ -259,7 +265,7 @@ function PreparationDiagnostic({ report }: { report: PreparationReport }) {
     </div>
     {report.current && <>
       <p role="status">本轮未执行用例，不能准出。直接受限 {report.direct} 项，连带影响 {report.dependent} 项。</p>
-      <p>{report.next_step}</p>
+      {!summarized && <p>{report.next_step}</p>}
     </>}
     <details onToggle={e => expand(e.currentTarget.open)}>
       <summary>查看诊断详情与处理建议</summary>
@@ -295,6 +301,7 @@ export function DelegateProgress({ cycle, inspect, ...controls }: Controls & Ins
   if (!data) return null
   const current = position(data.stage, cycle.status, cycle.login_resume)
   const needsInput = cycle.status === 'blocked' && data.stage !== 'execution'
+  const stop = preparationStop(cycle)
   const checks = designChecks(data, cycle.cases)
   const lines = data.acceptance?.length || data.deferred_criteria?.length ? sourceLines(data) : []
   const restored = data.acceptance?.filter(item => item.status === 'fallback').length
@@ -305,7 +312,8 @@ export function DelegateProgress({ cycle, inspect, ...controls }: Controls & Ins
           <span>{i < current ? <i aria-hidden="true">check</i> : i + 1}</span>{label}
         </li>)}
     </ol>
-    {cycle.preparation_report && <PreparationDiagnostic key={cycle.preparation_report.at} report={cycle.preparation_report} />}
+    {cycle.preparation_report && <PreparationDiagnostic key={cycle.preparation_report.at}
+      report={cycle.preparation_report} summarized={!!stop?.cause} />}
     <details className="dgAssessment">
       <summary>需求分析与测试设计 · v{data.design_revision} · {data.criteria.length + (data.deferred_criteria?.length ?? 0)} 项验收条件 · {data.risks.length} 项风险
         {!!restored && <> · {restored} 项采用原文</>}
@@ -345,7 +353,7 @@ export function DelegateProgress({ cycle, inspect, ...controls }: Controls & Ins
     </details>
     {!!data.field_diagnostics?.length && <FieldDiagnostics key={'fields-' + cycle.id} events={data.field_diagnostics}
       blocked={needsInput} inspect={inspect} />}
-    <Strategies key={cycle.id} data={data} lines={lines} inspect={inspect} checks={checks} />
+    <Strategies key={cycle.id} data={data} lines={lines} inspect={inspect} checks={checks} summarized={!!stop?.cause} />
     <DecisionHistory data={data} />
     {!!data.answers.length && <details className="dgHistory">
       <summary>已补充 {data.answers.length} 次 · 查看澄清记录</summary>
@@ -365,11 +373,51 @@ export function DelegateProgress({ cycle, inspect, ...controls }: Controls & Ins
     {!canRedesign(data) && !cycle.preparation_report?.current && <CoverageGaps data={data} lines={lines} />}
     <WriteGrant key={JSON.stringify([cycle.id, cycle.runs?.at(-1)?.id, data.design_id, data.design_revision,
       cycle.origin, cycle.entry_path, cycle.build, cycle.allow_writes])} cycle={cycle} {...controls} />
-    {needsInput && <Decision key={cycle.id + '/' + cycle.revision} cycle={cycle} lines={lines} {...controls} />}
+    {needsInput && <Decision key={cycle.id + '/' + cycle.revision} cycle={cycle} lines={lines}
+      stop={stop} inspect={inspect} {...controls} />}
   </section>
 }
 
-function Decision({ cycle, disabled, send, lines }: Controls & { lines: number[] }) {
+function briefIds(ids: string[]) {
+  return ids.length > 4 ? ids.slice(0, 4).join('、') + ' 等 ' + ids.length + ' 项' : ids.join('、')
+}
+
+type Stop = NonNullable<ReturnType<typeof preparationStop>>
+
+function BlockedReason({ cycle, cause, inspect }: Inspector & { cycle: Cycle; cause: Stop['cause'] }) {
+  const id = cause?.roots[0]
+  const strategy = cycle.delegation?.strategies?.find(item => item.id === id)
+  const activity = strategy?.activity_id
+  const prefix = id + ' · '
+  const reason = cause?.reason.startsWith(prefix) ? cause.reason.slice(prefix.length) : cause?.reason
+  const writes = !cycle.allow_writes && (cause?.code === 'write_denied' || /未授权.*写入/.test(reason ?? ''))
+  const sessions = !cycle.prepare_sessions && cause?.code === 'shared_target'
+    && (reason?.includes('会话') || cause.suggestion?.includes('独立会话'))
+  let advice = cause?.suggestion || cycle.preparation_report?.next_step || '请在上方查看该场景的原文与执行策略。'
+  if (writes || sessions) {
+    advice = canOfferGrant(cycle)
+      ? '如测试环境允许，请核对上方“' + (cycle.allow_writes ? '补充独立会话准备授权' : '补充写入授权') + '”并确认继续。普通重试不会增加权限。'
+      : '请核对本轮目标与授权范围。普通重试不会增加权限。'
+  } else if (cause?.code === 'expected_evidence') {
+    advice = '请对照验收原文核对用例预期。原文明确时可直接重试。若需修订需求，请保存新版本后重新发起。'
+  }
+  return <>
+    {cause && <>
+      <p role="status" className="dgIssue">{briefIds(cause.roots)} · {reason}</p>
+      <div className="cyLine">
+        {cause.code && <small>诊断代码 <code>{cause.code}</code></small>}
+        {!!cause.affected.length && <small>连带影响 {briefIds(cause.affected)}</small>}
+        {!!strategy?.attempts && <small>{id} 已尝试 {strategy.attempts} 次</small>}
+        {activity && inspect && <button type="button" className="cyLink" aria-haspopup="dialog"
+          onClick={() => inspect(activity)}>查看 {id} 策略节点输出</button>}
+      </div>
+    </>}
+    <p>同源写入{cycle.allow_writes ? '已授权' : '未授权'} · 独立会话准备{cycle.prepare_sessions ? '已授权' : '未授权'}</p>
+    {cause && <p>{advice}</p>}
+  </>
+}
+
+function Decision({ cycle, disabled, send, lines, stop, inspect }: Controls & Inspector & { lines: number[]; stop?: Stop }) {
   const [answer, reply] = useState('')
   const data = cycle.delegation!
   const clarify = data.questions.length > 0
@@ -379,7 +427,7 @@ function Decision({ cycle, disabled, send, lines }: Controls & { lines: number[]
   // Preserve the exact question history, without asking twice beside the same evidence.
   const questions = data.questions.filter(question => !pending?.some(item => question === item.reason
     || question === item.id + ' ' + verdicts[item.status] + ' · ' + item.reason))
-  const unknown = data.response_unknown ?? /模型响应未知|结果未知/.test(data.issue)
+  const unknown = responseUnknown(data)
   const note = answer.trim()
   if (data.requires_new_cycle) return <section className="dgNeed">
     <h3>需要重新核对测试范围</h3>
@@ -403,14 +451,16 @@ function Decision({ cycle, disabled, send, lines }: Controls & { lines: number[]
         </details>
       }} />
   }
-  const limited = !clarify && !canContinue && !unknown && hasCoverageGap(data)
-    && !data.scenarios?.some(row => row.status === 'ready')
   const recheck = canContinue && data.can_recheck
+  const showIssue = data.issue && !data.questions.includes(data.issue)
+    && !(stop?.cause && (data.issue.includes('当前没有可独立执行的场景') || data.issue === stop.cause.reason))
   return <fieldset className="dgNeed" disabled={disabled}>
-    <h3>{limited ? '当前没有可独立执行的场景' : recheck ? '复核已有澄清记录'
+    <h3>{stop?.cause?.code === 'expected_evidence' ? '测试设计受限 · 用例预期未匹配验收原文'
+      : stop ? '当前没有可独立执行的场景' : recheck ? '复核已有澄清记录'
       : canContinue ? '可以按已有信息继续' : clarify ? `第 ${data.answers.length + 1} 轮澄清 · ${data.questions.length} 项待核对`
       : '测试准备受阻，等待手动重试'}</h3>
-    {data.issue && !data.questions.includes(data.issue) && <p className="dgIssue" role="status">{data.issue}</p>}
+    {showIssue && <p className="dgIssue" role="status">{data.issue}</p>}
+    {stop && <BlockedReason cycle={cycle} cause={stop.cause} inspect={inspect} />}
     {clarify && !canContinue && !!pending?.length && <section className="dgDisputes" aria-label="待核对的验收条件和原文证据">
       {pending.map(item => <Condition key={item.id} item={item} lines={lines} expanded />)}
     </section>}
@@ -423,10 +473,10 @@ function Decision({ cycle, disabled, send, lines }: Controls & { lines: number[]
         placeholder="只需补充影响执行或判断结果的关键规则、数据或预期" onChange={e => reply(e.target.value)} /></label>
       <p>如提交补充，nasus 会重新评估需求，可能将内容发送给已选模型。</p>
     </>}
-    {continuation?.action === 'retry' && <p>{unknown
-      ? '重试可能重复计费，请先核对上次调用记录。' : limited
-      ? '请先核对上方各场景的受限原因。普通重试会重新评估需求，沿用原授权。' : '请核对错误后再重试，nasus 会从未完成的节点继续。'}</p>}
-    <p>{!canContinue && '校验通过后将按原授权自动执行。'}模型调用可能计费。{cycle.allow_writes && '本次任务允许写入或删除数据。'}</p>
+    {continuation?.action === 'retry' && !stop && <p>{unknown
+      ? '重试可能重复计费，请先核对上次调用记录。' : '请核对错误后再重试，nasus 会从未完成的节点继续。'}</p>}
+    <p>{stop && '重试会重新评估需求，'}{!canContinue && '校验通过后将按原授权自动执行。'}模型调用可能计费。
+      {cycle.allow_writes && '本次任务允许写入或删除数据。'}</p>
     <div className="cyLine">
       {continuation && <button type="button" className="primary" disabled={!!note}
         onClick={() => void send(continuation)}>{recheck ? '复核已有回答' : canContinue ? '按已有信息继续' : '授权重试测试准备'}</button>}

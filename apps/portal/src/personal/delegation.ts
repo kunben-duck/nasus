@@ -189,6 +189,31 @@ export function designContinuation({ status, delegation }: Pick<Cycle, 'status' 
   if (!delegation.questions.length) return { action: 'retry' }
 }
 
+export function responseUnknown(data: Delegation) {
+  return data.response_unknown ?? /模型响应未知|结果未知/.test(data.issue)
+}
+
+// A coverage gap alone does not mean all scenarios are blocked. In particular,
+// keep the original error visible when preparation stopped for a different reason.
+export function preparationStop(cycle: Cycle) {
+  const data = cycle.delegation
+  if (!data || designContinuation(cycle)?.action !== 'retry' || responseUnknown(data)
+      || (!cycle.preparation_report?.current && !hasCoverageGap(data))) return
+  const scenes = data.scenarios ?? []
+  if (scenes.some(s => s.status === 'ready')) return
+  const impact = data.impacts?.find(item => item.roots.length && item.reason)
+  if (impact) return { cause: impact }
+  // Older cycles may have only individual records. Do not invent a root
+  // from the first dependent item, or infer links from similar descriptions.
+  const direct = scenes.find(s => s.status === 'blocked' && s.reason)
+    ?? (!scenes.length && data.strategies?.find(s => s.status === 'unsupported' && s.reason))
+  if (direct) return { cause: {
+    roots: [direct.id], reason: direct.reason, suggestion: direct.suggestion, code: direct.code,
+    affected: scenes.filter(s => s.status === 'dependent' && s.depends_on.includes(direct.id)).map(s => s.id),
+  } }
+  if (cycle.preparation_report?.current || scenes.length) return { cause: undefined }
+}
+
 export function preparationStatus({ status, delegation }: Pick<Cycle, 'status' | 'delegation'>) {
   if (!delegation) return
   if (delegation.stage === 'execution') {
