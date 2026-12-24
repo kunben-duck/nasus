@@ -342,6 +342,7 @@ async function verifyIsolation(api, url, savedPath) {
 
 async function verifyDynamic(api, url, savedPath) {
   let path = savedPath
+  let previous
   if (!path) {
     const project = '会话标题与文件'
     const { id } = await api('projects', { name: project })
@@ -355,6 +356,19 @@ async function verifyDynamic(api, url, savedPath) {
     const cycle = await api(base + '/delegate', { design_id: designId, design_revision: design.revision,
       url: new URL('/dialogue', url).href, authorized: true, browser_authorized: true, allow_writes: true })
     path = base + '/' + cycle.id
+  } else {
+    const reopened = await api(path)
+    assert.equal(reopened.status, 'awaiting_signoff')
+    assert.equal(reopened.runs.length, 1)
+    assert.deepEqual(operations, [], 'Reopening a reviewed task must not replay writes')
+    previous = reopened.runs[0]
+    assert.ok(previous.report.eligible && !reopened.signature)
+    await api(path + '/actions', { revision: reopened.revision, action: 'return',
+      note: '验证已确认的动态用例', report_id: previous.report.id })
+    const returned = await api(path)
+    assert.equal(returned.status, 'returned')
+    await api(path + '/actions', { revision: returned.revision, action: 'supplement',
+      note: '仅在本机测试页重新验证同一批写入与导出', browser_authorized: true })
   }
   let detail
   for (let n = 0; n < 260; n++) {
@@ -367,14 +381,25 @@ async function verifyDynamic(api, url, savedPath) {
   assert.deepEqual(detail.delegation.questions, [])
   assert.ok(run.report.eligible && !detail.signature)
   assert.deepEqual(run.report.coverage.map(c => c.status), ['passed', 'passed', 'passed'])
-  assert.deepEqual(operations.splice(0), savedPath ? [] : ['xlsx', '你好', '查一下四季度回款计划', '按月列出', 'export'])
-  const events = await api('cycles/' + detail.id + '/output?limit=500')
-  assert.ok(events.some(e => e.kind === 'progress' && e.text.includes('合成测试文件')))
+  assert.deepEqual(operations.splice(0), ['xlsx', '你好', '查一下四季度回款计划', '按月列出', 'export'])
+  if (previous) {
+    assert.equal(detail.runs.length, 2)
+    assert.notEqual(run.report.id, previous.report.id)
+    assert.deepEqual(run.case_ids, previous.case_ids)
+  }
+  const events = []
+  for (;;) {
+    const batch = await api('cycles/' + detail.id + '/output?limit=500&after=' + (events.at(-1)?.seq ?? 0))
+    events.push(...batch)
+    if (batch.length < 500) break
+    assert.ok(batch.at(-1).seq > batch[0].seq)
+  }
+  if (!previous) assert.ok(events.some(e => e.kind === 'progress' && e.text.includes('合成测试文件')))
   for (const scene of detail.delegation.scenarios) {
     assert.equal(scene.execution_status, 'passed')
     assert.ok(events.some(e => e.kind === 'execution.step' && e.activity_id === scene.activity_id))
   }
-  console.log('Passed', process.platform, savedPath ? 'packaged reopen' : 'source',
+  console.log('Passed', process.platform, savedPath ? mode + ' authorized retest' : 'source',
     'P16 generated XLSX upload, unchanged baseline, three replies, title and download evidence')
   return path
 }
@@ -519,7 +544,10 @@ try {
       result.strategyPath = await verifyStrategy(api, url)
       result.isolationPath = await verifyIsolation(api, url)
       result.dynamicPath = await verifyDynamic(api, url)
-      if (!handoff) await sign(api, result.path, result.detail)
+      if (!handoff) {
+        await verifyDynamic(api, url, result.dynamicPath)
+        await sign(api, result.path, result.detail)
+      }
       return result
     })
     if (handoff) await launch(isolated, false, async api => {

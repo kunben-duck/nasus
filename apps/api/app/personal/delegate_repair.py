@@ -153,7 +153,7 @@ def _literal_row(context, title, rule, draft_content):
 
 def plan_independent(d, work, drafts):
     from . import delegate_dependencies
-    if delegate_dependencies.has_writes(d):
+    if d.get("deferred_criteria") and delegate_dependencies.has_writes(d):
         # Review the exact recovered scope. Do not substitute other historical actions.
         _prepared(d, work, drafts, [])
         return
