@@ -78,13 +78,19 @@ async def _active(page, *, strict=False):
     if len(markers) > 1:
         raise runner._Unavailable("页面存在多个活动会话标记，未选择其中任意一项。")
     marker = next(iter(markers), "")
-    if not marker:
-        # Some clients use a canonical /chat/<id> route instead of a DOM marker.
-        marker = await page.evaluate(r"""() => {
+    reserved = {"new", "draft", "null", "undefined"}
+    if marker.lower() in reserved:
+        marker = ""
+    if strict or not marker:
+        route = await page.evaluate(r"""() => {
             const path = /^#!?\//.test(location.hash) ? location.hash.split('?')[0] : location.pathname;
             return path.match(/\/(?:chats?|conversations?|c)\/([A-Za-z0-9_-]{1,128})\/?$/i)?.[1] || '';
         }""")
-    if not marker or marker.lower() in {"new", "draft", "null", "undefined"}:
+        if route and route.lower() not in reserved:
+            if marker and marker != route:
+                raise runner._Unavailable("会话标识与当前页面路由冲突，已停止操作，未重复发送。")
+            marker = route
+    if not marker:
         return ""
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", marker):
         if strict:
@@ -112,7 +118,7 @@ async def verify(page, scope):
         await _check_page(page, scope)
         if env.first_turn:
             return await env.first_turn.verify(page, scope)
-        if not env.marker or await _active(page) != env.marker:
+        if not env.marker or await _active(page, strict=bool(getattr(scope, "navigator", None))) != env.marker:
             raise runner._Unavailable(_CHANGED)
 
 
@@ -122,6 +128,8 @@ async def verify_before_send(page, scope):
         baseline = env.initial_title
         if baseline is None:
             baseline = state.before.get("会话标题", state.before.get("对话标题"))
+        if state.absent_titles and await _title(page) is not None:
+            raise runner._Unavailable("记录首问前状态后标题提前出现，未将其当作首问生成的标题。")
         if baseline is not None and await _title(page) != baseline:
             raise runner._Unavailable("首问前的会话标题与约定的初始标题不符，未发送消息。")
         if await page.locator(_SURFACE_MESSAGES).filter(visible=True).count():
@@ -142,7 +150,10 @@ async def _click(page, scope, handle):
     await cycle_targets.click(handle, writes=scope.allow_writes)
 
 
-def _first_question(steps):
+_MENU = re.compile(r"^(?:更多|其他|工具|会话|对话|助手|功能|Agent)?菜单$", re.I)
+
+
+def _first_question(steps, *, menus=False):
     """Only a first send and its explicit Agent selection can use an unbound page."""
     if (not steps or steps[0].action != "open" or sum(step.action == "send" for step in steps) != 1
             or any(s.action == "upload" for s in steps)):
@@ -153,6 +164,9 @@ def _first_question(steps):
             return (not clicks or clicks == ["知识问答"] or
                     len(clicks) == 2 and bool(cycle_chat_controls.AGENT.fullmatch(clicks[0])) and bool(clicks[1]))
         if step.action == "click":
+            # Menu expansion is constrained again against the live element before activation.
+            if menus and not clicks and _MENU.fullmatch(step.selector):
+                continue
             clicks.append(step.selector)
         elif step.action != "capture" or step.selector not in {"会话标题", "对话标题"}:
             return False
@@ -181,7 +195,8 @@ class Environment:
         # Only a fresh dialogue may enter a provisional state. Uploads and
         # dependencies require a business ID before touching the page.
         self.first_turn = None
-        self.can_defer = self.mode == "fresh" and _first_question(steps)
+        self.absent_on_entry = False
+        self.can_defer = self.mode == "fresh" and _first_question(steps, menus=bool(case.get("_navigator")))
 
     def bind(self, scope, marker):
         self.instances.bind(scope.url, self.instance, marker, submitted=self.first_turn is not None)
@@ -199,13 +214,12 @@ class Environment:
             return await probe.pin(page, scope)
 
         if scope.navigator:
-            handle = await scope.navigator.pick(page, scope, "new", probe=probe)
-            if handle is None:
-                return
-            strategy = ""
-        else:
-            handle, strategy = await cycle_entry.discover(
-                page, scope, self.emit, experience, blank=blank if probe else None)
+            # The controller owns the complete goal, including confirmation after
+            # the click. Never drop into the legacy polling path mid-decision.
+            await scope.navigator.prepare_session(page, scope, self, probe)
+            return
+        handle, strategy = await cycle_entry.discover(
+            page, scope, self.emit, experience, blank=blank if probe else None)
         if handle is None:
             experience.remember("new", strategy)
             return
@@ -217,18 +231,7 @@ class Environment:
             probe.prior.update(prior)
             probe.transition = bool(previous)
         self.emit("仅点击一次新建会话，核对新实例、消息区和标题。")
-        if scope.navigator:
-            from .cycle_ui_transition import Transition
-            recovery = await Transition.start(page, scope, probe)
-            try:
-                await scope.navigator.activate_new(page, scope, handle)
-                if recovery and await recovery.recover(page, scope):
-                    return
-            finally:
-                if recovery:
-                    await recovery.document.dispose()
-        else:
-            await cycle_entry.activate(page, scope, handle)
+        await cycle_entry.activate(page, scope, handle)
         end = monotonic() + runner.ASSERT_SECONDS
         seen, since, title = "", monotonic(), None
         while monotonic() < end:
@@ -253,7 +256,9 @@ class Environment:
             await asyncio.sleep(0.1)
         if self.initial_title is not None and title != self.initial_title:
             raise runner._Unavailable("新会话标题与约定的初始标题不符，未发送消息。")
-        raise runner._Unavailable("未确认独立的新会话，请核对活动会话标记或会话路由，未重复点击。")
+        reason = ("页面仍显示原有或历史会话标识" if marker and marker in prior else
+                  "未确认新的稳定会话标识和空白状态")
+        raise runner._Unavailable(f"{reason}，未重复点击。本周期未授权模型驱动 UI 执行，普通重试沿用原授权。")
 
     async def _resume(self, page, scope):
         self.marker = self.instances.lookup(scope.url, self.instance)

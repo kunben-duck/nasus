@@ -164,7 +164,7 @@ class UnmarkedHome(unittest.TestCase):
                 self.assertEqual(json.loads(parts[0]["text"])["goal"], "verify_new")
                 images.append(base64.b64decode(parts[1]["image_url"]["url"].split(",")[1]))
                 if reject:
-                    raise provider.ModelError("模型请求失败（HTTP 415），仅支持文本。")
+                    raise provider.ImageInputRejected()
                 body = dict(body, messages=[body["messages"][0], dict(role="user", content=parts[0]["text"])])
             return previous(url, key, body, on_delta)
 

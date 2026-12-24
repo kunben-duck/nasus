@@ -1,4 +1,4 @@
-"""P26 UI decisions and P30 image diagrams require distinct, cycle-scoped consent."""
+"""UI decisions, diagrams and cropped screenshots require distinct, cycle-scoped consent."""
 import unittest
 
 from pydantic import ValidationError
@@ -23,6 +23,7 @@ class UiAgentConsentTests(unittest.TestCase):
         self.assertEqual(browser_scope.authorized(cycle), [])
         for change in (dict(ui_agent=False), dict(ui_agent=1), dict(_controller="other"),
                        dict(ui_vision=not cycle.get("ui_vision")), dict(ui_vision=1),
+                       dict(ui_screenshot=not cycle.get("ui_screenshot")), dict(ui_screenshot=1),
                        dict(origin="https://other.example.org"), dict(allow_writes=True),
                        dict(entry_path="/other"), dict(browser_authorized=False), dict(id=new_id()),
                        dict(model_planning=True), dict(auto_regress=True)):
@@ -101,14 +102,51 @@ class UiAgentConsentTests(unittest.TestCase):
         f.start(ui_agent=True)
         self.assertNotIn("ui_vision", f.read())
 
+    def test_screenshots_need_separate_consent_and_cannot_be_added_on_retry(self):
+        f = self.fixture(test_delegate_flow.DelegationTests)
+        for fields in (dict(ui_screenshot=True), dict(ui_agent=True, ui_screenshot=True),
+                       dict(ui_controller_id="a", ui_screenshot=True),
+                       dict(ui_agent=True, ui_controller_id="a", ui_screenshot="true"),
+                       dict(ui_agent=True, ui_controller_id="a", ui_vision=True, ui_screenshot=True)):
+            with self.subTest(fields=fields), self.assertRaises(ValidationError):
+                f.start(**fields)
+        for action in ("retry", "supplement", "regress", "grant_writes"):
+            with self.assertRaises(ValidationError):
+                store.Action(action=action, revision=1, ui_screenshot=True)
+        for diagram in (False, True):
+            key = new_id()
+            original = dict(ui_agent=True, ui_controller_id="a", ui_vision=diagram)
+            self.assertEqual(f.start(key, **original), f.start(key, ui_screenshot=False, **original))
+            with self.assertRaises(Conflict):
+                f.start(key, ui_agent=True, ui_controller_id="a", ui_screenshot=True)
+            with f.ws.transaction() as db:
+                old = store.get(db, f.pid, f.id)
+                self.assertNotIn("ui_screenshot", old["_authorization"])
+                with self.assertRaises(Conflict):
+                    browser_scope.authorized(old | dict(ui_vision=False, ui_screenshot=True))
+
+        f.start(ui_agent=True, ui_controller_id="a", ui_screenshot=True, remember=True)
+        self.assertTrue(f.read()["ui_screenshot"])
+        self.assertNotIn("ui_vision", f.read())
+        with f.ws.transaction() as db:
+            cycle = store.get(db, f.pid, f.id)
+            self.assertTrue(cycle["_authorization"]["ui_screenshot"])
+            self.assertNotIn("ui_screenshot", delegate_store.defaults(db, f.pid))
+            self.assertFalse(store.stale(db, cycle))
+            self.check_scope(cycle, "a")
+            with self.assertRaises(Conflict):
+                browser_scope.authorized(cycle | dict(ui_screenshot=False, ui_vision=True))
+        f.start(ui_agent=True)
+        self.assertNotIn("ui_screenshot", f.read())
+
     def test_controller_change_between_selection_and_submit_does_not_redirect_authority(self):
         f = self.fixture(test_cycle_batches.BatchTests)
         with f.ws.transaction(write=True) as db:
             db.execute("UPDATE agent_settings SET controller='g'")
-        for images in (False, True):
+        for images in ({}, dict(ui_vision=True), dict(ui_screenshot=True)):
             for submit in (f.f.start, f.start):
                 with self.subTest(images=images, submit=submit), self.assertRaisesRegex(Conflict, "主控模型已变更"):
-                    submit(ui_agent=True, ui_vision=images, ui_controller_id="a")
+                    submit(ui_agent=True, ui_controller_id="a", **images)
         with f.ws.transaction() as db:
             for table in ("test_cycles", "cycle_batches", "cycle_receipts"):
                 self.assertFalse(db.execute(f"SELECT * FROM {table}").fetchall())
@@ -122,13 +160,14 @@ class UiAgentConsentTests(unittest.TestCase):
         f = self.fixture(test_cycle_batches.BatchTests)
         with self.assertRaises(ValidationError):
             f.command(ui_vision=True)
-        children = f.start(ui_agent=True, ui_vision=True, ui_controller_id="a")
-        self.assertTrue(f.detail()["ui_vision"])
-        self.assertIn("已授权发送脱敏示意图", f.detail()["markdown"])
-        for item in children:
-            cycle = f.child(item)
-            self.check_scope(cycle, "a")
-            self.assertTrue(cycle["_authorization"]["ui_vision"])
+        for permission, label in (("ui_vision", "已授权发送脱敏示意图"), ("ui_screenshot", "核验新会话时发送裁剪截图")):
+            children = f.start(ui_agent=True, ui_controller_id="a", **{permission: True})
+            self.assertTrue(f.detail()[permission])
+            self.assertIn(label, f.detail()["markdown"])
+            for item in children:
+                cycle = f.child(item)
+                self.check_scope(cycle, "a")
+                self.assertTrue(cycle["_authorization"][permission])
 
     def test_chat_requires_explicit_permission_at_launch(self):
         chat = self.fixture(test_chat_cycle.ChatCycleTests)
@@ -138,6 +177,16 @@ class UiAgentConsentTests(unittest.TestCase):
         with chat.f.ws.transaction() as db:
             cycle = store.get(db, chat.f.pid, identifier)
             self.assertTrue(cycle["ui_vision"])
+            self.check_scope(cycle, "a")
+
+    def test_chat_only_sends_screenshots_after_explicit_launch_grant(self):
+        chat = self.fixture(test_chat_cycle.ChatCycleTests)
+        self.assertNotIn("ui_screenshot", chat.original()["test_proposal"])
+        identifier = chat.launch(ui_agent=True, ui_screenshot=True, ui_controller_id="a")
+        with chat.f.ws.transaction() as db:
+            cycle = store.get(db, chat.f.pid, identifier)
+            self.assertTrue(cycle["_authorization"]["ui_screenshot"])
+            self.assertNotIn("ui_vision", cycle)
             self.check_scope(cycle, "a")
 
     def test_batch_binds_each_child_individually(self):
@@ -170,14 +219,17 @@ class UiAgentConsentTests(unittest.TestCase):
             self.assertNotIn("ui_vision", cycle["_ui_authorization"])
             with self.assertRaises(ValidationError):
                 store.AutoStart.model_validate(command.model_dump() | dict(ui_vision=True, ui_agent=False))
-            for vision in (False, True):
-                mismatch = store.AutoStart.model_validate(command.model_dump() | dict(ui_vision=vision, ui_controller_id="a"))
+            for mode in ({}, dict(ui_vision=True), dict(ui_screenshot=True)):
+                mismatch = store.AutoStart.model_validate(command.model_dump() | mode | dict(ui_controller_id="a"))
                 with self.assertRaisesRegex(Conflict, "主控模型已变更"):
                     store.new(db, f.project, mismatch)
-            pinned = store.AutoStart.model_validate(command.model_dump() | dict(ui_vision=True, ui_controller_id="m"))
-            images = store.new(db, f.project, pinned)
-            self.assertTrue(images["_ui_authorization"]["ui_vision"])
-            self.check_scope(images, "m")
+            for mode in ("ui_vision", "ui_screenshot"):
+                pinned = store.AutoStart.model_validate(command.model_dump() | {mode: True, "ui_controller_id": "m"})
+                images = store.new(db, f.project, pinned)
+                self.assertTrue(images["_ui_authorization"][mode])
+                self.check_scope(images, "m")
+                store.queue(images, "retry", images["build"], "重试")
+                self.check_scope(images, "m")
         self.check_scope(cycle, "m")
         store.queue(cycle, "retry", cycle["build"], "重试")
         self.check_scope(cycle, "m")

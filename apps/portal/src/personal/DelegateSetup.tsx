@@ -157,9 +157,9 @@ function DelegateForm({ projectId, project, initialId, batch, chat, reconcile, d
       </>}
       {!off.has('ui-automation') && <p className="cyHint">上传和发送消息需要写入授权。nasus 会按需求中的文件名生成测试文件，不读取你的本地文件。下载时会核对文件名和大小。</p>}
       {!off.has('ui-automation') && <UiAgentOption checked={data.ui_agent === true} model={controller?.name}
-        vision={data.ui_vision === true} disabled={catalog.loading || !authenticated}
-        onChange={(agent, vision) => {
-          set({ ...data, ...uiConsent(controller?.id, agent, vision) })
+        vision={data.ui_vision === true} screenshot={data.ui_screenshot === true}
+        disabled={catalog.loading || !authenticated} onChange={(agent, vision, screenshot) => {
+          set({ ...data, ...uiConsent(controller?.id, agent, vision, screenshot) })
           warn('')
         }} />}
       <label className="csCheck"><input type="checkbox" checked={target.auto_bug}
@@ -178,7 +178,7 @@ function DelegateForm({ projectId, project, initialId, batch, chat, reconcile, d
       </details>
       <label className="csCheck"><input type="checkbox" checked={remember}
         onChange={e => set({ ...data, remember: e.target.checked })} />
-        保存为项目默认设置，下次预填环境与测试选项，写入、模型驱动 UI 执行和示意图发送权限需重新选择</label>
+        保存为项目默认设置，下次预填环境与测试选项，写入、模型驱动 UI 执行和图像发送权限需重新选择</label>
       {!off.has('ui-automation') && <p className="cyHint">{remember
         ? '通过验证后，记住本项目在该环境定位对话控件的方法。下次会重新核对页面，定位经验不含对话内容和会话标识。'
         : '本次任务不读取或更新项目的控件定位经验。'}</p>}
@@ -223,6 +223,7 @@ function DelegateForm({ projectId, project, initialId, batch, chat, reconcile, d
           : '未开启自动回归。可在更多设置中配置构建检查路径，也可在修复后手动发起回归。'}</p>
         {(target.parallel_review || model_planning || data.ui_agent) && <p>已开启额外模型调用
           {data.ui_agent && ' · 模型驱动 UI 执行'}{data.ui_vision && ' · 允许发送脱敏示意图'}
+          {data.ui_screenshot && ' · 允许发送裁剪截图'}
           {target.parallel_review && ' · 失败归因和回归覆盖'}{model_planning && ' · 辅助设计决策、浏览器用例理解和只读用例排序'}</p>}
       </div>
       {error && <p className="csWarn" role="alert">{error}</p>}

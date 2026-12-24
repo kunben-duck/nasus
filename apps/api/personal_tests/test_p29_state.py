@@ -2,7 +2,11 @@
 from base64 import b64decode
 from dataclasses import replace
 import json
+import socket
 import unittest
+from unittest.mock import patch
+
+import httpx
 
 from apps.api.app.personal import (cycle_ui_agent as agent, cycle_ui_decision as ui,
                                    cycle_ui_transition as transition, provider)
@@ -59,16 +63,52 @@ class StateDecision(unittest.TestCase):
                 self.ask("wait", diagram=diagram)
         self.http.assert_not_called()
 
-    def test_only_known_http_rejection_of_an_image_permits_local_recovery(self):
-        for status, unknown, png, downgrade in ((400, False, self.png, True), (415, False, self.png, True),
-                                                (422, False, self.png, True), (400, True, self.png, False),
-                                                (429, False, self.png, False), (400, False, None, False)):
+    def test_only_explicit_rejection_of_an_image_permits_local_recovery(self):
+        self.http.side_effect = provider.post_chat
+        self.enterContext(patch.object(socket, "getaddrinfo", return_value=[
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.1.2.3", 443))]))
+        send = self.enterContext(patch.object(httpx.HTTPTransport, "handle_request"))
+        rejected = {"error": {"code": "unsupported_image_input", "message": "private"}}
+        param = {"error": {"code": "unsupported_value", "param": "messages[1].content[1].image_url"}}
+        for response, media, downgrade, unknown in (
+            (httpx.Response(400, json=rejected), "diagram", True, False),
+            (httpx.Response(422, json=param), "screenshot", True, False),
+            (httpx.Response(415), "screenshot", True, False),
+            (httpx.Response(415), None, False, False),
+            (httpx.Response(400, json=rejected), None, False, False),
+            (httpx.Response(422, json=param), None, False, False),
+            (httpx.Response(400, text="unsupported_image_input"), "screenshot", False, False),
+            (httpx.Response(422, text='{"error":{"code":"private","code":"unsupported_image"}}'),
+             "diagram", False, False),
+            (httpx.Response(422, json={"error": {"message": "private image unsupported"}}), "diagram", False, False),
+            (httpx.Response(400, json={"error": {"code": "unsupported_parameter", "param": "response_format"}}),
+             "screenshot", False, False),
+            (httpx.Response(422, json=rejected | {"usage": {"total_tokens": 7}}), "diagram", False, False),
+            (httpx.Response(400, json=rejected | {"choices": []}), "screenshot", False, False),
+            (httpx.Response(400, json=rejected | {"extra": "private" * 1300}), "diagram", False, False),
+            (httpx.Response(429, json=rejected), "diagram", False, False),
+            (httpx.ReadTimeout("private"), "screenshot", False, True),
+        ):
+            with self.subTest(response=response, media=media):
+                send.reset_mock()
+                send.side_effect = [response]
+                with self.assertRaises(provider.ModelError) as exc:
+                    self.ask("wait", **({media: self.png} if media else {}))
+                self.assertEqual(isinstance(exc.exception, ui.ImageRejected), downgrade)
+                self.assertEqual(exc.exception.unknown, unknown)
+                self.assertNotIn("private", str(exc.exception))
+                send.assert_called_once()
+
+    def test_status_text_or_a_text_only_call_cannot_switch_modes(self):
+        for error, image in ((provider.ModelError("模型请求失败（HTTP 400），private"), self.png),
+                             (provider.ModelError("模型请求失败（HTTP 415），private", unknown=True), self.png),
+                             (provider.ImageInputRejected(), None)):
             self.http.reset_mock()
-            self.http.side_effect = provider.ModelError(f"模型请求失败（HTTP {status}），private", unknown=unknown)
+            self.http.side_effect = error
             with self.assertRaises(provider.ModelError) as exc:
-                self.ask("wait", diagram=png)
-            self.assertEqual(isinstance(exc.exception, ui.ImageRejected), downgrade)
-            self.assertEqual(exc.exception.unknown, unknown)
+                self.ask("wait", diagram=image)
+            self.assertNotIsInstance(exc.exception, ui.ImageRejected)
+            self.assertEqual(exc.exception.unknown, error.unknown)
             self.assertNotIn("private", str(exc.exception))
             self.http.assert_called_once()
 

@@ -73,6 +73,7 @@ export function AutoCycleSetup(props: Props) {
   const [consent, permit] = useState<UiConsent>(noUiConsent)
   const agent = (cycle ?? consent).ui_agent === true
   const vision = (cycle ?? consent).ui_vision === true
+  const screenshot = (cycle ?? consent).ui_screenshot === true
   const [planning, plan] = useState(cycle?.model_planning ?? false)
   const [note, explain] = useState('')
   const [error, warn] = useState('')
@@ -175,9 +176,9 @@ export function AutoCycleSetup(props: Props) {
           onChange={e => set({ ...target, auto_bug: e.target.checked })} />断言失败时自动创建本地缺陷单</label>
         <label className="csCheck"><input type="checkbox" checked={writes} disabled={!authenticated} onChange={e => allow(e.target.checked)} />
           允许 Agent 在当前测试环境执行写入或删除操作</label>
-        <UiAgentOption checked={agent} vision={vision} model={props.controller?.name} disabled={!authenticated}
-          onChange={(next, images) => {
-            permit(uiConsent(props.controller?.id, next, images))
+        <UiAgentOption checked={agent} vision={vision} screenshot={screenshot} model={props.controller?.name}
+          disabled={!authenticated} onChange={(next, diagram, crop) => {
+            permit(uiConsent(props.controller?.id, next, diagram, crop))
             warn('')
           }} />
         <details>
@@ -194,7 +195,8 @@ export function AutoCycleSetup(props: Props) {
         {writes ? <p className="csWarn">已允许写入或删除测试数据。{(cycle ?? target).auto_regress && '自动回归时可能再次写入。'}</p>
           : <p>Agent 仅执行只读操作。无法确定结果的用例会标为未验证。</p>}
         {(cycle ?? target).auto_regress && <p>将轮询构建版本，并在发现新版本时自动回归。</p>}
-        {agent && <p>已授权模型驱动 UI 执行，可能多次调用主控模型并计费。{vision && '核验新会话时允许发送脱敏示意图。'}</p>}
+        {agent && <p>已授权模型驱动 UI 执行，可能多次调用主控模型并计费。
+          {vision && '核验新会话时允许发送脱敏示意图。'}{screenshot && '核验新会话时允许发送裁剪截图。'}</p>}
         {planning && <p>允许向分析模型发送本地无法解析的已确认用例，可能产生费用。</p>}
         {(cycle ?? target).parallel_review && <p>已开启并行复核，将发送匿名执行摘要，可能产生费用。</p>}
       </div>

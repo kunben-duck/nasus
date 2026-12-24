@@ -62,6 +62,7 @@ def _contains_title(step, case):
 class State:
     experience: cycle_experience.Experience = field(default_factory=cycle_experience.Experience, repr=False)
     before: dict[str, str] = field(default_factory=dict, repr=False)
+    absent_titles: set[str] = field(default_factory=set, repr=False)
     reply: str = field(default="", repr=False)
     turns: int = 0
     download: tuple[str, int] | None = None
@@ -353,14 +354,29 @@ async def _compare_snapshot(page, state, step):
     return "首次回复时的标题与首次提问主题一致。"
 
 
+def capture_absence(scope, step):
+    env = scope.environment
+    return (step.action == "capture" and step.selector in {"会话标题", "对话标题"}
+            and env and (getattr(env, "absent_on_entry", False) or env.first_turn and env.first_turn.title_absent)
+            and not scope.dynamic.turns
+            and not scope.dynamic.immediate_topic and env.initial_title is None)
+
+
 async def _compare(page, scope, step):
     from . import cycle_environment
     state = scope.dynamic
     name, action = step.selector, state.action
     if state.immediate_topic and action in _AT_REPLY:
         return await _compare_snapshot(page, state, step)
+    if capture_absence(scope, step):
+        await cycle_environment.verify(page, scope)
+        if await cycle_environment._title(page) is not None:
+            raise runner._Unavailable("首问前页面已出现标题，未沿用标题缺失的观察。")
+        state.absent_titles.add(name)
+        return "已核对新会话首问前未展示标题，收到回复后须实际观察到新标题。"
     before = state.before.get(name)
-    if action in {"expect_changed", "expect_unchanged"} and before is None:
+    appeared = action == "expect_changed" and name in state.absent_titles
+    if action in {"expect_changed", "expect_unchanged"} and before is None and not appeared:
         raise runner._Unavailable("缺少本场景操作前的对照值。")
     end = monotonic() + state.wait_seconds()
     previous, since = None, monotonic()
@@ -388,6 +404,7 @@ async def _compare(page, scope, step):
                     raise runner._Unavailable("当前已有标题，不符合无标题的场景前提。")
             elif not current.strip() and not fresh:
                 raise runner._Unavailable("未观察到非空的原始标题，无法验证已有会话。")
+            state.absent_titles.discard(name)
             state.before[name] = current
             return "已核对初始状态，对照值仅用于本场景。"
         if action == "expect_unchanged":
@@ -397,7 +414,7 @@ async def _compare(page, scope, step):
                 return "观察期间目标内容与操作前一致。"
         elif (action == "expect_changed" and current.strip() and current != before
               and not (scope.environment and _TITLE_LABEL.fullmatch(name) and cycle_environment.placeholder(current))):
-            return "目标内容与操作前不同。"
+            return "首问后已出现新的非空会话标题。" if appeared else "目标内容与操作前不同。"
         elif action == "expect_title" and current == step.value:
             return "标题与预期完全一致。"
         elif action == "title_contains" and step.value in current:

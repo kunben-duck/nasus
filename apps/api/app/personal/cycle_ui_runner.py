@@ -65,6 +65,9 @@ class _Traffic:
         self.step = 1
         self.phase = "open"
         self._pending = set()
+        # Live replay masks and the opt-in visual observer temporarily style
+        # the same page. Never sample one while the other is being painted.
+        self.capture_lock = asyncio.Lock()
         self._deadline = 0.
         self._observed_step = None
         self.sending = ""
@@ -193,8 +196,10 @@ async def _capture(page, target, scope):
             masks.append(page.locator(cycle_dynamic.MASK))
             if target and scope.dynamic.mask_target:
                 masks.append(target)
-        image = await page.screenshot(type="jpeg", quality=74, timeout=1200, caret="hide",
-                                      mask=masks, mask_color="#64748b")
+        async with scope.capture_lock:
+            await scope.check_page(page)
+            image = await page.screenshot(type="jpeg", quality=74, timeout=1200, caret="hide",
+                                          mask=masks, mask_color="#64748b")
         await scope.check_page(page)
         if box and box["width"] and box["height"]:
             with Image.open(BytesIO(image)) as shot, BytesIO() as buf:
@@ -277,6 +282,16 @@ async def _drive(page, origin, step, target, scope, live):
             from . import cycle_ui_agent
             if kind := cycle_ui_agent.goal(step, scope.dynamic):
                 selected = await scope.navigator.pick(page, scope, kind, step.selector)
+                if (kind == "click" and scope.environment and scope.environment.first_turn
+                        and cycle_environment._MENU.fullmatch(step.selector)):
+                    if not await selected.evaluate("""el => {
+                        const panel = document.getElementById(el.getAttribute('aria-controls') || '');
+                        return el.matches('button,[role=button]') && !el.closest('form,a,label')
+                            && el.getAttribute('aria-expanded') !== 'true'
+                            && (el.getAttribute('aria-haspopup') === 'menu' ||
+                                (el.getAttribute('aria-expanded') === 'false' && panel && !panel.getClientRects().length));
+                    }"""):
+                        raise _Unavailable("未确认目标可以安全展开菜单，未在首问前执行其他操作。")
         elif automatic and scope.dynamic and step.action == "click":
             intent = cycle_dynamic.click_action(scope.dynamic, step.selector)
             if intent != "click":
@@ -374,6 +389,8 @@ async def _discover(page, step, scope, snapshot):
         raise _Unavailable("此操作需要写入授权，未操作页面。")
     if scope.navigator:
         from . import cycle_ui_agent
+        if cycle_dynamic.capture_absence(scope, step):
+            return None
         if cycle_ui_agent.goal(step, scope.dynamic):
             # The target is selected from a fresh observation after preview.
             return None

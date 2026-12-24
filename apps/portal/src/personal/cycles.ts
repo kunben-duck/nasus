@@ -82,9 +82,17 @@ export type NetworkEvent = {
   severity: 'blocked' | 'warning'; step: number; grantable: boolean
 }
 export const uiDecisionLimit = 32
+export const uiAgentOffNotice = '本周期未开启模型驱动 UI 执行。重试或回归不会自动开启。如需启用，请新建周期并允许主控模型观察页面并选择下一步 UI 操作。'
+
+export function uiGrantLabel(grant: Pick<Cycle, 'ui_agent' | 'ui_vision' | 'ui_screenshot'>) {
+  if (!grant.ui_agent) return '未开启模型驱动 UI 执行，重试不会自动开启'
+  const mode = grant.ui_screenshot ? '允许发送裁剪截图' : grant.ui_vision ? '允许发送脱敏示意图' : '未授权发送图像'
+  return '已授权模型驱动 UI 执行 · ' + mode
+}
+
 export type UiDecision = {
   step: number; goal: string; candidates: number; action: string; outcome: string; prior: boolean; tokens?: number
-  vision?: 'local' | 'image'; evidence?: string[]
+  vision?: 'local' | 'image' | 'screenshot'; evidence?: string[]; diagnostic?: string
 }
 export type Result = {
   ui_decisions?: UiDecision[]
@@ -156,7 +164,7 @@ export type Cycle = CycleSummary & {
   chat?: { task_id: string; turn_id: string }
   delegation?: Delegation
   login_message?: string; login_resume?: '' | 'queued' | 'waiting_fix' | 'awaiting_signoff'
-  auto_ui?: boolean; entry_path?: string; model_planning?: boolean; ui_agent?: boolean; ui_vision?: boolean; build_source?: 'manual' | 'probe' | 'unknown'
+  auto_ui?: boolean; entry_path?: string; model_planning?: boolean; ui_agent?: boolean; ui_vision?: boolean; ui_screenshot?: boolean; build_source?: 'manual' | 'probe' | 'unknown'
   origin: string; build_path: string; build_field: string; auto_regress: boolean; auto_bug: boolean
   allow_writes: boolean; browser_authorized?: boolean; prepare_sessions?: boolean; parallel_review: boolean; cases: TestCase[]
   runs: Run[]; issues: Issue[]; history: { at: string; text: string; run_id?: string; report_id?: string }[]

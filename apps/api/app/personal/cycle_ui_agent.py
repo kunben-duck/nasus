@@ -12,20 +12,23 @@ from .storage import encode
 MAX_CALLS = 32
 MAX_MOVES = 7
 MODEL_SECONDS = 45
-_GOALS = {"verify_new": "确认新会话", "verify_identity": "核验首问会话", "new": "准备新会话", "agent": "打开 Agent 选择", "option": "选择目标 Agent",
+_GOALS = {"uncover": "排除新会话遮挡", "verify_new": "确认新会话", "verify_identity": "核验首问会话", "new": "准备新会话", "agent": "打开 Agent 选择", "option": "选择目标 Agent",
           "composer": "定位消息输入框", "submit": "提交本轮问题", "click": "点击已批准目标",
           "fill": "填写已批准字段", "select": "选择已批准选项", "check": "勾选", "uncheck": "取消勾选",
           "inspect": "核对当前页面"}
-_ACTIONS = {**_GOALS, "proceed": "继续首问", "recheck": "复查当前页面", "visual": "复核画面变化", "expand": "展开菜单", "hover": "悬浮查看菜单", "dismiss": "关闭引导",
+_ACTIONS = {**_GOALS, "observe": "观察页面", "proceed": "继续首问", "recheck": "复查当前页面", "visual": "复核画面变化", "expand": "展开菜单", "hover": "悬浮查看菜单", "dismiss": "关闭引导",
             "ready": "使用经核验的空白页", "enter": "按回车提交", "wait": "等待重查", "stop": "停止",
             "invalid": "无效选择", "error": "模型调用未完成"}
 _OUTCOMES = {"selected": "已核对目标", "observed": "已重新观察", "changed": "页面变化，重新决策",
              "rejected": "拒绝无效选择", "stopped": "已停止", "error": "未确认", "applied": "已执行"}
-_EVIDENCE = {"title_reset": "标题已重置", "messages_cleared": "旧消息已清空", "empty_editor": "唯一空输入框",
-             "empty_surface": "消息区为空", "welcome": "出现欢迎区", "visual_changed": "画面已变化",
+_EVIDENCE = {"stale_id": "旧标识尚未更新", "composer_reset": "输入区域已重建",
+             "title_absent": "首问前无标题元素", "fresh_id": "新会话标识已出现", "prebound_id": "已核实预分配的新标识",
+             "waiting_id": "等待新标识", "replanned": "已重新规划", "ready": "空白页已确认",
+             "title_reset": "标题已重置", "messages_cleared": "旧消息已清空", "empty_editor": "唯一空输入框",
+             "empty_surface": "消息区为空", "welcome": "进入欢迎页", "visual_changed": "画面已变化",
              "stable": "页面稳定", "pending_id": "首问后核验标识", "bound_id": "首问后已核实新标识",
              "unchanged": "未确认会话变化", "loading": "页面更新中", "blocked": "有遮挡或验证提示"}
-_VISION = {"local": "本机画面对比", "image": "脱敏示意图"}
+_VISION = {"local": "本机画面对比", "image": "脱敏示意图", "screenshot": "脱敏控件截图"}
 _AUX = {"expand", "hover", "dismiss"}
 _SUPPORTED = {"agent_trigger": "agent", "agent_choice": "option", "send": "composer",
               **{a: a for a in ("click", "fill", "select", "check", "uncheck")}}
@@ -72,14 +75,15 @@ class Navigator:
     """The model chooses intent and target. Only local code can commit a browser action."""
     budget = MAX_MOVES * (MODEL_SECONDS + 3)
 
-    def __init__(self, ws, reference, experience, notify, *, vision=False):
+    def __init__(self, ws, reference, experience, notify, *, vision=False, screenshot=False):
         self.ws = ws
         self.reference = reference
         self.memory = experience
         self.notify = notify
         self.trace = []
         self.recent = []
-        self.vision = vision
+        self.vision = vision and not screenshot
+        self.screenshot = screenshot and not vision
         self.provisional = False
         self._previous = None
 
@@ -100,7 +104,32 @@ class Navigator:
                 "nodes => nodes.some(el => (el.value ?? el.innerText).length)"):
             raise runner._Unavailable("当前输入框仍有草稿，未切换会话。")
 
+    async def prepare_session(self, page, scope, env, probe):
+        from .cycle_ui_transition import Transition, BeforeClick
+        for attempt in range(2):
+            if probe:
+                probe.allow_missing = env.initial_title is None
+            handle = await self.pick(page, scope, "new", probe=probe,
+                                     feedback="page_changed" if attempt else "")
+            if handle is None:
+                return
+            try:
+                await Transition.run(page, scope, env, probe, handle)
+                return
+            except BeforeClick as exc:
+                # Only a confirmed pre-click failure can return to discovery.
+                self.trace[-1].update(outcome="changed", diagnostic=str(exc))
+                if attempt:
+                    raise
+                self.notify("新建尚未点击，页面发生变化，重新核对当前入口。")
+                await asyncio.sleep(.4)
+            finally:
+                await handle.dispose()
+
     async def activate_new(self, page, scope, handle):
+        from .cycle_ui_transition import BeforeClick
+        if not await handle.evaluate("e => e.isConnected"):
+            raise BeforeClick("新建入口已重绘，未点击失效控件。")
         await self._validate(page, scope, handle, "new")
         await self._ensure_no_draft(page)
         await cycle_environment._click(page, scope, handle)
@@ -113,7 +142,7 @@ class Navigator:
         }""", editor):
             raise runner._Unavailable("发送按钮与本轮输入框不属于同一表单，未提交。")
 
-    async def _request(self, scope, observation, *, diagram=None, evidence=None):
+    async def _request(self, scope, observation, *, diagram=None, evidence=None, screenshot=None):
         if len(self.trace) >= MAX_CALLS:
             raise runner._Unavailable("已用完本用例的 UI 模型决策次数，未继续操作。")
         prior = bool(observation["experience"] or observation["state"].get("previous_target"))
@@ -121,16 +150,31 @@ class Navigator:
                    action="error", outcome="error", prior=prior)
         if evidence is not None:
             row["evidence"] = [flag for flag in _EVIDENCE if flag in evidence]
-            if diagram is not None and self.vision and row["goal"] == "verify_new":
+            if screenshot is not None and self.screenshot and row["goal"] == "verify_new":
+                row["vision"] = "screenshot"
+            elif diagram is not None and self.vision and row["goal"] == "verify_new":
                 row["vision"] = "image"
             elif observation["state"].get("visual", {}).get("available"):
                 row["vision"] = "local"
+        # All goals share a single bounded ledger. Only fixed state names
+        # and counts, never URLs, page text, IDs or model prose, leave this loop.
+        from .cycle_ui_goals import plan
+        observation, diagnostic = plan(observation, self.trace, MAX_CALLS)
+        row["diagnostic"] = diagnostic
+        if row.get("goal") == "verify_new" and self.screenshot and screenshot is None:
+            row["diagnostic"] += " 当前画面未满足安全裁剪条件，仅提供本机状态摘要。"
+        if observation["feedback"] in {"page_changed", "fresh_state_changed", "invalid_choice",
+                                       "observe_after_expand", "observe_after_hover", "observed_change"}:
+            if "replanned" not in row.get("evidence", []):
+                row.setdefault("evidence", []).append("replanned")
         self.trace.append(row)
         self.notify(f"第 {len(self.trace)} 次决策 · {_GOALS[row['goal']]} · 已观察 {row['candidates']} 个控件。")
         scope.check()
         tokens = []
         try:
             options = {"diagram": diagram} if row.get("vision") == "image" else {}
+            if row.get("vision") == "screenshot":
+                options = {"screenshot": screenshot}
             async with asyncio.timeout(MODEL_SECONDS):
                 decision = await asyncio.to_thread(cycle_ui_decision.decide, self.ws, self.reference, observation,
                                                    usage=tokens.append, **options)
@@ -140,7 +184,8 @@ class Navigator:
         except TimeoutError:
             raise runner._Unavailable(_TIMEOUT) from None
         except cycle_ui_decision.ImageRejected:
-            self.vision = False
+            self.vision = self.screenshot = False
+            row["diagnostic"] = "图像输入被服务明确拒绝，本用例改用本机比对结果。"
             self.notify("模型服务拒绝了图像请求，下一次只提供本机画面对比结果。")
             raise
         except provider.ModelError as exc:
@@ -190,17 +235,22 @@ class Navigator:
         state["writes_allowed"] = scope.allow_writes
         return candidates, state, choices
 
-    async def pick(self, page, scope, kind, name="", *, probe=None, enter=False, editor=None):
+    async def pick(self, page, scope, kind, name="", *, probe=None, enter=False, editor=None, feedback=""):
         """Observe after every move. Never replay a business action on an uncertain result."""
         from playwright.async_api import Error
         name = _target(name)
-        feedback = ""
+        observations = 0
         tried = set()
         path = []
         learned = []
         invalid = waits = 0
         for turn in range(MAX_MOVES):
             items, state, choices = await self._view(page, scope, kind, name, probe, enter, editor)
+            if kind == "uncover" and not state["dialog"]:
+                return None
+            if (kind not in {"inspect", "uncover"} and observations < 2 and not state.get("fresh_ready")
+                    and not any(kind in item.actions for item in items)):
+                choices.append("observe")
             # Scope IDs to this snapshot. Pin each candidate before waiting on the network.
             visible, pinned = [], {}
             for n, item in enumerate(items, 1):
@@ -248,6 +298,20 @@ class Navigator:
                 if action == "stop":
                     row["outcome"] = "stopped"
                     raise runner._Unavailable("模型未确认安全可行的下一步，已停止当前用例。")
+                if action == "observe":
+                    observations += 1
+                    row["outcome"] = "observed"
+                    self.recent.append(action)
+                    feedback = "observed_same"
+                    # Do not spend a request for each character, animation or poll.
+                    for _ in range(10):
+                        await asyncio.sleep(.15)
+                        current, flags, _ = await self._view(page, scope, kind, name, probe, enter, editor)
+                        if state != flags or [_signature(c) for c in items] != [_signature(c) for c in current]:
+                            feedback = "observed_change"
+                            break
+                    self.notify("已复查页面，按当前可见入口重新选择下一步。")
+                    continue
                 if action == "wait":
                     waits += 1
                     row["outcome"] = "observed"
@@ -278,6 +342,23 @@ class Navigator:
                     row["outcome"] = "changed"
                     feedback = "fresh_state_changed"
                     continue
+                if action == "ready":
+                    from . import cycle_first_turn
+                    flags = ["ready", "empty_editor", "empty_surface", "stable"]
+                    if probe.title_absent:
+                        flags.append("title_absent")
+                    if probe.env.first_turn:
+                        if probe.before[0] == "welcome" or probe.title_absent:
+                            probe.flexible = probe.transition = True
+                            probe.before = ("confirmed", *probe.before[1:])
+                            probe.route, probe.editor = page.url, await cycle_first_turn.editor_handle(page)
+                        probe.decision = row
+                        flags.append("pending_id")
+                        row["diagnostic"] = "已核对独立空白页，提交首问后必须核实新的会话标识。"
+                    else:
+                        flags.extend(("fresh_id", "prebound_id"))
+                        row["diagnostic"] = "已核对独立空白页及预分配的会话标识。"
+                    row["evidence"] = flags
                 if handle:
                     await cycle_targets.check_origin(handle, scope.url)
                     if await handle.evaluate(runner._SENSITIVE):
@@ -293,6 +374,8 @@ class Navigator:
                     await _check(page, scope)
                     if kind == "new":
                         await self._ensure_no_draft(page)
+                    if kind == "uncover" and action != "dismiss":
+                        raise runner._Unavailable("新建后只允许处理可核实的非业务引导。")
                     if action == "hover":
                         await cycle_targets.activation(handle, writes=True)
                         await handle.hover(timeout=2000)
@@ -302,6 +385,8 @@ class Navigator:
                     self.notify(f"模型选择{_ACTIONS[action]}，已操作并重新观察页面。")
                     await asyncio.sleep(.25)
                     feedback = "observe_after_" + action
+                    if kind == "uncover":
+                        return None
                     continue
                 row["outcome"] = "selected"
                 self.memory.learn_route(kind, initial, path)
@@ -326,6 +411,15 @@ def covered(case, rows, *, provisional=False):
                and isinstance(r.get("action"), str)}
 
     selected = [r for r in rows if isinstance(r, dict) and r.get("outcome") == "selected"]
+    ready = [r for r in selected if r.get("action") == "ready" and "evidence" in r]
+    if ready:
+        # Older stored cycles did not collect ready-page evidence.
+        from .cycle_ui_goals import complete
+        flags = ready[0]["evidence"]
+        if (len(ready) != 1 or ready[0] is not selected[0] or not isinstance(flags, list)
+                or not all(isinstance(k, str) for k in flags) or "ready" not in flags
+                or not complete(set(flags), False)):
+            return False
     decisions = [r for r in selected if r.get("goal") == "verify_new"]
     if provisional or decisions:
         if (len(decisions) != 1 or len(selected) < 3 or decisions[0] is not selected[1]
@@ -337,9 +431,8 @@ def covered(case, rows, *, provisional=False):
         if not isinstance(flags, list) or not all(isinstance(k, str) for k in flags):
             return False
         proof = set(flags)
-        if (not {"stable", "empty_surface", "empty_editor", "bound_id"} <= proof
-                or proof.intersection({"unchanged", "loading", "blocked", "pending_id"})
-                or len(proof.intersection({"title_reset", "messages_cleared", "visual_changed"})) < 2):
+        from .cycle_ui_goals import complete
+        if not complete(proof, provisional):
             return False
 
     def sent(index):
@@ -389,6 +482,8 @@ def report(assessed):
         labels = [_VISION.get(str(row.get("vision")))]
         if isinstance(row.get("evidence"), list):
             labels.extend(_EVIDENCE.get(str(key)) for key in row["evidence"])
+        if isinstance(row.get("diagnostic"), str):
+            labels.append(row["diagnostic"])
         lines.append(_row(number, row.get("step", "—"), _GOALS.get(str(row.get("goal")), "—"),
                           row.get("candidates", "—"), _ACTIONS.get(str(row.get("action")), "—"),
                           _OUTCOMES.get(str(row.get("outcome")), "未确认"),

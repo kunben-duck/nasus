@@ -95,16 +95,20 @@ class AutoOptions(Contract):
     # Omit new opt-ins when false to keep old idempotency receipts byte-for-byte compatible.
     ui_agent: bool = Field(default=False, exclude_if=lambda value: not value)
     ui_vision: bool = Field(default=False, exclude_if=lambda value: not value)
+    ui_screenshot: bool = Field(default=False, exclude_if=lambda value: not value)
     ui_controller_id: str | None = Field(default=None, min_length=1, max_length=100,
                                          exclude_if=lambda value: value is None)
     parallel_review: bool = False
 
     @model_validator(mode="after")
     def ui_consent(self):
-        if (self.ui_vision or self.ui_controller_id) and not self.ui_agent:
+        if self.ui_vision and self.ui_screenshot:
+            raise ValueError("脱敏示意图与裁剪截图只能选择一种。")
+        images = self.ui_vision or self.ui_screenshot
+        if (images or self.ui_controller_id) and not self.ui_agent:
             raise ValueError("请先授权主控模型执行 UI 操作。")
-        if self.ui_vision and not self.ui_controller_id:
-            raise ValueError("发送脱敏示意图前请指定已授权的主控模型。")
+        if images and not self.ui_controller_id:
+            raise ValueError("发送图像前请指定已授权的主控模型。")
         return self
 
 
@@ -445,11 +449,16 @@ def new(db, project, command, *, logins=None):
     if cycle.get("ui_agent"):
         # Older text-only callers did not supply an ID. A supplied ID is a precondition,
         # never a request to override the controller resolved in this transaction.
-        if (command.ui_controller_id or command.ui_vision) and command.ui_controller_id != cycle["_controller"]:
+        if (command.ui_controller_id or command.ui_vision or command.ui_screenshot) and (
+                command.ui_controller_id != cycle["_controller"]):
             raise Conflict("主控模型已变更，未开始测试。请刷新后重新核对 UI 执行授权。")
         record(cycle, "已授权主控模型根据脱敏的页面控件和状态选择 UI 操作。本周期和回归可能多次调用模型并计费。")
-        record(cycle, "核验新会话时，已允许向同一主控模型发送操作前后的脱敏 PNG 示意图，原始截图仅保存在本机。"
-               if cycle.get("ui_vision") else "核验新会话时，截图仅在本机分析，只向主控模型发送画面变化摘要。")
+        if cycle.get("ui_screenshot"):
+            record(cycle, "仅在核验新会话时允许向同一主控模型发送指定操作控件和空输入框的裁剪截图。")
+        elif cycle.get("ui_vision"):
+            record(cycle, "核验新会话时，已允许向同一主控模型发送操作前后的脱敏 PNG 示意图，原始截图仅保存在本机。")
+        else:
+            record(cycle, "核验新会话时，截图仅在本机分析，只向主控模型发送画面变化摘要。")
     return cycle
 
 

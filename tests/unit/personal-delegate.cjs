@@ -5,7 +5,7 @@ const {
   clarificationHistory, collectReplies, selectReply, designContinuation, preparationStatus, sourceLines,
   scenarioRows, hasCoverageGap, diagnosticHistory,
 } = require('../../apps/portal/src/personal/delegation.ts')
-const { supportsBrowser, reportCoverage, evidenceRun } = require('../../apps/portal/src/personal/cycles.ts')
+const { supportsBrowser, reportCoverage, evidenceRun, uiGrantLabel, uiAgentOffNotice } = require('../../apps/portal/src/personal/cycles.ts')
 const { fieldNotice } = require('../../apps/portal/src/personal/nodeOutput.ts')
 
 const design = { id: 'd1', project_id: 'p1', revision: 2, mode: 'auto', status: 'draft' }
@@ -87,7 +87,7 @@ test('P26 new UI execution shows the selected controller and explains disclosure
   assert.doesNotMatch(html, /checked=|disabled=/)
   assert.match(html, /aria-describedby=.*选择的模型.*每条用例每轮最多调用 32 次模型，可能计费/s)
   assert.match(html, /脱敏的可见控件短标签、角色、页面状态、已授权的目标控件名/)
-  assert.match(html, /不会发送原始网页、截图、网址、输入值、对话内容或预期正文/)
+  assert.match(html, /默认不发送图像。不会发送原始网页、完整截图、网址、输入值、对话内容或预期正文/)
 })
 
 test('P26 UI decision evidence is distinct from action success and never renders untrusted raw values', async t => {
@@ -145,10 +145,58 @@ test('P30 UI traces identify local and image-assisted checks with fixed evidence
     { ...row, goal: 'verify_identity', action: 'recheck', evidence: ['bound_id', 'raw-flag'] },
     { ...row, vision: 'raw-image', evidence: 'raw-unknown' },
   ] })
-  assert.match(html, /确认新会话.*复核画面变化.*本机画面对比.*唯一空输入框、出现欢迎区/s)
+  assert.match(html, /确认新会话.*复核画面变化.*本机画面对比.*唯一空输入框、进入欢迎页/s)
   assert.match(html, /继续首问.*脱敏示意图.*画面已变化、首问后核验标识/s)
   assert.match(html, /核验首问会话.*复查当前页面.*首问后已核实新标识/s)
   assert.doesNotMatch(html, /raw-/)
+})
+
+test('P35 screenshot consent is distinct from diagram and cached or chat settings', async t => {
+  const id = 'ui-controller'
+  const defaults = fromDefaults({ url, ui_agent: true, ui_screenshot: true, ui_controller_id: id })
+  const chat = { task_id: 't', turn_id: 'r', proposal: { design_id: design.id, design_revision: 2, ui_screenshot: true } }
+  const send = settings => requestFor('p1', design, settings, chat)
+  const selected = { ...defaults, ...uiConsent(id, true, false, true) }
+  assert.deepEqual(uiRequest(selected), { ui_agent: true, ui_controller_id: id, ui_screenshot: true })
+  assert.equal(send(selected).ui_screenshot, true)
+  assert.equal(send(selected).ui_vision, undefined)
+  assert.equal(send(selected).allow_writes, false)
+  assert.throws(() => send({ ...selected, ui_vision: true }), /只能选择一种/)
+  assert.throws(() => send({ ...selected, ui_controller_id: undefined }), /主控模型/)
+  for (const settings of [defaults, { ...selected, ui_screenshot: 'true' },
+    { ...selected, ...uiConsent(id, true, true) }, { ...selected, ...uiConsent(id, false, false) },
+    { ...selected, ...uiConsent(id, true, false) }, changeAddress(selected, 'https://other.example.org'),
+    withProjectSkills(selected, [{ id: 'ui-automation', enabled: false }]).data]) {
+    assert.equal(send(settings).ui_screenshot, undefined)
+  }
+  const render = await componentRenderer(t, 'UiAgentOption')
+  const model = '已选主控'
+  assert.doesNotMatch(render({ checked: false, screenshot: true, model }), /裁剪截图/)
+  const form = render({ checked: true, screenshot: true, vision: false, model })
+  assert.equal(form.match(/checked=/g).length, 2)
+  assert.match(form, /核验新会话时，允许向同一主控模型发送裁剪截图/)
+  assert.match(form, /仅保留指定操作控件和空输入框区域，隐藏标题、消息、历史记录和输入值/)
+  assert.match(form, /无法安全截取或模型明确拒绝图片时，仅在本机比对/)
+})
+
+test('P36 grant labels keep old cycles distinct from observed evidence', async t => {
+  assert.match(uiAgentOffNotice, /未开启模型驱动 UI 执行.*重试或回归不会自动开启.*新建周期/)
+  assert.match(uiGrantLabel({ model_planning: true }), /未开启模型驱动 UI 执行.*重试不会自动开启/)
+  assert.match(uiGrantLabel({ ui_agent: true }), /未授权发送图像/)
+  assert.match(uiGrantLabel({ ui_agent: true, ui_vision: true }), /允许发送脱敏示意图/)
+  assert.doesNotMatch(uiGrantLabel({ ui_agent: true, ui_vision: true }), /截图/)
+  assert.match(uiGrantLabel({ ui_agent: true, ui_screenshot: true }), /允许发送裁剪截图/)
+  const render = await componentRenderer(t, 'UiDecisions')
+  const row = { step: 1, goal: 'verify_new', action: 'observe', candidates: 1, outcome: 'observed', prior: false }
+  const html = render({ rows: [
+    { ...row, goal: 'uncover', action: 'dismiss', outcome: 'applied' },
+    { ...row, vision: 'screenshot', evidence: ['stale_id', 'composer_reset', 'title_absent', 'waiting_id', 'replanned'],
+      diagnostic: '等待会话更新，已调整观察顺序。' },
+    { ...row, action: 'proceed', vision: 'local', evidence: ['fresh_id', 'ready'] },
+  ] })
+  assert.match(html, /排除新会话遮挡.*关闭引导.*已执行/s)
+  assert.match(html, /观察页面.*脱敏控件截图.*旧标识尚未更新、输入区域已重建、首问前无标题元素、等待新标识、已重新规划/s)
+  assert.match(html, /等待会话更新，已调整观察顺序。.*继续首问.*本机画面对比.*新会话标识已出现、空白页已确认/s)
 })
 
 test('P24 never submits retired origin grants from templates or old form state', () => {
@@ -921,6 +969,8 @@ test('P20 stops identical retries but preserves the cause, model billing warning
   assert.match(render(resumed), /从断点继续设计/)
   const running = render({ ...resumed, status: 'running' })
   assert.match(running, /本周期权限 · 浏览器已授权 · Agent 写入已授权 · 独立会话准备已授权/)
+  assert.match(running, /未开启模型驱动 UI 执行，重试不会自动开启/)
+  assert.match(render({ ...resumed, ui_agent: true, ui_screenshot: true }), /已授权模型驱动 UI 执行 · 允许发送裁剪截图/)
   assert.doesNotMatch(running, /从断点继续设计|确认补充授权|继续测试准备|授权重试/)
   assert.doesNotMatch(render(resumed), /已停止重复尝试|授权重试|重新评估需求/)
 })

@@ -78,6 +78,7 @@ class MultiOriginExWeb(unittest.TestCase):
     handler = ExWeb
     ui_agent = False
     ui_vision = False
+    ui_screenshot = False
     ui_controller_id = "a"
     environment = ENVIRONMENT
     title = "Ex-Web 普通对话与知识问答 · P24"
@@ -135,7 +136,9 @@ class MultiOriginExWeb(unittest.TestCase):
                                        title=self.title, environment=self.environment, ui_agent=self.ui_agent,
                                        authorized=True, browser_authorized=True, allow_writes=True,
                                        prepare_sessions=True, ui_vision=self.ui_vision,
-                                       **({"ui_controller_id": self.ui_controller_id} if self.ui_vision else {}))
+                                       ui_screenshot=self.ui_screenshot,
+                                       **({"ui_controller_id": self.ui_controller_id}
+                                          if self.ui_vision or self.ui_screenshot else {}))
         f.id = f.service.dispatch(f.pid, command, new_id())["id"]
 
     def run_cycle(self, expected):

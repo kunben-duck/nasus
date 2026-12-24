@@ -271,11 +271,11 @@ export type ProjectDefaults = Partial<Pick<Target, 'environment' | 'build_path' 
     url: string; include_code: boolean; model_planning: boolean; login_required: boolean
   }>
 
-export type UiConsent = { ui_agent?: boolean; ui_vision?: boolean; ui_controller_id?: string }
-export const noUiConsent = { ui_agent: false, ui_vision: false, ui_controller_id: undefined }
+export type UiConsent = { ui_agent?: boolean; ui_vision?: boolean; ui_screenshot?: boolean; ui_controller_id?: string }
+export const noUiConsent = { ui_agent: false, ui_vision: false, ui_screenshot: false, ui_controller_id: undefined }
 
-export function uiConsent(id: string | undefined, agent: boolean, vision: boolean): UiConsent {
-  return agent && id ? { ui_agent: true, ui_controller_id: id, ui_vision: vision } : noUiConsent
+export function uiConsent(id: string | undefined, agent: boolean, vision: boolean, screenshot = false): UiConsent {
+  return agent && id ? { ui_agent: true, ui_controller_id: id, ui_vision: vision, ui_screenshot: screenshot } : noUiConsent
 }
 
 export function uiControllerChanged(consent: UiConsent, id?: string) {
@@ -285,7 +285,12 @@ export function uiControllerChanged(consent: UiConsent, id?: string) {
 export function uiRequest(consent: UiConsent) {
   if (consent.ui_agent !== true) return {}
   if (!consent.ui_controller_id) throw new Error('请核对并选择授权的主控模型。')
-  return { ui_agent: true, ui_controller_id: consent.ui_controller_id, ...(consent.ui_vision === true && { ui_vision: true }) }
+  if (consent.ui_vision && consent.ui_screenshot) throw new Error('脱敏示意图与裁剪截图只能选择一种。')
+  return {
+    ui_agent: true, ui_controller_id: consent.ui_controller_id,
+    ...(consent.ui_vision === true && { ui_vision: true }),
+    ...(consent.ui_screenshot === true && { ui_screenshot: true }),
+  }
 }
 
 export type Settings = UiConsent & {

@@ -27,15 +27,21 @@ def normalize(values, primary):
     return sorted(origins)
 
 
+def image_grant(cycle):
+    """Omit absent permissions so diagram-only and pre-image receipts remain unchanged."""
+    selected = {key: cycle[key] for key in ("ui_vision", "ui_screenshot") if cycle.get(key)}
+    if selected and (cycle.get("ui_agent") is not True or len(selected) != 1
+                     or any(value is not True for value in selected.values())):
+        raise Conflict("图像发送权限与本周期的 UI 执行授权不一致，已停止执行。")
+    return selected
+
+
 def agent_grant(cycle):
     """Standalone approved cases have no delegated requirement authorization."""
     keys = ("id", "project_id", "origin", "entry_path", "build_path", "build_field", "auto_ui",
             "authorized", "browser_authorized", "allow_writes", "login_required", "model_planning",
             "parallel_review", "auto_regress", "auto_bug", "ui_agent", "_controller")
-    grant = {key: cycle.get(key) for key in keys}
-    if cycle.get("ui_vision"):
-        grant["ui_vision"] = True
-    return grant
+    return {key: cycle.get(key) for key in keys} | image_grant(cycle)
 
 
 def authorized(cycle):
@@ -43,10 +49,9 @@ def authorized(cycle):
     grant = cycle.get("_authorization", {})
     if not isinstance(grant, dict):
         raise Conflict("浏览器授权记录无效，已停止执行。")
-    if cycle.get("ui_vision") and (cycle["ui_vision"] is not True or cycle.get("ui_agent") is not True):
-        raise Conflict("脱敏示意图与本周期的 UI 执行授权不一致，已停止执行。")
     origins = cycle.get("browser_origins", [])
-    agent = cycle.get("ui_agent") or "_ui_authorization" in cycle or grant.get("ui_agent")
+    agent = (cycle.get("ui_agent") or "_ui_authorization" in cycle or grant.get("ui_agent")
+             or cycle.get("ui_vision") or cycle.get("ui_screenshot"))
     legacy = origins or cycle.get("_browser_authorization") or grant.get("browser_origins")
     if not agent and not legacy:
         return []

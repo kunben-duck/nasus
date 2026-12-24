@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import re
 import socket
 import ssl
 from collections.abc import Callable
@@ -95,6 +96,13 @@ class ModelError(Exception):
     def __init__(self, message: str, *, unknown: bool = False):
         self.unknown = unknown
         super().__init__(message)
+
+
+class ImageInputRejected(ModelError):
+    """The gateway explicitly rejected an image part before inference."""
+
+    def __init__(self):
+        super().__init__("模型服务拒绝图像输入。")
 
 
 class OutputTruncated(ModelError):
@@ -259,27 +267,67 @@ def _read_completion(response: httpx.Response, *, on_delta: Callable[[str], None
         raise _unknown(reason) from None
 
 
-def _stream_fallback(response: httpx.Response, body: dict) -> dict | None:
-    """Allow a single fallback on an explicit pre-execution parameter rejection."""
-    if body.get("stream") is not True or response.status_code not in (400, 422):
-        return None
+def _parameter_error(response: httpx.Response) -> tuple[str, str] | None:
+    """Expose only machine-readable error fields. Discard messages and partial replies."""
+    def unique(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError
+        return fields
+
     raw = bytearray()
     try:
         for chunk in response.iter_bytes():
             if len(raw) + len(chunk) > 8192:
                 return None
             raw.extend(chunk)
-        data = json.loads(raw)
+        data = json.loads(raw, object_pairs_hook=unique)
     except (httpx.HTTPError, OSError, ValueError, RecursionError):
         return None
     if not isinstance(data, dict) or "usage" in data or "choices" in data:
         return None
     error = data.get("error")
-    if not isinstance(error, dict) or error.get("param") != "stream":
+    if not isinstance(error, dict) or not isinstance(error.get("code"), str):
         return None
-    if error.get("code") == "unsupported_parameter":
+    param = error.get("param")
+    return error["code"], param if isinstance(param, str) else ""
+
+
+def _request_fallback(response: httpx.Response, body: dict) -> dict | None:
+    """Only the UI controller may decide to make another call without the image."""
+    if response.status_code not in (400, 415, 422):
+        return None
+    image = any(
+        isinstance(part, dict) and part.get("type") == "image_url" and part.get("image_url")
+        for message in body.get("messages") or []
+        if isinstance(message, dict) and isinstance(message.get("content"), list)
+        for part in message["content"]
+    )
+    if response.status_code == 415:
+        if image:
+            raise ImageInputRejected()
+        return None
+    if not image and body.get("stream") is not True:
+        return None
+    error = _parameter_error(response)
+    if not error:
+        return None
+    code, param = error
+    if image:
+        image_field = re.fullmatch(r"(?:messages(?:\[\d+\]|\.\d+)\.content(?:\[\d+\]|\.\d+)\.)?"
+                                   r"(?:image|image_url|input_image)(?:\.url)?", param)
+        if code in {"unsupported_image", "unsupported_image_format", "unsupported_image_input",
+                    "image_not_supported", "image_input_not_supported", "image_url_not_supported",
+                    "unsupported_image_url", "unsupported_image_type", "image_inputs_not_supported",
+                    "invalid_image", "invalid_image_url", "invalid_image_format", "image_too_large"} or (
+                image_field and code in {"unsupported_parameter", "unsupported_value", "unsupported_media_type",
+                                         "invalid_value", "invalid_type"}):
+            raise ImageInputRejected()
+    if body.get("stream") is not True or param != "stream":
+        return None
+    if code == "unsupported_parameter":
         return {k: v for k, v in body.items() if k != "stream"}
-    if error.get("code") == "unsupported_value":
+    if code == "unsupported_value":
         return body | {"stream": False}
     return None
 
@@ -298,7 +346,7 @@ def post_chat(url: httpx.URL, key: str, body: dict, *,
             if response.status_code == 200:
                 stage = "读取 HTTP 200 响应正文"
                 return _read_completion(response, on_delta=on_delta)
-            fallback = _stream_fallback(response, body)
+            fallback = _request_fallback(response, body)
             if fallback is None:
                 raise ModelError(f"模型请求失败（HTTP {response.status_code}），请检查地址、模型名、密钥和余额。")
         return post_chat(url, key, fallback, on_delta=on_delta)

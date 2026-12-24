@@ -13,7 +13,7 @@ from . import cycle_dynamic, cycle_environment as sessions, cycle_ui_runner as r
 
 # A generic home URL, a blank text area or a placeholder alone proves nothing.
 # Read application vocabulary only from the chat surface, never history rows.
-_STATE = r"""() => {
+_STATE = r"""(includeActive) => {
     const visible = el => !el.closest('""" + sessions._SURFACE_EXCLUDE + r"""')
         && el.checkVisibility({opacityProperty:true,visibilityProperty:true}) && el.getClientRects().length;
     const any = css => Array.from(document.querySelectorAll(css)).some(visible);
@@ -22,7 +22,8 @@ _STATE = r"""() => {
             '[data-generating=true],[data-status=streaming],[role=progressbar]')) return '';
     const states = Array.from(document.querySelectorAll('[data-chat-state],[data-conversation-state]'))
         .filter(visible).flatMap(el => [el.dataset.chatState,el.dataset.conversationState].filter(Boolean));
-    if (states.some(value => !/^(new|empty|fresh)$/i.test(value))) return '';
+    if (states.some(value => !/^(new|empty|fresh)$/i.test(value)))
+        return includeActive && states.every(value => /^active$/i.test(value)) ? 'active' : '';
     if (states.length || any('[data-testid="new-chat-page"],[data-testid="new-conversation-page"],'+
         '[data-testid="empty-chat"],[data-testid="empty-conversation"],[data-new-conversation=true]')) return 'explicit';
     const path = /^#!?\//.test(location.hash) ? location.hash.split('?')[0] : location.pathname;
@@ -90,6 +91,10 @@ class FirstTurn:
         self.transition = False
         self.decision = None
         self.route = self.editor = None
+        self.stale = ""
+        self.allow_missing = False
+        self.flexible = False
+        self.title_absent = False
 
     async def _blank(self, page, scope):
         signal = await page.evaluate(_STATE)
@@ -100,15 +105,22 @@ class FirstTurn:
         if signal == "unknown" and not self.transition:
             return None
         marker = await sessions._active(page, strict=True)
-        if marker and (marker in self.prior or signal != "explicit"):
+        if marker and marker != self.stale and (self.flexible or marker in self.prior or signal != "explicit"):
             return None
         title = await sessions._title(page)
-        if title is None or not sessions.placeholder(title):
+        if title is None:
+            if not self.allow_missing or self.env.initial_title is not None:
+                return None
+        elif not sessions.placeholder(title):
             return None
         if self.env.initial_title is not None and title != self.env.initial_title:
             return None
         if not await _editor(page, scope.composing):
             return None
+        # A welcome panel can disappear while choosing an Agent or typing.
+        # Only a transition already checked by the controller may use this equivalence.
+        if self.flexible and signal in {"unknown", "welcome", "explicit", "route"}:
+            signal = "confirmed"
         return (signal, marker, title)
 
     async def pin(self, page, scope, *, unmarked=False):
@@ -123,9 +135,14 @@ class FirstTurn:
         if not await doc.evaluate("d => d === document") or before != await self._blank(page, scope):
             await doc.dispose()
             return False
+        if before[1] and before[1] != self.stale and before[1] in self.prior:
+            await doc.dispose()
+            return False
         self.document, self.before = doc, before
-        if marker := before[1]:
-            self.env.bind(scope, marker)
+        self.title_absent = before[2] is None
+        if before[1] and before[1] != self.stale:
+            self.env.absent_on_entry = self.title_absent
+            self.env.bind(scope, before[1])
         else:
             self.env.first_turn = self
             self.env.emit("已确认独立空白页和唯一空输入框，发送一次首问后核验新会话标识。")
@@ -140,12 +157,18 @@ class FirstTurn:
         waiting = False
         while True:
             await sessions._check_page(page, scope)
-            if await sessions._active(page, strict=True) or await page.locator(
+            marker = await sessions._active(page, strict=True)
+            if (marker and marker != self.stale) or await page.locator(
                     sessions._SURFACE_MESSAGES).filter(visible=True).count():
                 raise runner._Unavailable(_LOST)
             if self.route and self.route != page.url:
                 raise runner._Unavailable(_LOST)
-            if self.before == await self._blank(page, scope):
+            blank = await self._blank(page, scope)
+            if self.stale and not marker and blank and self.before[2] == blank[2]:
+                # A disappearing old badge is progress. It must not return during composition.
+                self.stale = ""
+                self.before = blank
+            if self.before == blank:
                 if self.route and not await same_editor(page, self.editor):
                     raise runner._Unavailable(_LOST)
                 self.prior.update(await history(page))
@@ -161,7 +184,11 @@ class FirstTurn:
         await sessions._check_page(page, scope)
         if not await self.document.evaluate("d => d === document"):
             raise runner._Unavailable(_UNBOUND)
-        marker = await sessions._active(page)
+        marker = await sessions._active(page, strict=True)
+        if self.stale and marker == self.stale and not self.observed:
+            # This exact old badge was present before the click and was never
+            # accepted as identity. Wait for the new one, never reuse it.
+            return ""
         if marker in self.prior or (self.observed and marker != self.observed):
             raise runner._Unavailable("首问已发送，但会话标识属于历史记录或已发生变化，未重复发送。")
         self.observed = marker

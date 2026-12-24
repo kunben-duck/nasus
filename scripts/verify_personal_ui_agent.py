@@ -16,7 +16,7 @@ from uuid import uuid4
 
 from apps.api.app.personal import (agent_model, agent_service, agent_store, cycle_events,
                                    cycle_quality, cycle_service, provider, storage)
-from apps.api.personal_tests import test_p23_exweb as exweb, test_p31_exweb as recovery
+from apps.api.personal_tests import test_p23_exweb as exweb, test_p31_exweb as recovery, test_p36_exweb as p36
 from apps.api.personal_tests.test_p19_dialogue import BRIEF
 
 
@@ -49,7 +49,7 @@ def exercise(site, layout, output, model):
             payload = body["messages"][1]["content"]
             image = isinstance(payload, list)
             if image:
-                site.assertTrue(site.ui_vision)
+                site.assertTrue(site.ui_vision or site.ui_screenshot)
                 site.assertEqual([part["type"] for part in payload], ["text", "image_url"])
                 site.assertTrue(payload[1]["image_url"]["url"].startswith("data:image/png;base64,"))
                 payload = payload[0]["text"]
@@ -92,6 +92,22 @@ def exercise(site, layout, output, model):
     detail = fixture.read()
     run, = detail["runs"]
     report = run["report"]
+    if not report:
+        d = detail["delegation"]
+        # Local diagnostics only. Never serialize the provider response or request.
+        diagnostic = dict(status=detail["status"], stage=d["stage"], layout=layout,
+                          cycle=detail["id"], run=run["id"], issue=d.get("issue", "")[:240],
+                          unknown=bool(d.get("response_unknown")), ui_requests=len(turns),
+                          new_chats=site.api.calls.count(("POST", "/new")),
+                          messages=sum(m == "POST" for m, _ in site.answers.calls))
+        (output / (layout + ".blocked.json")).write_text(
+            json.dumps(diagnostic, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(layout, "未生成执行报告", detail["status"], "阶段", d["stage"],
+              "原因", diagnostic["issue"],
+              "澄清轮次", detail["delegation"]["clarification_rounds"], "UI 请求次数", len(turns),
+              "新建数", site.api.calls.count(("POST", "/new")),
+              "发送数", sum(m == "POST" for m, _ in site.answers.calls), flush=True)
+        raise AssertionError("本轮未生成执行报告，不计作验证通过。")
     with fixture.ws.transaction() as db:
         events = cycle_events.events(db, fixture.id, limit=1000)
         reply = agent_store.detail(db, site.chat_id)["messages"][1]["content"]
@@ -100,6 +116,7 @@ def exercise(site, layout, output, model):
     menus = [path.split("=")[-1] for _, path in site.ui.calls if path.startswith("/config?opened=")]
     stats = dict(model=model, layout=layout, simulated_login=layout == "blank", report=layout + ".md",
                  cycle=detail["id"], run=run["id"], status=detail["status"], actions=actions,
+                 ui_screenshot=site.ui_screenshot, image_requests=sum(t["image_sent"] for t in turns),
                  ui_tokens=sum(t["tokens"] for t in turns if type(t["tokens"]) is int),
                  hints=sum(bool(t["hint"] or t["state"].get("previous_target")) for t in turns),
                  requirement=detail["delegation"]["requirement"],
@@ -110,7 +127,7 @@ def exercise(site, layout, output, model):
                  messages=sum(m == "POST" for m, _ in site.answers.calls),
                  data_received=sorted(site.chats.values()), result_to_chat="通过 2/2" in reply,
                  reports_created=sum(e["kind"] == "report.created" for e in events))
-    if layout in recovery.LAYOUTS:
+    if layout in (*recovery.LAYOUTS, *p36.LAYOUTS):
         stats["browser_events"] = recovery.observed(site)
     (output / (layout + ".md")).write_text(cycle_quality.render_report(detail, run), encoding="utf-8")
     (output / (layout + ".json")).write_text(json.dumps(stats, ensure_ascii=False, indent=2) + "\n",
@@ -125,9 +142,14 @@ def exercise(site, layout, output, model):
     site.assertEqual((stats["new_chats"], stats["messages"]), (2, 2))
     site.assertEqual(Counter(actions), Counter(row["action"] for trace in traces for row in trace))
     site.assertTrue({"composer", "submit", "agent", "option"}.issubset(actions))
-    if layout in recovery.LAYOUTS:
-        recovery.verify_flow(site, traces)
-        site.assertEqual(any(t["image_sent"] for t in turns), site.ui_vision)
+    if layout in (*recovery.LAYOUTS, *p36.LAYOUTS):
+        verifier = p36 if layout in p36.LAYOUTS else recovery
+        verifier.verify_flow(site, traces)
+        site.assertEqual(any(t["image_sent"] for t in turns), site.ui_vision or site.ui_screenshot)
+        if site.ui_screenshot:
+            site.assertTrue(all(any(r.get("vision") == "screenshot" and r["action"] == "proceed"
+                                    and r["outcome"] == "selected" for r in trace) for trace in traces),
+                            "本机降级可以通过业务测试，但不足以证明模型已使用截图做出有效决策。")
     elif layout == "blank":
         site.assertEqual(actions.count("ready"), 2)
     else:
@@ -145,31 +167,48 @@ def main():
     cases = parser.add_mutually_exclusive_group()
     cases.add_argument("--all-layouts", action="store_true", help="运行菜单、换位、模拟登录、无标记、延迟重置和延迟标识六轮测试")
     cases.add_argument("--unmarked", action="store_true", help="仅验证无明确会话标记、首问后才分配会话 ID 的页面")
+    cases.add_argument("--recovery", nargs="?", const="all", choices=(*p36.LAYOUTS, "all"),
+                       help="运行指定首问恢复场景，省略场景名称运行全部六种本地模拟页面")
     delays = parser.add_mutually_exclusive_group()
     delays.add_argument("--delayed", action="store_true", help="搭配 --unmarked，验证新会话延迟重置")
     delays.add_argument("--late-id", action="store_true", help="搭配 --unmarked，验证首问回复后的标识延迟核验")
-    parser.add_argument("--vision", action="store_true", help="搭配 --unmarked，授权发送本地模拟页的无文字示意图")
+    images = parser.add_mutually_exclusive_group()
+    images.add_argument("--screenshot", action="store_true", help="搭配 --recovery，授权发送本地模拟页的脱敏前后对比截图")
+    images.add_argument("--vision", action="store_true", help="搭配 --unmarked，授权发送本地模拟页的无文字示意图")
     args = parser.parse_args()
+    if args.screenshot and not args.recovery:
+        parser.error("--screenshot 需要搭配 --recovery")
     if args.vision and not args.unmarked:
         parser.error("--vision 需要搭配 --unmarked")
     if (args.delayed or args.late_id) and not args.unmarked:
         parser.error("--delayed 或 --late-id 需要搭配 --unmarked")
-    if args.all_layouts:
+    if args.recovery:
+        layouts = p36.LAYOUTS if args.recovery == "all" else (args.recovery,)
+    elif args.all_layouts:
         layouts = ("guided", "reused", "blank", *recovery.LAYOUTS)
     elif args.unmarked:
         layout = "unmarked-delayed" if args.delayed else "unmarked"
         layouts = ("unmarked-late-id" if args.late_id else layout,)
     else:
         layouts = ("guided",)
-    output = Path("output/playwright") / ("p31" if args.all_layouts or args.unmarked else "p28") / uuid4().hex
+    stage = "p36" if args.recovery else "p31" if args.all_layouts or args.unmarked else "p28"
+    output = Path("output/playwright") / stage / uuid4().hex
     output.mkdir(parents=True)
     ref, model = controller()
     print("使用已配置的主控模型", model.model, "报告目录", output, flush=True)
+    # Recovery layouts test independent fresh starts. Only the experience
+    # suite intentionally shares project history between its successive runs.
+    for group in ([(layout,) for layout in layouts] if args.recovery else [layouts]):
+        run_group(args, group, output, ref, model)
+
+
+def run_group(args, layouts, output, ref, model):
     with TemporaryDirectory(prefix="nasus-ui-") as tmp:
         site = exweb.MultiOriginExWeb()
-        site.handler = recovery.UnmarkedChat
+        site.handler = p36.RecoveryChat if args.recovery else recovery.UnmarkedChat
         site.ui_agent = True
         site.ui_vision = args.vision
+        site.ui_screenshot = args.screenshot
         site.ui_controller_id = ref
         site.environment = "多服务本地模拟 · Chromium · 真实 " + model.model
         fixture = site.f = exweb.test_delegate_flow.DelegationTests()

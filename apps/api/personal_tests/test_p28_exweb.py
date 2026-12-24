@@ -55,7 +55,7 @@ class GuidedChat(adaptive.AdaptiveChat):
 
 
 def choose(view):
-    for action in ("ready", "dismiss", view["goal"], "expand"):
+    for action in ("ready", "dismiss", "proceed", view["goal"], "expand"):
         if action in view["choices"]:
             return dict(action=action, id="")
         for el in view["controls"]:

@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import re
 
-from . import (controller_plan, cycle_events, cycle_runner, cycle_store as store,
+from . import (browser_scope, controller_plan, cycle_events, cycle_runner, cycle_store as store,
                delegate_contract, delegate_coverage, delegate_decisions as decisions, delegate_explore, delegate_html,
                delegate_scope, preparation_report, skill_registry)
 from .storage import Conflict, one
@@ -60,9 +60,7 @@ def authorization(cycle):
     scope = dict({k: cycle.get(k) for k in keys}, design_id=d["design_id"],
                  design_revision=d["design_revision"], include_code=d["include_code"])
     if cycle.get("ui_agent"):
-        scope.update(ui_agent=True, controller=cycle.get("_controller"))
-        if cycle.get("ui_vision"):
-            scope["ui_vision"] = True
+        scope.update(ui_agent=True, controller=cycle.get("_controller"), **browser_scope.image_grant(cycle))
     if cycle.get("browser_origins"):
         scope["browser_origins"] = list(cycle["browser_origins"])
     return scope

@@ -1,7 +1,7 @@
-"""Read-only recovery after a single approved new-chat click, with delayed business identity.
+"""Goal-driven session preparation across immediate, missing and delayed identity.
 
-The model may authorize a provisional first question only within the original
-grant and the local transition proof. No recovery action here can mutate the page.
+A single approved click may be followed by observation or dismissal of an
+onboarding overlay. No recovery plan can create or send a second time.
 """
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import asyncio
 from dataclasses import dataclass
 from time import monotonic
 
+from .cycle_ui_goals import Recovery
 from . import (cycle_dynamic, cycle_environment as sessions, cycle_first_turn as first, cycle_ui_decision,
                cycle_ui_runner as runner, cycle_ui_sight, cycle_ui_vision as vision)
 
@@ -34,7 +35,7 @@ class Surface:
 
 async def _surface(page, scope, probe):
     await sessions._check_page(page, scope)
-    signal = await page.evaluate(first._STATE)
+    signal = await page.evaluate(first._STATE, True)
     title = await sessions._title(page)
     if title is None:
         status = "missing"
@@ -99,147 +100,12 @@ async def _view(page, scope, goal, state, choices, feedback):
                 controls=controls, target="", experience=[])
 
 
-class Transition:
-    """State kept only between observing the new-chat button and pinning a fresh page."""
-    def __init__(self, probe, document, before, frame):
-        self.probe = probe
-        self.document = document
-        self.before = before
-        self.frame = frame
-
-    @classmethod
-    async def start(cls, page, scope, probe):
-        if not (probe and scope.navigator and scope.allow_writes and probe.env.can_defer):
-            return None
-        if await sessions._active(page, strict=True):
-            return None
-        before = await _surface(page, scope, probe)
-        frame = await vision.capture(page, scope)
-        if before != await _surface(page, scope, probe) or await sessions._active(page, strict=True):
-            raise runner._Unavailable("点击前会话正在切换，未在变化的页面上新建会话。")
-        if before.loading or before.blocked:
-            raise runner._Unavailable("新建前页面仍在更新或有弹窗遮挡，未操作会话。")
-        return cls(probe, await page.evaluate_handle("document"), before, frame)
-
-    async def _still_unmarked(self, page, scope):
-        await sessions._check_page(page, scope)
-        if not await self.document.evaluate("d => d === document"):
-            raise runner._Unavailable(_REPLACED)
-        if await sessions._active(page, strict=True):
-            return False
-        return await page.evaluate(first._STATE) not in ("explicit", "route", "welcome")
-
-    async def recover(self, page, scope):
-        """Return False if standard ID/blank-page verification can take over."""
-        nav, probe = scope.navigator, self.probe
-        feedback = "new_clicked_once"
-        invalid = waits = checks = 0
-        visual_used = False
-        route = page.url
-        await asyncio.sleep(.15)
-        for _ in range(6):
-            if not await self._still_unmarked(page, scope):
-                return False
-            if page.url != route:
-                raise runner._Unavailable(_REPLACED)
-            current = await _surface(page, scope, probe)
-            image = await vision.capture(page, scope)
-            await asyncio.sleep(.18)
-            after = await _surface(page, scope, probe)
-            if not await self._still_unmarked(page, scope):
-                return False
-            comparison = vision.compare(self.frame, image)
-            flags, safe = _evidence(self.before, after, comparison, current == after)
-            choices = ["stop"]
-            if safe:
-                choices.append("proceed")
-            if checks < 2:
-                choices.append("recheck")
-            if waits < 2:
-                choices.append("wait")
-            if comparison["available"] and not visual_used:
-                choices.append("visual")
-            if len(choices) == 1:
-                break
-            state = dict(before=self.before.summary(), after=after.summary(), visual=comparison,
-                         stable=current == after, new_clicked=True, awaiting_first_send=True,
-                         reset_pending=not safe and not checks and not waits and not visual_used)
-            observation = await _view(page, scope, "verify_new", state, choices, feedback)
-            diagram = vision.pair(self.frame, image) if nav.vision else None
-            editor = await first.editor_handle(page) if safe else None
-            try:
-                result = await nav._request(scope, observation, diagram=diagram, evidence=flags)
-            except cycle_ui_decision.ImageRejected:
-                feedback = "image_rejected_use_local"
-                continue
-            await sessions._check_page(page, scope)
-            row = nav.trace[-1]
-            if not result or result["id"] or result["action"] not in choices:
-                invalid += 1
-                if invalid > 1:
-                    raise runner._Unavailable(_reason(after))
-                feedback = "invalid_choice"
-                continue
-            action = result["action"]
-            if action == "stop":
-                row["outcome"] = "stopped"
-                why = "模型未确认新会话，未发送问题。" if safe else _reason(after)
-                raise runner._Unavailable(why)
-            nav.recent.append(action)
-            if action == "proceed":
-                # The model can be slow. Never accept a decision about a previous
-                # document, an earlier title state or an editor with a new draft.
-                if (not await self._still_unmarked(page, scope) or page.url != route
-                        or after != await _surface(page, scope, probe) or not await first.same_editor(page, editor)):
-                    row["outcome"] = "changed"
-                    feedback = "page_changed"
-                    continue
-                probe.transition = True
-                if not await probe.pin(page, scope, unmarked=True):
-                    probe.transition = False
-                    row["outcome"] = "changed"
-                    feedback = "fresh_state_changed"
-                    continue
-                if (not await self._still_unmarked(page, scope) or route != page.url
-                        or after != await _surface(page, scope, probe) or not await first.same_editor(page, editor)):
-                    raise runner._Unavailable("核验期间会话页面已切换，未继续首问。")
-                probe.route, probe.editor = route, editor
-                nav.provisional = True
-                probe.decision = row
-                row["outcome"] = "selected"
-                row["evidence"].append("pending_id")
-                nav.notify("页面已重置，模型选择继续首问。仅发送一次，随后核验新的独立会话标识。")
-                return True
-            row["outcome"] = "observed"
-            if action == "visual":
-                visual_used = True
-                nav.notify("模型选择重新比对新建前后的画面，未重复点击。")
-                await asyncio.sleep(.35)
-                feedback = "visual_refreshed"
-            elif action == "recheck":
-                checks += 1
-                nav.notify("模型选择复查标题、消息区和输入框，未重复点击。")
-                end = monotonic() + 1.6
-                while monotonic() < end:
-                    await asyncio.sleep(.15)
-                    if (not await self._still_unmarked(page, scope) or
-                            after != await _surface(page, scope, probe)):
-                        break
-                feedback = "state_rechecked"
-            else:
-                waits += 1
-                nav.notify("模型选择等待页面更新后重新观察。")
-                await asyncio.sleep(.65 * waits)
-                feedback = "waited"
-        raise runner._Unavailable(_reason(after))
-
-
 async def extend_identity_check(page, scope):
     """The question has been sent. At most one extra read-only observation window."""
     nav = scope.navigator
     state = dict(submitted=True, reply_received=True, waiting_for_id=True)
     view = await _view(page, scope, "verify_identity", state, ["wait", "recheck", "stop"], "identity_pending")
-    decision = await nav._request(scope, view, evidence=["pending_id"])
+    decision = await nav._request(scope, view, evidence=["waiting_id"])
     await sessions._check_page(page, scope)
     if not decision or decision["action"] not in {"wait", "recheck"}:
         if decision:
@@ -248,3 +114,307 @@ async def extend_identity_check(page, scope):
     nav.trace[-1]["outcome"] = "observed"
     nav.notify("首问已发出，仅延长观察以核对新会话标识，未重复发送。")
     return 3 if decision["action"] == "recheck" else 1.5
+
+
+async def _pane(page):
+    areas = page.locator("main,[role=main]").filter(visible=True)
+    if await areas.count() == 1:
+        return await areas.element_handle(timeout=500)
+
+
+async def _capture(page, scope):
+    async with scope.capture_lock:
+        if scope.navigator.screenshot:
+            return await vision.capture(page, scope, pixels=True)
+        return await vision.capture(page, scope)
+
+
+class BeforeClick(runner._Unavailable):
+    """The target became stale before any business action was attempted."""
+
+
+# Sample a fleeting welcome state between slow screenshots and remote decisions.
+# Only the actual trusted click arms this observer. No text or ID is retained.
+_WATCH = r"""(button, {fields, messages, excluded}) => {
+    const visible = el => !el.closest(excluded) && el.getClientRects().length &&
+        el.checkVisibility({opacityProperty:true,visibilityProperty:true});
+    const read = """ + first._STATE + r""";
+    let editor = null;
+    const observe = () => {
+        if (editor || read() !== 'welcome' || Array.from(document.querySelectorAll(messages)).some(visible)) return;
+        const candidates = Array.from(document.querySelectorAll(fields)).filter(visible);
+        if (candidates.length !== 1) return;
+        const field = candidates[0];
+        if (!field.matches(':disabled,[readonly]') && (field.value ?? field.innerText) === '') editor = field;
+    };
+    const observer = new MutationObserver(observe);
+    const start = e => {
+        if (!e.isTrusted || !e.composedPath().includes(button) || read() === 'welcome') return;
+        observer.observe(document.body, {subtree:true,childList:true,attributes:true,
+            attributeFilter:['class','hidden','data-testid','aria-hidden','aria-busy']});
+    };
+    document.addEventListener('click',start,{capture:true,once:true});
+    return {matches: node => node && editor === node && node.isConnected,
+            close: () => { observer.disconnect(); document.removeEventListener('click',start,true); }};
+}"""
+
+
+class Transition:
+    """Hold private DOM handles and old IDs locally. Send only state categories."""
+    def __init__(self, probe, marker, before, document, pane, editor, frame):
+        self.probe = probe
+        self.marker = marker
+        self.before = before
+        self.document = document
+        self.pane = pane
+        self.editor = editor
+        self.frame = frame
+        self.welcome = self.watch = None
+        self.plan = Recovery()
+
+    @classmethod
+    async def run(cls, page, scope, env, probe, handle):
+        from playwright.async_api import Error
+        from contextlib import suppress
+        if not scope.allow_writes or scope.phase != "prepare":
+            raise runner._Unavailable("缺少会话准备授权，未进行新建操作。")
+        probe = probe or first.FirstTurn(env)
+        probe.flexible = probe.allow_missing = False
+        probe.prior.update(await first.history(page))
+        previous = await sessions._active(page, strict=True)
+        if previous:
+            probe.prior.add(previous)
+        before = await _surface(page, scope, probe)
+        if before.blocked or before.loading:
+            raise BeforeClick("点击前页面正在切换或有弹窗，未操作会话。")
+        doc = await page.evaluate_handle("document")
+        pane = await _pane(page)
+        editor = await first.editor_handle(page)
+        watch = None
+        try:
+            frame = await _capture(page, scope)
+            if (before != await _surface(page, scope, probe)
+                    or await sessions._active(page, strict=True) != previous
+                    or not await doc.evaluate("doc => doc === document")):
+                raise BeforeClick("点击前会话正在切换，未在变化的页面上新建会话。")
+            session = cls(probe, previous, before, doc, pane, editor, frame)
+            env.emit("只点击一次新建，随后根据会话区域、标题和标识变化调整核验方式。")
+            if env.can_defer and before.signal != "welcome":
+                from . import cycle_chat_controls
+                watch = session.watch = await handle.evaluate_handle(_WATCH, dict(
+                    fields=cycle_chat_controls._FIELD, messages=sessions._SURFACE_MESSAGES,
+                    excluded=sessions._SURFACE_EXCLUDE))
+            await scope.navigator.activate_new(page, scope, handle)
+            await session.recover(page, scope)
+        finally:
+            if watch:
+                with suppress(Error):
+                    await watch.evaluate("w => w.close()")
+            for item in (doc, pane, editor, watch):
+                if item:
+                    with suppress(Error):
+                        await item.dispose()
+
+    async def sample(self, page, scope):
+        await sessions._check_page(page, scope)
+        if not await self.document.evaluate("d => d === document"):
+            raise runner._Unavailable(_REPLACED)
+        marker = await sessions._active(page, strict=True)
+        current = await _surface(page, scope, self.probe)
+        if (current.signal == "welcome" and self.before.signal != "welcome" and not current.messages
+                and current.editor and not current.blocked and not current.loading):
+            # The panel may vanish during model inference or selection. Associate
+            # the observation with the actual editor, never a different document.
+            if not self.welcome:
+                self.welcome = await first.editor_handle(page)
+        return current, marker, page.url
+
+    async def classify(self, page, current, marker, comparison, stable):
+        proof, base = _evidence(self.before, current, comparison, stable)
+        evidence = set(proof)
+        env = self.probe.env
+        identity = ("absent" if not marker else "stale" if marker == self.marker else
+                    "history" if marker in self.probe.prior else "fresh")
+        if identity == "history":
+            raise runner._Unavailable("新建后页面指向其他历史会话，未在该会话中发送。")
+        if identity == "stale":
+            evidence.add("stale_id")
+        if identity == "fresh":
+            evidence.add("fresh_id")
+        welcome = self.welcome and await first.same_editor(page, self.welcome)
+        if not welcome and self.watch and current.editor:
+            editor = await first.editor_handle(page)
+            welcome = editor and await self.watch.evaluate("(w, node) => w.matches(node)", editor)
+        if welcome:
+            evidence.add("welcome")
+        ready = current.signal in {"explicit", "route"} and current.signal != self.before.signal
+        if ready:
+            evidence.add("ready")
+        # An unrelated re-render of only the editor is not a new conversation.
+        if (self.pane and self.editor and current.editor and self.before.editor
+                and not await self.pane.evaluate("e => e.isConnected")
+                and not await self.editor.evaluate("e => e.isConnected")):
+            pane, editor = await _pane(page), await first.editor_handle(page)
+            if pane and editor and await pane.evaluate("(root, control) => root.contains(control)", editor):
+                evidence.add("composer_reset")
+        absent = current.title == "missing"
+        if absent:
+            evidence.add("title_absent")
+        if self.plan.attempts:
+            evidence.add("replanned")
+        clean = (stable and not current.messages and not current.blocked and not current.loading
+                 and current.title in {"missing", "empty", "default"}
+                 and (not absent or env.initial_title is None))
+        if identity == "fresh":
+            # Existing-chat setup, uploads and multi-turn plans always require
+            # a new business ID. They cannot proceed on deferred evidence.
+            safe = clean and (not absent or not env.can_defer or (current.editor and (welcome or ready)))
+        elif not env.can_defer or not clean or not current.editor or current.signal == "active":
+            safe = False
+        elif identity == "stale":
+            # A stale DOM badge is never an ID to bind. A canonical old-chat
+            # route, uncleared messages or a mere input redraw veto submission.
+            on_chat = await page.evaluate(r"""() => {
+                const path = /^#!?\//.test(location.hash) ? location.hash.split('?')[0] : location.pathname;
+                return /\/(?:chats?|conversations?|c)\/(?!new\/?$)[^/]+\/?$/i.test(path);
+            }""")
+            safe = (not on_chat and "title_reset" in evidence and
+                    (comparison["title_changed"] or "messages_cleared" in evidence))
+        else:
+            proof_of_reset = bool(evidence.intersection({"welcome", "ready", "composer_reset"}))
+            safe = base or (proof_of_reset and (not absent or welcome or ready)) or (
+                "title_reset" in evidence and ("messages_cleared" in evidence or comparison["title_changed"]))
+        if safe:
+            evidence.discard("unchanged")
+        return evidence, bool(safe), identity
+
+    async def commit(self, page, scope, sample, editor, evidence, row):
+        after, marker, route = sample
+        probe, nav = self.probe, scope.navigator
+        if await self.sample(page, scope) != sample:
+            return False
+        if "fresh_id" in evidence:
+            if after.title == "missing" and probe.env.can_defer:
+                # A preallocated ID cannot substitute for a missing precondition.
+                # Store absence only with an independently verified fresh surface.
+                if not editor or not await first.same_editor(page, editor):
+                    return False
+                probe.env.absent_on_entry = True
+            if marker in probe.prior:
+                return False
+            probe.env.bind(scope, marker)
+            row["evidence"].append("prebound_id")
+            row["outcome"] = "selected"
+            return True
+        if not await first.same_editor(page, editor):
+            return False
+        probe.stale = marker
+        probe.allow_missing = "title_absent" in evidence
+        probe.transition = probe.flexible = True
+        if not await probe.pin(page, scope):
+            return False
+        if (route != page.url or (after.title == "missing") != probe.title_absent
+                or not await first.same_editor(page, editor)
+                or not await self.document.evaluate("doc => doc === document")):
+            raise runner._Unavailable("确认期间页面或编辑器已变化，未继续首问。")
+        probe.route, probe.editor = route, editor
+        nav.provisional = True
+        probe.decision = row
+        row["outcome"] = "selected"
+        row["evidence"].append("pending_id")
+        nav.notify("页面已重置，模型选择继续首问。仅发送一次，随后核验新的独立会话标识。")
+        return True
+
+    async def recover(self, page, scope):
+        nav, plan = scope.navigator, self.plan
+        for _ in range(7):
+            sample = await self.sample(page, scope)
+            if sample[0].blocked and not plan.attempts.get("uncover"):
+                # Never authorize arbitrary dialog clicks. Only the same
+                # non-sensitive onboarding controls as during normal exploration.
+                controls = await cycle_ui_sight.observe(page, scope, "uncover")
+                if any("dismiss" in c.actions for c in controls):
+                    await nav.pick(page, scope, "uncover")
+                    plan.record("uncover", "overlay_dismissed")
+                    continue
+            image = await _capture(page, scope)
+            await asyncio.sleep(.31)
+            updated = await self.sample(page, scope)
+            current, marker, route = updated
+            comparison = vision.compare(self.frame, image)
+            flags, safe, identity = await self.classify(page, current, marker, comparison, updated == sample)
+            choices = plan.choices(safe, comparison["available"])
+            reason = _reason(current)
+            if not self.probe.env.can_defer and identity != "fresh":
+                reason = "当前计划包含首问以外的操作，必须先取得新的会话标识，未继续执行。"
+            elif identity == "stale" and not safe and not current.messages:
+                reason = "旧会话标识仍在，缺少独立的会话重置证据，未在历史会话中发送。"
+            if updated != sample:
+                reason = "新建后页面未稳定，无法确认本次会话，未重复点击或发送。"
+            if len(choices) == 1:
+                break
+            state = dict(before=self.before.summary(), after=current.summary(), visual=comparison,
+                         stable=updated == sample, new_clicked=True, identity=identity,
+                         awaiting_first_send=self.probe.env.can_defer, welcome_seen="welcome" in flags,
+                         composer_reset="composer_reset" in flags, reset_pending=not safe and not plan.attempts,
+                         obstacle=_obstacle(current, identity, updated == sample))
+            observation = await _view(page, scope, "verify_new", state, choices, plan.feedback)
+            editor = await first.editor_handle(page) if safe and current.editor else None
+            diagram = vision.pair(self.frame, image) if nav.vision else None
+            screenshot = vision.screenshot_pair(self.frame, image) if nav.screenshot else None
+            state["image_mode"] = "screenshot" if screenshot else "diagram" if diagram else "local"
+            try:
+                result = await nav._request(scope, observation, diagram=diagram, screenshot=screenshot, evidence=flags)
+            except cycle_ui_decision.ImageRejected:
+                plan.record("image", "image_rejected_use_local")
+                continue
+            await sessions._check_page(page, scope)
+            row = nav.trace[-1]
+            if not result or result["id"] or result["action"] not in choices:
+                if plan.record("invalid", "invalid_choice") > 1:
+                    raise runner._Unavailable("主控连续返回不可用的核验动作，未重复点击。")
+                continue
+            action = result["action"]
+            if action == "stop":
+                row["outcome"] = "stopped"
+                row["diagnostic"] = "模型未确认新会话，未发送问题。" if safe else reason
+                raise runner._Unavailable(row["diagnostic"])
+            nav.recent.append(action)
+            if action == "proceed":
+                if await self.commit(page, scope, updated, editor, flags, row):
+                    return
+                row["outcome"] = "changed"
+                plan.record("changed", "fresh_state_changed")
+                continue
+            row["outcome"] = "observed"
+            if action == "visual":
+                plan.record(action, "visual_refreshed")
+                nav.notify("模型选择重新比对新建前后的画面，未重复点击。")
+                await asyncio.sleep(.35)
+            elif action == "recheck":
+                plan.record(action, "state_rechecked")
+                nav.notify("模型选择复查当前会话及输入状态，未重复点击。")
+                end = monotonic() + 1.6
+                while monotonic() < end:
+                    if updated != await self.sample(page, scope):
+                        break
+                    await asyncio.sleep(.15)
+            else:
+                await asyncio.sleep(.65 * plan.record(action, "waited"))
+        raise runner._Unavailable(reason)
+
+
+def _obstacle(surface, identity, stable):
+    if surface.blocked:
+        return "overlay"
+    if not stable or surface.loading:
+        return "changing"
+    if surface.messages:
+        return "prior_messages"
+    if not surface.editor:
+        return "editor"
+    if identity == "stale":
+        return "old_identity"
+    if surface.title in {"missing", "mismatch", "populated"}:
+        return "title"
+    return "reset"

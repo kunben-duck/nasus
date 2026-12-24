@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field
 
-from . import batch_report, chat_cycle, controller_plan, cycle_store as store
+from . import batch_report, browser_scope, chat_cycle, controller_plan, cycle_store as store
 from .design import Contract
 from .storage import Conflict, encode, new_id, one
 
@@ -86,9 +86,7 @@ def create(db, project, command, key, digest, logins):
                     login_required=bool(command.login_id),
                     auto_regress=cycle["auto_regress"])
     if command.ui_agent:
-        manifest["ui_agent"] = True
-        if command.ui_vision:
-            manifest["ui_vision"] = True
+        manifest.update(ui_agent=True, **browser_scope.image_grant(cycle))
     if cycle.get("browser_origins"):
         manifest["browser_origins"] = cycle["browser_origins"]
     if command.chat:
