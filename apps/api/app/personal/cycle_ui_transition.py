@@ -293,7 +293,8 @@ class Transition:
             # route, uncleared messages or a mere input redraw veto submission.
             on_chat = await page.evaluate(r"""() => {
                 const path = /^#!?\//.test(location.hash) ? location.hash.split('?')[0] : location.pathname;
-                return /\/(?:chats?|conversations?|c)\/(?!new\/?$)[^/]+\/?$/i.test(path);
+                return /\/(?:chats?|conversations?|c)\/(?!new\/?$)[^/]+\/?$/i.test(path)
+                    || !!(""" + sessions._ROUTE_ID + """)(location);
             }""")
             safe = not on_chat and independent(evidence) and (
                 "messages_cleared" in evidence or comparison["title_changed"])

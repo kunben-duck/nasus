@@ -4,8 +4,9 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 
-from . import (case_output, controller_actions, controller_loop, controller_plan, cycle_events, cycle_experience,
-               cycle_frames, cycle_quality, cycle_schedule, cycle_store as store, cycle_ui, delegate_runtime, node_output)
+from . import (case_output, controller_actions, controller_loop, controller_plan, cycle_business, cycle_events,
+               cycle_experience, cycle_frames, cycle_login, cycle_quality, cycle_schedule, cycle_store as store,
+               cycle_ui, delegate_runtime, node_output)
 from .storage import Conflict, new_id
 
 
@@ -103,6 +104,15 @@ def _case(service, cycle, case, requires, instances=None):
             blocked = str(exc)
     if browser and not cycle.get("browser_authorized") and not blocked:
         raise Conflict("缺少浏览器操作授权。")
+    if cycle.get("login_required") and not blocked:
+        # A resumed task may still refer to a window lost on restart or
+        # rebound by another cycle. Check before any billable interpretation.
+        try:
+            service.logins.require(cycle["project_id"], cycle["origin"], cycle["_login_id"])
+        except cycle_login.LoginRequired as exc:
+            exc.case_id = cid
+            exc.diagnostic.setdefault("write_uncertain", False)
+            raise
     if case.get("auto_ui") and not blocked:
         prepared = _prepare(service, cycle, case, requires)
         if not prepared or service.stop.is_set():
@@ -139,7 +149,11 @@ def _case(service, cycle, case, requires, instances=None):
         with service.ws.transaction(write=True) as db:
             cycle_frames.append(db, cycle["id"], cycle["runs"][-1]["id"], node[0], node[2], meta, jpeg)
 
+    completed_steps = 0
+
     def progress(evidence):
+        nonlocal completed_steps
+        completed_steps = evidence["index"]
         with service.ws.transaction(write=True) as db:
             event(db, cycle, *node, "execution.step", evidence["actual"], evidence)
 
@@ -175,7 +189,19 @@ def _case(service, cycle, case, requires, instances=None):
             experience = cycle_experience.Experience.load(service.ws, cycle)
             case = {**case, "_ui_experience": experience, "_ui_event": ui_event,
                     "_decision_event": decision_event}
-        result = _invoke(cycle, skill, action, service, cycle, case, progress, frame)
+        try:
+            result = _invoke(cycle, skill, action, service, cycle, case, progress, frame)
+        except cycle_login.LoginRequired as exc:
+            exc.case_id = cid
+            # A later read may report no write of its own. The entire case
+            # resumes at step one, so include any earlier mutating step.
+            if not browser:
+                exc.diagnostic["step"] = min(completed_steps + 1, len(case["steps"]))
+            previous = case["steps"][:completed_steps]
+            wrote = cycle_business.requires_write(previous) if browser else any(s["method"] != "GET" for s in previous)
+            if wrote:
+                exc.diagnostic["write_uncertain"] = True
+            raise
     if result["case_id"] != cid:
         raise Conflict("用例执行结果与本轮授权编号不一致。")
     status = {"passed": "completed", "failed": "failed", "unverified": "unknown"}[result["status"]]

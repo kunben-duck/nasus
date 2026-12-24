@@ -535,10 +535,14 @@ def act(db, cycle, command, *, logins=None):
                 or cycle["login_resume"] not in {"queued", "waiting_fix", "awaiting_signoff"}
                 or command.cases or command.auto_cases):
             raise Conflict("当前任务不需要重新授权登录。")
-        if cycle["allow_writes"] and cycle["login_resume"] == "queued" and not command.confirm_repeat:
+        # Older checkpoints carry no write outcome. Require an explicit
+        # acknowledgement unless the interrupted case is known not to have written.
+        if (cycle["allow_writes"] and cycle["login_resume"] == "queued" and not command.confirm_repeat
+                and cycle.get("login_diagnostic", {}).get("write_uncertain") is not False):
             raise Conflict("本轮可能已经写入数据，请核实中断用例并明确同意重新执行。")
         _require_login(logins, cycle["project_id"], cycle["origin"], command.login_id)
         cycle.update(_login_id=command.login_id, status=cycle["login_resume"], login_resume="", login_message="")
+        cycle.pop("login_diagnostic", None)
         record(cycle, "已重新授权同源专用登录窗口，保留原测试范围与完成记录", run_id=run["id"])
         return
     if command.login_id or command.confirm_repeat:

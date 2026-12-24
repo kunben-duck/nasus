@@ -80,6 +80,10 @@ def _reject(scene, code, reason):
 def layout(cycle, scenes):
     """Build logical instances before sharing analysis. Invalid peers never own a new slot."""
     if not enabled(cycle):
+        for scene in scenes.values():
+            if cycle_business.requires_fresh(scene["rule"]):
+                _reject(scene, "shared_target" if cycle.get("allow_writes") else "write_denied",
+                        "新建会话需要写入和独立会话准备授权，不能在当前会话中代发。")
         return
     d = cycle["delegation"]
     forbidden = set()
@@ -115,7 +119,7 @@ def layout(cycle, scenes):
                        if scenes[k].get("environment")}
             # A graph edge to another conversation reuses its exact business
             # instance, unless this AC explicitly requires an empty context.
-            if _EMPTY.search(_plain(rule)):
+            if _EMPTY.search(_plain(rule)) or cycle_business.requires_fresh(rule):
                 parents.clear()
             if len(parents) > 1:
                 _reject(scene, "ambiguous_session", "前置场景指向多个会话，无法唯一确定应续用的实例。")
@@ -132,7 +136,10 @@ def describe(env):
 
 def expected(cycle, case):
     """Rebind a frozen case at dispatch, independent of its supplied environment."""
+    fresh = case.get("auto_ui") and cycle_business.requires_fresh(case.get("basis", ""))
     if not enabled(cycle) or not case.get("auto_ui"):
+        if fresh:
+            raise Conflict("场景要求新建会话，缺少独立会话准备或写入授权。")
         return None
     source, steps = case.get("basis", ""), case.get("steps", [])
     if not conversation(source, steps):
@@ -143,6 +150,8 @@ def expected(cycle, case):
         raise Conflict("会话操作未绑定唯一测试实例，未启动写入。")
     scene = rows[0]
     env = scene["environment"]
+    if fresh and env.get("mode") != "fresh":
+        raise Conflict("场景要求新建会话，不能沿用已有会话。")
     content = cycle_business.plan(source, "")
     if not content or cycle_intent.plan(content, cycle["entry_path"]) != steps:
         raise Conflict("会话操作与原文核对的计划不符，未启动写入。")

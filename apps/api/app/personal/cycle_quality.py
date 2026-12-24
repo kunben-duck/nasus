@@ -453,8 +453,9 @@ def _delegated_scope(cycle, coverage, assessed=()):
                           "| --- | --- | --- | --- | --- | --- |"])
             for card in d["acceptance"]:
                 for check in card["assertions"]:
+                    expected = check["value"] or ("非空" if check["type"] == "expect_reply" else "—")
                     lines.append(_row(check["id"], check["step"], labels[check["type"]], check["selector"] or "—",
-                                      check["value"] or "—", "、".join(map(str, check["evidence"]))))
+                                      expected, "、".join(map(str, check["evidence"]))))
     if coverage is not None:
         numbers = {c["case_id"]: c["number"] for c in cycle["cases"]}
         lines.extend(["", "### 验收条件与断言证据", "",
@@ -496,6 +497,39 @@ def _controller(plan):
     return lines
 
 
+def _authentication(run, assessed):
+    """Explain local recovery decisions without copying login page or transport data."""
+    from .cycle_login_state import diagnostic
+
+    rows = []
+    phases = {"open": "打开页面", "prepare": "准备会话", "action": "执行操作",
+              "idle": "核对窗口", "http": "接口请求", "confirm": "确认登录"}
+    numbers = {case["number"] for case, *_ in assessed}
+
+    def add(raw, label, outcome):
+        item = diagnostic(**raw)
+        position = phases[item["phase"]]
+        if "step" in item:
+            position += f" · 第 {item['step']} 步"
+        reason = item["message"]
+        if "status" in item:
+            reason += f"（HTTP {item['status']}）"
+        rows.append(_row(label, position, outcome, item["code"], reason))
+
+    for record in run.get("login_interruptions", []):
+        if isinstance(record, dict):
+            number = record.get("case_number")
+            add(record, number if isinstance(number, str) and number in numbers else "本轮任务", "暂停后重新确认")
+    for case, result, *_ in assessed:
+        for record in (result or {}).get("login_observations", []):
+            if isinstance(record, dict):
+                add(record, case["number"], "自动复核")
+    lines = ["", "## 统一认证", "", "本轮使用已确认的专用登录窗口。认证复核不替代业务断言。"]
+    if rows:
+        lines += ["", "| 范围 | 阶段 | 处理 | 诊断代码 | 依据 |", "| --- | --- | --- | --- | --- |", *rows]
+    return lines
+
+
 def make_report(cycle, run):
     """Build a frozen assessment. Model notes and historical passes never enter the gate."""
     assessed, blockers = _evaluate(cycle, run)
@@ -533,6 +567,8 @@ def make_report(cycle, run):
     if run.get("reason"):
         lines.extend(["", "本轮原因 " + _md(run["reason"])])
     lines.extend(_network(run, assessed))
+    if cycle.get("login_required"):
+        lines.extend(_authentication(run, assessed))
     if cycle.get("ui_agent"):
         from . import cycle_ui_agent
         lines.extend(cycle_ui_agent.report(assessed))

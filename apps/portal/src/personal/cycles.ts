@@ -158,12 +158,17 @@ export type PreparationReport = {
   current: boolean; run_id: string; at: string; stage: Exclude<Delegation['stage'], 'execution'>
   direct: number; dependent: number; next_step: string; markdown: string
 }
+export type LoginDiagnostic = {
+  code: string; message: string; phase: string
+  status?: number; step?: number; case_number?: string; write_uncertain?: boolean
+}
 export type Cycle = CycleSummary & {
   preparation_report?: PreparationReport
   browser_origins?: string[]
   can_grant_writes?: boolean; write_grant_pending?: boolean
   chat?: { task_id: string; turn_id: string }
   delegation?: Delegation
+  login_diagnostic?: LoginDiagnostic
   login_message?: string; login_resume?: '' | 'queued' | 'waiting_fix' | 'awaiting_signoff'
   auto_ui?: boolean; entry_path?: string; model_planning?: boolean; ui_agent?: boolean; ui_vision?: boolean; ui_screenshot?: boolean; build_source?: 'manual' | 'probe' | 'unknown'
   origin: string; build_path: string; build_field: string; auto_regress: boolean; auto_bug: boolean

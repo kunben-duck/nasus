@@ -1,10 +1,10 @@
 import { startAddress } from './cycleConfig.ts'
-import type { Cycle } from './cycles'
+import type { Cycle, LoginDiagnostic } from './cycles'
 
 export type LoginWindow = {
   state: 'none' | 'opening' | 'pending' | 'ready' | 'expired' | 'failed'
   login_id: string; message: string
-  stage?: string; code?: string; suggestion?: string
+  stage?: string; code?: string; suggestion?: string; diagnostic?: LoginDiagnostic
 }
 
 const names: Record<LoginWindow['state'], string> = {
@@ -12,8 +12,40 @@ const names: Record<LoginWindow['state'], string> = {
   expired: '登录已失效', failed: '窗口启动失败',
 }
 
+export function checkingSso(info: LoginWindow) {
+  return info.state === 'ready' && info.diagnostic?.code === 'sso_checking'
+}
+
 export function loginStatus(info: LoginWindow) {
+  if (checkingSso(info)) return '正在等待单点登录返回…'
+  if (info.state === 'pending' && info.diagnostic) return '原窗口已保留，等待登录确认'
+  if (info.state === 'expired' && info.diagnostic?.code === 'window_closed') return '专用窗口已关闭'
+  if (info.state === 'ready' && info.diagnostic?.code === 'sso_recovered') return '单点登录已恢复'
   return info.state === 'failed' && info.stage === 'navigation' ? '业务入口访问失败' : names[info.state]
+}
+
+const phases: Record<string, string> = {
+  open: '打开页面', prepare: '准备会话', action: '业务操作', idle: '窗口检查',
+  http: '接口请求', confirm: '确认登录',
+}
+
+// Display the local diagnostic only. Never derive a label from a page URL or a login window ID.
+export function loginLocation({ phase, status, step, case_number, code }: LoginDiagnostic) {
+  return [
+    typeof case_number === 'string' && /^(TC-[a-z0-9_-]{1,64}|第 [1-9][0-9]* 条)$/i.test(case_number) && case_number,
+    Object.hasOwn(phases, phase) && phases[phase],
+    step && Number.isSafeInteger(step) && step > 0 && '第 ' + step + ' 步',
+    status && Number.isInteger(status) && status >= 100 && status < 600 && 'HTTP ' + status,
+    typeof code === 'string' && /^[a-z][a-z0-9_]{0,47}$/.test(code) && '诊断代码 ' + code,
+  ].filter(Boolean).join(' · ')
+}
+
+// Keep the same diagnostic after reauthorization without rendering raw event JSON.
+export function loginEvent(detail: string) {
+  try {
+    const diagnostic = JSON.parse(detail)?.login_diagnostic
+    return diagnostic ? loginLocation(diagnostic) : ''
+  } catch { return '' }
 }
 
 // A window number only identifies a dedicated, running window in the local launcher.
@@ -45,6 +77,16 @@ export function loginBinding(choice: LoginChoice, projectId: string, url: string
   return { login_id: choice.id }
 }
 
-export function repeatsWrites(cycle: Pick<Cycle, 'allow_writes' | 'login_resume'>) {
-  return cycle.allow_writes && cycle.login_resume === 'queued'
+type Checkpoint = Pick<Cycle, 'allow_writes' | 'login_resume' | 'login_diagnostic'>
+
+export function repeatsWrites(cycle: Checkpoint) {
+  // Historical interruptions have no write marker. Keep their explicit consent requirement.
+  return cycle.allow_writes && cycle.login_resume === 'queued' && cycle.login_diagnostic?.write_uncertain !== false
+}
+
+export function resumeLogin(cycle: Checkpoint, info: LoginWindow, checked: boolean) {
+  if (info.state !== 'ready' || checkingSso(info) || !info.login_id) return
+  const writes = repeatsWrites(cycle)
+  if (writes && !checked) return
+  return { action: 'reauth' as const, login_id: info.login_id, ...(writes && { confirm_repeat: true }) }
 }

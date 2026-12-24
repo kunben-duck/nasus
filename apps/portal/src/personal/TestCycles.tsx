@@ -303,7 +303,7 @@ export function RunControls({ cycle, send, disabled }: Controls & { cycle: Cycle
       <p>目标 {cycle.environment} · {cycle.origin}{cycle.entry_path} · {cycle.cases.length} 条用例。请先核对测试范围。</p>
       {browser && <PageNetworkNotice />}
       {hasCoverageGap(cycle.delegation) && <p className="cyWarn">本次仅复测已纳入的用例。未覆盖的场景仍会阻止准出。</p>}
-      {cycle.login_required && <p>本次将复用专用窗口的登录，登录失效时暂停并等待你重新登录。</p>}
+      {cycle.login_required && <p>本次将复用专用窗口。单点登录跳转时会先等待自动恢复，需要手动登录时暂停测试并保留窗口。</p>}
       {browser && <p>本次将{cycle.login_required ? '使用专用浏览器' : '重新启动隔离浏览器'}，并在本机保存新的操作画面。</p>}
       {cycle.auto_ui && browser && <p>已生成的步骤保持不变，执行时重新识别页面元素。未生成计划的用例将重新解析。</p>}
       {cycle.ui_agent && browser && <p>本次沿用模型驱动 UI 执行授权，主控模型将收到脱敏的页面摘要，可能多次调用并计费。
@@ -552,7 +552,7 @@ export function ReportView({ cycle, run, latest, path, readOnly, ...controls }: 
       <Suspense fallback={<pre>{report.markdown}</pre>}><MarkdownRenderer content={report.markdown} /></Suspense>
     </div>
     {!readOnly && latest && cycle.status === 'waiting_login' && cycle.login_resume === 'awaiting_signoff' &&
-      <p role="alert" className="cyWarn">登录已失效，本次签署尚未完成。
+      <p role="alert" className="cyWarn">需要确认登录，本次签署尚未完成。
         <button type="button" className="cyLink"
           onClick={() => document.getElementById('cycle-reauth')?.scrollIntoView({ block: 'center' })}>
           前往登录</button>

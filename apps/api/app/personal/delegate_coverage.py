@@ -66,7 +66,8 @@ def _observable(clause):
     if _CONTEXT.search(clause) or clause.endswith(("？", "?")):
         return False
     plain = cycle_intent._QUOTE.sub("□", clause)
-    return bool(_OUTCOME.search(plain) or (_REQUEST.search(plain) and re.search(r"返回|响应|\b[2-5]\d\d\b", plain)))
+    return bool(_OUTCOME.search(plain) or cycle_business.NONEMPTY_REPLY.search(plain)
+                or (_REQUEST.search(plain) and re.search(r"返回|响应|\b[2-5]\d\d\b", plain)))
 
 
 def ui_step(rule, *, min_actions=2):
@@ -347,10 +348,13 @@ def _candidates(rows):
 def _dynamic_links(criterion, expected, rows):
     """A multi-turn exchange needs a single case in the right order, including every observation."""
     required = cycle_intent.plan(expected, "/")
+    fresh = cycle_business.requires_fresh(criterion)
     found = []
     for i, row in enumerate(rows):
         content = row["content"]
-        if (content.get("precondition") or criterion.strip(_END) != row.get("source", "").strip(_END)
+        if (not content.get("steps") or content.get("precondition")
+                or criterion.strip(_END) != row.get("source", "").strip(_END)
+                or fresh != cycle_business.requires_fresh(content["steps"][0]["action"])
                 or any(not case_quality.quoted(step["expected"], criterion) for step in content["steps"])):
             continue
         try:

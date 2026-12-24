@@ -16,6 +16,9 @@ _TITLES = {"capture", "expect_title", "expect_changed", "expect_unchanged", "exp
            "expect_topic"}
 _AT_REPLY = {"expect_changed", "expect_topic"}
 ACTIONS = _TITLES | {"send", "expect_reply", "press", "drag", "upload", "download", "expect_download"}
+# Grant one bounded observation period for a slow first token or active
+# stream. Never click again or extend an idle, unanswered interaction.
+_STREAM_GRACE_SECONDS = 15.
 _MAX_DOWNLOAD_BYTES = 8 * 1024 * 1024
 _TITLE = ('[data-testid="conversation-title"],[data-testid="chat-title"],[data-nasus-title],'
           '[data-conversation-title],[data-chat-title],#conversation-title,#chat-title,.conversation-title,.chat-title,'
@@ -26,7 +29,7 @@ _PLACEHOLDER = re.compile(r"^(?:(?:正在)?(?:生成|思考|回答|加载|回复
                           r"(?:thinking|loading|typing|generating|processing)(?: response)?)?[\s.。…·]*$", re.I)
 _TITLE_LOADING = re.compile(r"^(?:正在)?(?:生成|总结|加载)(?:会话|对话)?标题(?:中)?[\s.。…·]*$")
 MASK = (_TITLE + ',' + _REPLIES + ',' + cycle_ui_titles.MASK +
-        ',[role=log],[aria-live],[data-message-author-role],h1,[role=heading],'
+        ',[role=log],[aria-live],[data-message-author-role],user-query,model-response,h1,[role=heading],'
         '[data-role=user],[data-message-role=user],[data-author=user],.user-message,#title,[data-testid=title],'
         '[aria-label$="标题"],[aria-label$="title" i],'
         'aside,nav,[role=navigation],[data-testid=conversation-list]')
@@ -135,7 +138,7 @@ class State:
 
     def wait_seconds(self):
         if self.action == "send":
-            return runner.REPLY_SECONDS
+            return runner.REPLY_SECONDS + _STREAM_GRACE_SECONDS
         if self.immediate_topic and self.action in _AT_REPLY:
             return 0
         if self.chat_started and self.action in _TITLES - {"capture", "expect_unchanged"}:
@@ -664,7 +667,8 @@ async def _await_reply(page, scope, state, button, control, prior, message):
     pending = scope.environment.first_turn if scope.environment else None
     end = monotonic() + runner.REPLY_SECONDS
     seen, since = None, monotonic()
-    while monotonic() < end:
+    extended = False
+    while True:
         scope.check()
         if pending:
             await pending.observe(page, scope)
@@ -675,6 +679,13 @@ async def _await_reply(page, scope, state, button, control, prior, message):
         busy = (scope.reply_requests or (not state.immediate_topic and
                 await page.locator(_BUSY).filter(visible=True).count())
                 or await page.get_by_role("button", name=_STOP).count())
+        if monotonic() >= end:
+            if extended or not (busy or latest != prior and latest[1] and latest[1] != message.strip()
+                                and monotonic() - since < .7):
+                break
+            extended = True
+            end += _STREAM_GRACE_SECONDS
+            state.recover("回复仍在生成或尚未稳定，延长一次观察时间，不重复发送。")
         if latest != seen or busy:
             seen, since = latest, monotonic()
         elif (latest[0] >= prior[0] and latest != prior and latest[1] and latest[1] != message.strip()
@@ -750,8 +761,10 @@ async def perform(page, scope, step, *, selected=None):
     if action in _TITLES:
         return await _compare(page, scope, step)
     if action == "expect_reply":
-        if not state.reply:
+        if not state.reply.strip():
             raise runner._Unavailable("尚未获得本轮独立回复。")
+        if not step.value:
+            return f"第 {state.turns} 轮已核对本次提问的助手回复非空。"
         if step.value not in state.reply:
             raise runner._AssertionMismatch("本轮新回复未包含预期内容。")
         return f"第 {state.turns} 轮回复已通过核对。"

@@ -57,7 +57,7 @@ def wait_for_sessions(cycle):
     """No model call or UI exploration can replace a missing grant."""
     d = cycle["delegation"]
     writes = cycle["allow_writes"]
-    reason = ("多个首问需要分别新建会话，当前未授权独立会话准备。" if writes else
+    reason = ("当前场景需要新建会话，尚未授权独立会话准备。" if writes else
               "当前周期未授权浏览器写入，无法新建会话和发送问题。")
     d["scenarios"] = [
         dict(id=card["id"], rule=rule, depends_on=[], status="blocked", access="write",

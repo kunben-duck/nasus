@@ -1,7 +1,7 @@
 """Select independent, host-bound business instances at the I/O boundary."""
 from __future__ import annotations
 
-from . import delegate_runtime
+from . import cycle_business, delegate_runtime
 from .storage import Conflict
 
 
@@ -43,6 +43,9 @@ def suspend(service, cycle, instances):
 def instance(cycle, case):
     """A label alone can neither grant a write nor authorize parallel execution."""
     env = case.get("environment")
+    if (case.get("auto_ui") and (not env or env.get("mode") != "fresh")
+            and any(cycle_business.requires_fresh(s["action"]) for s in case.get("content", {}).get("steps", []))):
+        raise Conflict("该场景要求新建独立会话，缺少对应的会话准备计划，未发送。")
     if not env and not (cycle.get("prepare_sessions") and case.get("auto_ui")):
         return None
     from . import delegate_environment

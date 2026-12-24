@@ -45,7 +45,7 @@ def _heading(text):
 
 def _action(line):
     line = cycle_business._LABEL.sub("", line)
-    return _ACTION.match(cycle_business._MODE.sub("", line))
+    return cycle_business.requires_fresh(line) or _ACTION.match(cycle_business._MODE.sub("", line))
 
 
 def _notes(line):
@@ -69,15 +69,20 @@ def _row(source, heading, cycle, index):
     if not content or len(content["steps"]) != 1:
         return None
     steps = cycle_intent.plan(content, cycle["entry_path"])
-    if not cycle_business.first_turn(steps):
-        return None
+    d = cycle["delegation"]
+    title_check = cycle_business.first_turn(steps)
+    if not title_check:
+        # A title note or a later clarification may impose extra requirements.
+        # Only specialize a complete, explicit new-chat instruction.
+        if (not cycle_business.requires_fresh(source) or not cycle_business.reply_turn(steps)
+                or d.get("answers") or "标题" in cycle_intent._QUOTE.sub("", d["requirement"])):
+            return None
     mode = cycle_business.dialogue_mode(steps, heading)
     if not mode:
         return None
-    d = cycle["delegation"]
     cycle_business.validate_targets(steps, source, True, "\n".join([d["requirement"], *d.get("answers", [])]))
     signature = delegate_environment.submission(source, steps)
-    title = f"{mode} · 首问回复与标题 · {index}"
+    title = f"{mode} · 首问回复{'与标题' if title_check else ''} · {index}"
     content["title"] = title
     return dict(point=title, source=source, content=content), signature, mode
 
@@ -138,9 +143,11 @@ def pending_rules(cycle):
             or cycle["delegation"].get("answers")):
         return []
     rows = _parse(cycle)
-    # A single interaction may intentionally use the current page. Only a
-    # complete set of independent first turns requires separate sessions.
-    return [r["source"] for r in rows] if len(rows) > 1 else []
+    # A single interaction may use the current page unless it explicitly
+    # requests a new conversation.
+    if len(rows) > 1 or any(cycle_business.requires_fresh(r["source"]) for r in rows):
+        return [r["source"] for r in rows]
+    return []
 
 
 def _parse(cycle):
@@ -149,7 +156,7 @@ def _parse(cycle):
             or (d.get("decisions") and not d.get("answers"))):
         return []
     brief = d["requirement"]
-    if "回复" not in brief or "标题" not in brief or len(brief) > 24000:
+    if "回复" not in brief or len(brief) > 24000:
         return []
     groups, notes = [], []
     heading, body, outcomes = None, [], False
@@ -159,7 +166,8 @@ def _parse(cycle):
         if not text:
             continue
         line = delegate_coverage._BULLET.sub("", text)
-        if _ASSERT.match(line) or re.fullmatch(r"预期(?:结果)?[：:]", line):
+        if (_ASSERT.match(line) or re.fullmatch(r"预期(?:结果)?[：:]", line)
+                or cycle_business.NONEMPTY_REPLY.fullmatch(line.rstrip("。"))):
             if not body:
                 return []
             outcomes = True

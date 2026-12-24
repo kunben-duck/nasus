@@ -44,7 +44,7 @@ function Condition({ item, lines, expanded }: { item: Acceptance; lines: number[
           <small>{key} · 第 {step} 步</small>
           <div><strong>{assertionLabels[type] ?? type}</strong>{selector && ' · ' + selector}
             {value ? ' · ' + (type === 'expect_reply' ? '包含“' + value + '”' : value)
-              : type === 'expect_value' && ' · 空值'}</div>
+              : type === 'expect_reply' ? ' · 非空' : type === 'expect_value' && ' · 空值'}</div>
           <small>依据 · {refs.map(ref => locations[ref - 1] ?? '未找到证据 #' + ref).join('、') || '未关联原文'}</small>
         </li>)}</ul>
     </details>}

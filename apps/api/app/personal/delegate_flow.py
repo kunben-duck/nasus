@@ -256,7 +256,7 @@ def _analysis(service, cycle, d, work, brief):
         d["dialogue_contract"] = True
         assessment = dict(criteria=[row["source"] for row in dialogues], questions=[], risks=[],
                           summary=f"已按首问合并 {len(dialogues)} 个独立对话场景，每个场景只发送一次。")
-        quality.output("按授权分别准备空白会话。记录发送前的标题，核对本轮新回复和同一会话的标题变化。")
+        quality.output("按授权分别准备空白会话，核对本次提问收到的新回复。")
         if d["answers"]:
             repair.note(d, quality, "已将共用标题规则绑定到各首问。按补充要求核对空标题和回复稳定时的主题，"
                                     "不再强制原指定词，不刷新或重开。无法在本机确认主题关联时保留为未验证。")
@@ -857,6 +857,10 @@ def _tick(service, snapshot):
             cycle.update(status="queued", _active=False)
             store.save(db, cycle)
             return None
+        if cycle.get("login_required"):
+            # A memory-only check. Never start or repeat a model call when
+            # the authorizing window was closed or rebound between nodes.
+            service.logins.require(cycle["project_id"], cycle["origin"], cycle["_login_id"])
         if cycle.get("_pending_write_grant"):
             delegate_grant.checkpoint(db, cycle)
             store.save(db, cycle)

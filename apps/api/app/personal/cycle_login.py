@@ -16,11 +16,12 @@ from urllib.parse import parse_qsl
 from pydantic import Field
 
 from . import browser_runtime, cycle_ui
+from .cycle_login_state import LoginRequired, diagnostic
 from .design import Contract
 from .storage import Conflict, new_id
 
 _HEADLESS = False
-_EXPIRED = "登录窗口已关闭或登录已失效，请重新登录并确认。"
+_EXPIRED = diagnostic("window_closed")["message"]
 _CLOSED = {"failed", "expired"}
 _CHECK = "请在专用窗口完成登录，回到被测系统的业务页面后再确认。"
 _IDLE = """<!doctype html><meta charset="utf-8"><title>nasus · 测试专用窗口</title>
@@ -33,8 +34,15 @@ async def _parked(route):
     await route.abort()
 
 
-class LoginRequired(Exception):
-    """A recoverable human decision, never a product failure or an automatic retry."""
+async def _park(page):
+    """Install the idle guard only on the dedicated empty tab."""
+    await page.context.route("**/*", _parked)
+    await page.goto("about:blank", wait_until="load", timeout=5000)
+    if page.url != "about:blank" or len(page.context.pages) != 1:
+        raise LoginRequired("park_failed")
+    await page.set_content(_IDLE, timeout=3000)
+    if page.is_closed() or page.url != "about:blank" or len(page.context.pages) != 1:
+        raise LoginRequired("park_failed")
 
 
 class LoginCommand(Contract):
@@ -75,11 +83,48 @@ class _Window:
     page: object = None
     opener: asyncio.Task | None = None
     driver_ready: bool = False
+    issue: dict | None = None
+    rebind: bool = False
+    path: str = field(default="/", repr=False)
+    confirmed_entry: str = field(default="", repr=False)
     closed: asyncio.Event = field(default_factory=asyncio.Event)
 
     def view(self):
         detail = self.failure or dict(message=self.message)
+        if self.issue and not self.failure:
+            detail.update(diagnostic=self.issue, message=self.issue["message"])
         return dict(state=self.state, login_id=self.identifier, **detail)
+
+    def notice(self, item):
+        if self.state == "ready":
+            self.issue = diagnostic(**item)
+
+    async def hand_back(self, exc):
+        """Keep this same tab interactive. No task can reuse it until the user confirms."""
+        if self.state in _CLOSED:
+            return
+        page = self.page
+        if not page or page.is_closed():
+            await self.expire()
+            return
+        self.rebind = self.rebind or self.state == "ready"
+        self.state = "pending"
+        self.issue = diagnostic(**exc.diagnostic)
+        self.message = _CHECK
+        # The owner no longer has page listeners. Remove the idle network
+        # guard as well, including after a failed HTTP probe on a parked tab.
+        try:
+            await page.context.unroute("**/*", _parked)
+            if page.url == "about:blank":
+                from html import escape
+                link = escape(self.origin + self.path, quote=True)
+                await page.set_content(
+                    '<!doctype html><meta charset=utf-8><title>nasus · 等待登录</title>'
+                    '<h2>请核对登录状态</h2><a href="' + link + '">返回被测系统登录</a>'
+                    '<p>回到业务页后，请在 nasus 确认登录。</p>', timeout=3000)
+        except Exception:
+            if self.state not in _CLOSED:
+                self.issue = diagnostic("park_failed", phase="idle")
 
     async def expire(self, message=_EXPIRED, *, failure=None):
         if self.state in _CLOSED:
@@ -87,6 +132,7 @@ class _Window:
                 await self.closed.wait()
             return
         # Keep only the public diagnostic, never the driver's traceback or request details.
+        self.issue = None if failure else diagnostic("window_closed")
         self.failure = failure.detail() if failure else None
         self.state = "failed" if failure else "expired"
         self.message = failure.message if failure else message
@@ -112,6 +158,7 @@ class _Window:
             asyncio.create_task(self.expire())
 
     async def open(self, path):
+        self.path = path
         stage = "driver"
         try:
             if self.state in _CLOSED:
@@ -130,7 +177,13 @@ class _Window:
             if self.state == "opening":
                 self.state, self.message = "pending", _CHECK
         except Exception as exc:
-            # Never expose driver output or a single sign-on redirect URL.
+            # An IdP may start its own navigation before goto commits.
+            # Keep a live web document for the owner, but still diagnose an
+            # actual startup failure (no document, DNS, TLS or driver error).
+            if (stage == "navigation" and self.state == "opening" and not self.page.is_closed()
+                    and isinstance(self.page.url, str) and self.page.url.startswith(("https://", "http://"))):
+                await self.hand_back(LoginRequired("navigation_failed", phase="open", write_uncertain=False))
+                return
             await self.expire(failure=browser_runtime.diagnose(stage, exc))
 
     async def confirm(self):
@@ -145,21 +198,29 @@ class _Window:
                 await page.wait_for_load_state("domcontentloaded", timeout=3000)
                 if len(page.context.pages) != 1 or await cycle_login_ui.is_login(page, self.origin):
                     raise Conflict(_CHECK)
-                if entry(page.url)[0] != self.origin:
+                landing = page.url
+                if entry(landing)[0] != self.origin:
                     raise Conflict(_CHECK)
             except Exception:
                 raise Conflict(_CHECK) from None
             try:
-                await page.context.route("**/*", _parked)
-                await page.goto("about:blank", timeout=5000)
-                await page.set_content(_IDLE, timeout=3000)
+                await _park(page)
                 if self.state != "pending" or page.is_closed():
                     raise LoginRequired()
+                if self.rebind:
+                    # A new grant on the same page cannot silently resume
+                    # another run that holds the previous login identifier.
+                    self.identifier, self.rebind = new_id(), False
+                # Retain only the clean business path confirmed in this
+                # window, never an SSO query, callback or browser state.
+                self.confirmed_entry = landing if "?" not in landing else ""
+                self.issue = None
                 self.state = "ready"
                 self.message = "已确认登录。请保留专用窗口，关闭后需要重新登录。"
             except Exception:
-                await self.expire()
-                raise Conflict(_EXPIRED) from None
+                error = LoginRequired("park_failed", phase="confirm")
+                await self.hand_back(error)
+                raise Conflict(_EXPIRED if self.state in _CLOSED else str(error)) from None
 
 
 class LoginManager:
@@ -213,8 +274,14 @@ class LoginManager:
     def require(self, project, origin, login_id):
         # Memory check only. Never wait for a browser operation under a DB lock.
         window = self._windows.get((project, origin))
-        if self._closed or not window or window.identifier != login_id or window.state != "ready":
-            raise LoginRequired()
+        if self._closed or not window or window.state in _CLOSED:
+            raise LoginRequired("window_closed", write_uncertain=False)
+        if window.identifier != login_id:
+            raise LoginRequired("window_changed", write_uncertain=False)
+        if window.state != "ready":
+            if window.issue:
+                raise LoginRequired(**{**window.issue, "write_uncertain": False})
+            raise LoginRequired("not_confirmed", write_uncertain=False)
 
     async def _use(self, cycle, action):
         key = cycle["project_id"], cycle["origin"]
@@ -225,23 +292,31 @@ class LoginManager:
             self.require(*key, identifier)
             page = window.page
             try:
-                if page.is_closed() or page.url != "about:blank" or len(page.context.pages) != 1:
-                    raise LoginRequired()
+                if page.is_closed():
+                    raise LoginRequired("window_closed", write_uncertain=False)
+                if len(page.context.pages) != 1:
+                    raise LoginRequired("extra_tabs", write_uncertain=False)
+                if page.url != "about:blank":
+                    raise LoginRequired("tab_changed", write_uncertain=False)
+                window.issue = None
                 return await action(page)
-            except LoginRequired:
-                await window.expire()
+            except LoginRequired as exc:
+                await window.hand_back(exc)
                 raise
             except Exception:
                 if page.is_closed() or window.state != "ready":
-                    raise LoginRequired() from None
+                    raise LoginRequired("window_closed") from None
                 raise
 
     def execute_ui(self, cycle, case, progress, *, frame, stopping):
         from . import cycle_login_ui
 
         async def run(page):
+            owner = self._windows[cycle["project_id"], cycle["origin"]]
             return await cycle_login_ui.execute(page, cycle["origin"], case, progress,
-                                                allow_writes=cycle["allow_writes"], frame=frame, stopping=stopping)
+                                                allow_writes=cycle["allow_writes"], frame=frame, stopping=stopping,
+                                                notice=owner.notice, confirmed_entry=(
+                                                    owner.confirmed_entry if case.get("entry_path") == owner.path else ""))
         return self._submit(self._use, cycle, run)
 
     def _fetch(self, cycle, step):

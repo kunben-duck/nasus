@@ -267,6 +267,8 @@ def _compile(content, entry_path, suggestions):
         cycle_runner.validate_path(fragment)
     result = [dict(method="UI", **_op("open", path=entry_path), source_step=0, auto=True)]
     from . import cycle_business
+    if len(content["steps"]) > 1 and any(cycle_business.requires_fresh(row["action"]) for row in content["steps"]):
+        raise ValueError("新会话只在用例开始时准备一次，请将独立首问拆分为不同用例。")
     position = 0
 
     def proposal(index):

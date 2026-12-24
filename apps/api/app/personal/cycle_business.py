@@ -19,7 +19,7 @@ _LABEL = re.compile(r"^(?:(?:场景|验收条件)\s*(?:\d+|[一二三四五六�
 _MODE_NAME = r"(?:普通对话|默认对话|知识问答|智能体对话|Agent对话|[\w-]{1,24} Agent)"
 # Reviewed evidence may keep a mode heading on its own line. Preserve it
 # in the quote and check it against the actual clicks in compile_step.
-_MODE = re.compile(rf"^({_MODE_NAME})(?:\s*[：:]|[ \t]*\r?\n)\s*(?=点击|单击|发送|提问|在[“\"「])")
+_MODE = re.compile(rf"^({_MODE_NAME})(?:\s*[：:]|[ \t]*\r?\n)\s*(?=点击|单击|发送|提问|先?新建|先?创建|在[“\"「])")
 _AGENT_TRIGGER = re.compile(rf"(?:点击|单击)\s*({_LITERAL})\s*(?:按钮)?(?:后)?")
 _AGENT_CHOICE = re.compile(rf"(?:再)?选择\s*({_LITERAL})\s*(?:选项)?")
 # Merely rendering a control named “上传” must not produce an upload operation.
@@ -32,10 +32,17 @@ _NEXT_TURN = re.compile(r"[，,]\s*(?=(?:再|接着|随后)?(?:发送|提问))")
 _VERBS = {"upload": r"上传", "download": r"下载|导出|点击", "send": r"发送|提问",
           "drag": r"拖动|拖拽", "press": r"按下?", "click": r"点击|单击"}
 _SETUP = re.compile(r"^(?:在)?(已有会话|现有会话|会话已存在|会话不存在|没有会话|无会话)(?:中|里|时)?[，,]?\s*")
+_FRESH = re.compile(r"^(?:先)?(?:新建|创建)(?:一个)?(?:独立的?)?新?(?:会话|对话)"
+                    r"\s*(?:(?:之后|后)[，,]?|[，,]|并(?:且)?)\s*")
 _SPLIT = re.compile(r"(?:之后|后|时)?\s*(?:[，,；;。\n]|然后|并且|且|并(?!非))\s*|(?:之后|后|时)\s*")
 _TITLE = r"(?:原有?|当前|已有|现有|新建的?|自动新建的?)?(?:会话的?|对话的?)?标题"
 _SUBJECT = rf"(?:{_TITLE}|{_LITERAL})"
-_REPLY = r"(?:最后(?:一轮|一条)?(?:的)?)?(?:系统|模型)?回复"
+_REPLY = r"(?:最后(?:一轮|一条)?的?)?(?:(?:系统|模型|助手|AI\s*助手)的?)?回复"
+NONEMPTY_REPLY = re.compile(
+    rf"(?:等待)?(?:本(?:次|轮)(?:提问|问题|消息)?的?)?(?:收到|获得|有)?(?:一条|1条)?的?"
+    rf"(?:非空的?{_REPLY}|{_REPLY}(?:内容)?(?:应)?(?:非空|不为空))")
+_REPLY_RESULT = re.compile(
+    rf"(?:收到|获得|有)?{_REPLY}(?:应?(?:包含|含有)\s*({_LITERAL}))?|{NONEMPTY_REPLY.pattern}")
 _DOWNLOAD = re.compile(rf"(?:成功)?下载(?:成功|到)?(?:的)?(?:文件)?(?:(?:名)?(?:为|是)?\s*({_FILE}))?")
 _INPUT = rf"(?:在\s*({_LITERAL})\s*(?:输入框|文本框)?(?:中|内)?)?"
 _SEND = re.compile(rf"{_INPUT}(?:依次|连续|分别)?(?:发送|提问)(?:消息|问题)?\s*[:：]?\s*({_LITERAL})")
@@ -63,6 +70,11 @@ def requires_write(steps):
 
 def relevant(text):
     return bool(_TRIGGER.search(intent._QUOTE.sub("□", text)))
+
+
+def requires_fresh(text):
+    """An explicit new conversation requires separate session authorization."""
+    return isinstance(text, str) and bool(_FRESH.match(_MODE.sub("", _LABEL.sub("", text.strip()))))
 
 
 def _subject(raw, setup):
@@ -143,7 +155,10 @@ def compile_step(row):
     mode = _MODE.match(action)
     if mode:
         action = action[mode.end():]
-    setup = _SETUP.match(action)
+    fresh = _FRESH.match(action)
+    if fresh:
+        action = action[fresh.end():]
+    setup = None if fresh else _SETUP.match(action)
     captures, assertions = {}, []
     if setup:
         captures["会话标题"] = "empty" if setup[1] in {"会话不存在", "没有会话", "无会话"} else ""
@@ -179,9 +194,11 @@ def compile_step(row):
             if not label:
                 raise ValueError("字符上限缺少对应的断言对象。")
             op = intent._op("expect_length", label, match[2])
-        elif match := re.fullmatch(rf"(?:收到|获得|有)?{_REPLY}(?:(?:应)?(?:包含|含有)\s*({_LITERAL})|非空|不为空)?", part):
+        elif match := _REPLY_RESULT.fullmatch(part):
             if actions[-1]["action"] != "send":
                 raise ValueError("回复断言须对应刚发出的消息。")
+            if match[1] and not intent._text(match[1]).strip():
+                raise ValueError("回复包含的预期内容不能为空。")
             op = intent._op("expect_reply", value=intent._text(match[1] or ""))
         else:
             if (intent._QUOTE.fullmatch(part) or re.match(r"^(?:下载|发送|提问|上传|回复|最后一轮回复)", part)):
@@ -199,8 +216,10 @@ def compile_step(row):
         captures[label] = "empty"
         assertions[-1] = intent._op("expect_topic", label)
     ops = [intent._op("capture", k, v) for k, v in captures.items()] + actions + assertions
-    if mode and (not first_turn(ops) or not dialogue_mode(ops, mode[1])):
-        raise ValueError("对话模式与首问操作不一致。")
+    if mode or fresh:
+        complete = first_turn(ops) or (fresh and reply_turn(ops))
+        if not complete or not dialogue_mode(ops, mode[1] if mode else ""):
+            raise ValueError("对话模式与首问操作不一致。")
     return ops if dynamic(ops) else None
 
 
@@ -220,6 +239,11 @@ def _split(text):
                 return pair
         except ValueError:
             continue
+
+
+def reply_turn(steps):
+    """One send and one reply, with no implied baseline or title comparison."""
+    return [s["action"] for s in steps if s["action"] not in {"open", "click"}] == ["send", "expect_reply"]
 
 
 def first_turn(steps):
@@ -246,16 +270,17 @@ def draft(rule):
     from . import delegate_coverage
     if delegate_coverage.evidence_text(rule) != rule:
         return None
-    # A first question, its reply and its title can be written on separate
+    # A first question, its reply and any title checks can be written on separate
     # lines. Keep the actual separators in both excerpts, including newlines.
     # Only group one complete turn. A later action must not become a check.
-    if ("\n" in rule or "。" in rule.rstrip("。")) and "回复" in rule and "标题" in rule:
+    if (("\n" in rule or "。" in rule.rstrip("。")) and "回复" in rule
+            and ("标题" in rule or requires_fresh(rule))):
         if pair := _split(rule):
             try:
                 ops = intent.plan(dict(steps=[pair]), "/")
             except ValueError:
                 ops = []
-            if first_turn(ops):
+            if first_turn(ops) or (requires_fresh(rule) and reply_turn(ops)):
                 return [pair]
     rows = []
     for clause in delegate_coverage._clauses(rule):

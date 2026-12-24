@@ -17,7 +17,8 @@ from uuid import uuid4
 from apps.api.app.personal import (agent_model, agent_service, agent_store, cycle_events,
                                    cycle_quality, cycle_service, provider, storage)
 from apps.api.personal_tests import (test_p23_exweb as exweb, test_p31_exweb as recovery,
-                                     test_p36_exweb as p36, test_p43_exweb as p43)
+                                     test_p36_exweb as p36, test_p43_exweb as p43,
+                                     test_p47_exweb as p47)
 from apps.api.personal_tests.test_p19_dialogue import BRIEF
 
 
@@ -35,7 +36,9 @@ def controller():
 def exercise(site, layout, output, model):
     """Record actual model responses separately from browser outcomes and server writes."""
     site.ui.layout = layout
-    site.title = "Ex-Web 首问与会话标题 · " + layout
+    simple = layout == "simple"
+    count = 1 if simple else 2
+    site.title = "Ex-Web 新会话首问 · 非空回复" if simple else "Ex-Web 首问与会话标题 · " + layout
     site.chats.clear()
     for server in (site.api, site.ui, site.answers, site.assets):
         server.calls.clear()
@@ -43,10 +46,15 @@ def exercise(site, layout, output, model):
     turns = []
     lock = Lock()
     transport = agent_model.post_chat
+    verifier = p47 if simple else next((suite for suite in (p47, p43, p36, recovery)
+                                        if layout in suite.LAYOUTS), None)
+    authenticated = verifier is p47
 
     def observe(url, key, body):
         decision = "UI 测试执行主控" in body["messages"][0]["content"]
         if decision:
+            if authenticated and getattr(site.ui, "in_challenge", False):
+                raise AssertionError("仍在模拟认证页面，未发送模型请求。")
             payload = body["messages"][1]["content"]
             image = isinstance(payload, list)
             if image:
@@ -55,7 +63,7 @@ def exercise(site, layout, output, model):
                 site.assertTrue(payload[1]["image_url"]["url"].startswith("data:image/png;base64,"))
                 payload = payload[0]["text"]
             if any(s in payload for s in ("private-", "127.0.0.1", "法国", "太阳系", "巴黎", "木星", "行星", "上次会话",
-                                          "http://", "https://")):
+                                          "春天", "春风轻拂", "http://", "https://")):
                 raise AssertionError("意外的页面内容，未发送。")
             view = json.loads(payload)
             if image:
@@ -103,9 +111,17 @@ def exercise(site, layout, output, model):
                 turns.append(turn)
         return response
 
+    login = authenticated or layout == "blank"
     with patch.object(agent_model, "post_chat", new=observe):
-        site.start(login=layout == "blank")
+        if simple:
+            p47.start_simple(site)
+        else:
+            site.start(login=login)
+        if authenticated:
+            site.auth_run = p47.LoginRun(site)
         site.assertTrue(fixture.service.run_next())
+        if layout == "resume":
+            site.auth_run.resume()
     detail = fixture.read()
     run, = detail["runs"]
     report = run["report"]
@@ -117,6 +133,9 @@ def exercise(site, layout, output, model):
                           unknown=bool(d.get("response_unknown")), ui_requests=len(turns),
                           new_chats=site.api.calls.count(("POST", "/new")),
                           messages=sum(m == "POST" for m, _ in site.answers.calls))
+        if authenticated:
+            diagnostic["login"] = site.auth_run.summary()
+            diagnostic["login_code"] = (detail.get("login_diagnostic") or {}).get("code")
         (output / (layout + ".blocked.json")).write_text(
             json.dumps(diagnostic, ensure_ascii=False, indent=2), encoding="utf-8")
         print(layout, "未生成执行报告", detail["status"], "阶段", d["stage"],
@@ -131,7 +150,7 @@ def exercise(site, layout, output, model):
     traces = [result.get("ui_decisions", []) for result in run["results"]]
     actions = [turn["decision"]["action"] for turn in turns]
     menus = [path.split("=")[-1] for _, path in site.ui.calls if path.startswith("/config?opened=")]
-    stats = dict(model=model, layout=layout, simulated_login=layout == "blank", report=layout + ".md",
+    stats = dict(model=model, layout=layout, simulated_login=login, report=layout + ".md",
                  cycle=detail["id"], run=run["id"], status=detail["status"], actions=actions,
                  ui_screenshot=site.ui_screenshot, image_requests=sum(t["image_sent"] for t in turns),
                  ui_tokens=sum(t["tokens"] for t in turns if type(t["tokens"]) is int),
@@ -142,41 +161,53 @@ def exercise(site, layout, output, model):
                  steps=sorted(len(r["steps"]) for r in run["results"]), model_turns=turns,
                  trace=traces, menu_opened=menus, new_chats=site.api.calls.count(("POST", "/new")),
                  messages=sum(m == "POST" for m, _ in site.answers.calls),
-                 data_received=sorted(site.chats.values()), result_to_chat="通过 2/2" in reply,
+                 data_received=sorted(site.chats.values()), result_to_chat=f"通过 {count}/{count}" in reply,
                  reports_created=sum(e["kind"] == "report.created" for e in events))
-    if layout in (*recovery.LAYOUTS, *p36.LAYOUTS, *p43.LAYOUTS):
+    if verifier:
         stats["browser_events"] = recovery.observed(site)
-    if layout in p43.LAYOUTS:
+    if verifier in (p43, p47):
         stats["ui_requests"] = len(turns)
         stats["format_rejections"] = sum(bool(t.get("format_rejected")) for t in turns)
         stats["truncations"] = sum(bool(t.get("truncated")) for t in turns)
         stats["goals"] = dict(Counter(t["goal"] for t in turns))
         stats["preallocated"] = layout == "preassigned"
-        stats["assertion_steps"] = [[s["action"] for s in row["steps"][-3:]] for row in run["results"]]
+        stats["assertion_steps"] = [[s["action"] for s in row["steps"] if s["action"].startswith("expect_")]
+                                    for row in run["results"]]
+        if simple:
+            stats["browser_steps"] = [[s["action"] for s in r["steps"]] for r in run["results"]]
+            stats["reply_conditions"] = [s.get("value", "") for c in detail["cases"] for s in c["steps"]
+                                         if s["action"] == "expect_reply"]
         stats["ui_confirmations"] = [r["action"] for trace in traces for r in trace
                                       if (r["goal"] == "verify_new" or r["action"] == "ready") and r["outcome"] == "selected"]
+    if authenticated:
+        stats["login"] = site.auth_run.summary()
+        stats["login_observations"] = [row.get("login_observations", []) for row in run["results"]]
     (output / (layout + ".md")).write_text(cycle_quality.render_report(detail, run), encoding="utf-8")
     (output / (layout + ".json")).write_text(json.dumps(stats, ensure_ascii=False, indent=2) + "\n",
                                             encoding="utf-8")
     print(layout, detail["status"], len(turns), "次 UI 模型请求", flush=True)
-    site.assertEqual(stats["requirement"], BRIEF)
-    site.assertEqual((stats["clarifications"], stats["reports_created"], stats["steps"]), (0, 1, [6, 8]))
-    site.assertEqual((detail["status"], report["passed"], report["eligible"]), ("awaiting_signoff", 2, True))
+    site.assertEqual(stats["requirement"], p47.SIMPLE_BRIEF if simple else BRIEF)
+    site.assertEqual((stats["clarifications"], stats["reports_created"], stats["steps"]),
+                     (0, 1, [3] if simple else [6, 8]))
+    site.assertEqual((detail["status"], report["passed"], report["eligible"]), ("awaiting_signoff", count, True))
     site.assertTrue(stats["result_to_chat"])
     site.assertFalse(detail["signature"])
-    site.assertEqual(stats["data_received"], [exweb.ORDINARY, exweb.KNOWLEDGE])
-    site.assertEqual((stats["new_chats"], stats["messages"]), (2, 2))
+    expected = [[("false", p47.SIMPLE_QUERY)]] if simple else [exweb.ORDINARY, exweb.KNOWLEDGE]
+    site.assertEqual(stats["data_received"], expected)
+    site.assertEqual((stats["new_chats"], stats["messages"]), (count, count))
     site.assertEqual(Counter(actions), Counter(row["action"] for trace in traces for row in trace))
-    site.assertTrue({"composer", "submit", "agent", "option"}.issubset(actions))
-    if layout in (*recovery.LAYOUTS, *p36.LAYOUTS, *p43.LAYOUTS):
-        verifier = p43 if layout in p43.LAYOUTS else p36 if layout in p36.LAYOUTS else recovery
-        if layout in p43.LAYOUTS:
+    site.assertTrue({"composer", "submit"}.issubset(actions))
+    if not simple:
+        site.assertTrue({"agent", "option"}.issubset(actions))
+    if verifier:
+        if verifier in (p43, p47):
             rows = [r for trace in traces for r in trace]
             site.assertEqual(Counter((t["goal"], t["decision"]["action"]) for t in turns),
                              Counter((r["goal"], r["action"]) for r in rows))
             site.assertEqual(stats["format_rejections"], sum(r.get("error_code") == "format_rejected" for r in rows))
             site.assertEqual(stats["truncations"], sum(r.get("error_code") == "output_truncated" for r in rows))
-            site.assertEqual(stats["assertion_steps"], [["expect_reply", "expect_changed", "expect_text"]] * 2)
+            site.assertEqual(stats["assertion_steps"], [["expect_reply"]] if simple else
+                             [["expect_reply", "expect_changed", "expect_text"]] * 2)
         verifier.verify_flow(site, traces)
         # The initial ready page has no before/after click to photograph.
         site.assertEqual(any(t["image_sent"] for t in turns),
@@ -206,6 +237,9 @@ def main():
                        help="运行指定首问恢复场景，省略场景名称运行全部六种本地模拟页面")
     cases.add_argument("--generalize", nargs="?", const="all", choices=(*p43.LAYOUTS, "all"),
                        help="验证未知结构、无标题首问与动态标题定位，省略场景名称运行全部本地模拟页面")
+    cases.add_argument("--auth", nargs="?", const="all", choices=(*p47.LAYOUTS, "all"),
+                       help="在本机模拟统一认证、短暂 SSO 和原窗口续跑。resume 模拟一次人工确认。")
+    parser.add_argument("--simple", action="store_true", help="搭配 --auth，仅验证新建会话并收到本次提问的非空回复")
     delays = parser.add_mutually_exclusive_group()
     delays.add_argument("--delayed", action="store_true", help="搭配 --unmarked，验证新会话延迟重置")
     delays.add_argument("--late-id", action="store_true", help="搭配 --unmarked，验证首问回复后的标识延迟核验")
@@ -219,7 +253,13 @@ def main():
         parser.error("--vision 需要搭配 --unmarked")
     if (args.delayed or args.late_id) and not args.unmarked:
         parser.error("--delayed 或 --late-id 需要搭配 --unmarked")
-    if args.generalize:
+    if args.simple:
+        if args.auth != "all":
+            parser.error("--simple 需要搭配 --auth 单独运行")
+        layouts = ("simple",)
+    elif args.auth:
+        layouts = p47.LAYOUTS if args.auth == "all" else (args.auth,)
+    elif args.generalize:
         layouts = p43.LAYOUTS if args.generalize == "all" else (args.generalize,)
     elif args.recovery:
         layouts = p36.LAYOUTS if args.recovery == "all" else (args.recovery,)
@@ -230,7 +270,7 @@ def main():
         layouts = ("unmarked-late-id" if args.late_id else layout,)
     else:
         layouts = ("guided",)
-    stage = ("p43" if args.generalize else "p36" if args.recovery else
+    stage = ("p47" if args.auth else "p43" if args.generalize else "p36" if args.recovery else
              "p31" if args.all_layouts or args.unmarked else "p28")
     output = Path("output/playwright") / stage / uuid4().hex
     output.mkdir(parents=True)
@@ -238,14 +278,14 @@ def main():
     print("使用已配置的主控模型", model.model, "报告目录", output, flush=True)
     # Recovery layouts test independent fresh starts. Only the experience
     # suite intentionally shares project history between its successive runs.
-    for group in ([(layout,) for layout in layouts] if args.recovery or args.generalize else [layouts]):
+    for group in ([(layout,) for layout in layouts] if args.recovery or args.generalize or args.auth else [layouts]):
         run_group(args, group, output, ref, model)
 
 
 def run_group(args, layouts, output, ref, model):
     with TemporaryDirectory(prefix="nasus-ui-") as tmp:
         site = exweb.MultiOriginExWeb()
-        site.handler = (p43.GeneralizedChat if args.generalize else
+        site.handler = (p47.AuthenticatedChat if args.auth else p43.GeneralizedChat if args.generalize else
                         p36.RecoveryChat if args.recovery else recovery.UnmarkedChat)
         site.ui_agent = True
         site.ui_vision = args.vision

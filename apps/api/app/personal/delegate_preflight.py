@@ -56,12 +56,11 @@ def _match(labels, rules):
 async def _scan(page, scope, entry, rules):
     """Read only controls from the exact entry, leaving its network to Chromium."""
     await page.goto(entry, wait_until="domcontentloaded", timeout=runner.ACTION_SECONDS * 1000)
-    await scope.check_page(page)
     controls = page.locator(cycle_targets._CONTROLS + ",input[type=file]").filter(visible=True)
     previous = []
     stable = 0
     for _ in range(16):
-        scope.check()
+        await scope.check_page(page)
         if page.url != entry:
             return []
         labels = await controls.evaluate_all(_LABELS)
@@ -83,10 +82,16 @@ async def _anonymous(cycle, stopping, path, rules):
             return await _scan(page, scope, cycle["origin"] + cycle["entry_path"], rules)
 
 
-async def _confirmed(page, cycle, stopping, rules):
-    async with cycle_login_ui.active_tab(page, cycle["origin"], False, stopping) as scope:
-        async with asyncio.timeout(runner.ACTION_SECONDS + 4):
-            return await _scan(page, scope, cycle["origin"] + cycle["entry_path"], rules)
+async def _confirmed(page, cycle, stopping, rules, notify=None):
+    entry = cycle["origin"] + cycle["entry_path"]
+    async with cycle_login_ui.active_tab(page, cycle["origin"], False, stopping, entry=entry, notify=notify) as scope:
+        try:
+            async with asyncio.timeout(runner.ACTION_SECONDS + cycle_login_ui.RECOVERY_SECONDS + 4):
+                return await _scan(page, scope, entry, rules)
+        except TimeoutError:
+            # Discard slow hints, but let active_tab check for a pending
+            # authentication challenge before parking the dedicated tab.
+            return []
 
 
 def inspect(service, cycle, rules, node) -> list[dict]:
@@ -106,17 +111,19 @@ def inspect(service, cycle, rules, node) -> list[dict]:
             from .cycle_service import check_build
 
             def check(current):
-                try:
-                    return check_build(current, service.logins)
-                except cycle_login.LoginRequired:
-                    raise Conflict("登录不可用，已跳过设计探索。") from None
+                return check_build(current, service.logins)
 
             _, error = cycle_execution._verify(service, cycle, check, cycle["_work"].get("requires", []),
                                                "设计探索前检查构建")
             if error:
                 node.output("构建未核实，已跳过入口探索。")
                 return []
-    except (Conflict, cycle_login.LoginRequired, KeyError):
+    except cycle_login.LoginRequired:
+        if cycle.get("_active"):
+            raise
+        node.output("已确认登录不可用，已跳过探索。")
+        return []
+    except (Conflict, KeyError):
         node.output("入口、授权或已确认登录不可用，已跳过探索。")
         return []
 
@@ -124,10 +131,17 @@ def inspect(service, cycle, rules, node) -> list[dict]:
     try:
         if cycle.get("login_required"):
             owner = service.logins
-            hints = owner._submit(owner._use, cycle, lambda page: _confirmed(page, cycle, stopping, rules))
+            hints = owner._submit(owner._use, cycle, lambda page: _confirmed(page, cycle, stopping, rules, node.output))
         else:
             path, _ = browser_environment.preference(service.ws)
             hints = asyncio.run(_anonymous(cycle, stopping, path, rules))
+    except cycle_login.LoginRequired:
+        # A standalone hint probe remains optional. During an active cycle,
+        # hand the interruption to the scheduler before asking another model.
+        if cycle.get("_active"):
+            raise
+        node.output("专用窗口需要确认登录，已跳过探索。")
+        return []
     except Exception:
         # An optional browser failure must never copy an exception, address or DOM into model inputs.
         node.output("入口暂不可用，已放弃页面线索，继续按原文设计。")

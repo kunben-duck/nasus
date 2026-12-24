@@ -30,6 +30,8 @@ _STATE = r"""(includeActive) => {
     if (/\/(?:chats?\/new|conversations?\/new|new-chat|new-conversation)\/?$/i.test(path)) return 'route';
     if (any('.chat-welcome,.conversation-welcome,[data-testid=chat-welcome],[data-testid=conversation-welcome],'+
             '.chat-empty,.conversation-empty,[data-testid=chat-empty-state]')) return 'welcome';
+    if (any('chat-window modular-zero-state') &&
+        any('chat-window rich-textarea [role=textbox][contenteditable=true]')) return 'welcome';
     return 'unknown';
 }"""
 _LOST = "首问前空白会话已变化，未继续填写或发送消息。"
@@ -43,8 +45,7 @@ async def history(page):
     keys = await items.evaluate_all(r"""nodes => nodes.flatMap(el => {
         const ids = [el.dataset.chatId, el.dataset.conversationId];
         if (el.matches('a[href]') && el.origin === location.origin) {
-            const path = /^#!?\//.test(el.hash) ? el.hash.split('?')[0] : el.pathname;
-            ids.push(path.match(/\/(?:chats?|conversations?|c)\/([A-Za-z0-9_-]{1,128})\/?$/i)?.[1]);
+            ids.push((""" + sessions._ROUTE_ID + """)(el));
         }
         return ids.filter(Boolean);
     })""")
@@ -60,7 +61,11 @@ async def _editor(page, composing):
         if (sensitive(el) || el.closest('""" + sessions._SURFACE_EXCLUDE + """') || el.matches(':disabled,[readonly]') ||
             el.closest('[inert],[aria-disabled=true],[aria-hidden=true],[aria-readonly=true]')) return false;
         const value = el.matches('input,textarea') ? el.value : el.innerText;
-        return value === '' || (message && value === message);
+        // Rich text editors render an empty paragraph with a sentinel
+        // line break. A whitespace draft or embedded attachment is not blank.
+        const empty = el.isContentEditable && !el.textContent &&
+            !el.querySelector(':not(p,br)') && el.querySelectorAll('br').length === 1;
+        return value === '' || empty || (!!message && value === message);
     }""", composing)
 
 

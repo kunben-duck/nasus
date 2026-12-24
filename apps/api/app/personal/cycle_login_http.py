@@ -17,7 +17,8 @@ async def request(context, origin, step):
     from .cycle_login_ui import _login_route
 
     if context.is_closed():
-        raise LoginRequired()
+        raise LoginRequired("window_closed", phase="http", write_uncertain=False)
+    write = step.method not in ("GET", "HEAD")
     try:
         deadline = monotonic() + runner.STEP_SECONDS
         url = httpx.URL(runner.validate_origin(origin) + runner.validate_path(step.path))
@@ -37,12 +38,13 @@ async def request(context, origin, step):
         try:
             status = response.status
             if status in (301, 302, 303, 307, 308, 401, 403, 419, 440):
-                raise LoginRequired()
+                raise LoginRequired("http_login" if status < 400 else "http_denied",
+                                    phase="http", status=status, write_uncertain=write)
             media = response.headers.get("content-type", "").split(";")[0].strip().lower()
             # A gateway may deliver its sign-in page with HTTP 200. Never
             # treat that as proof of a successful functional request.
             if 200 <= status < 300 and media in ("text/html", "application/xhtml+xml"):
-                raise LoginRequired()
+                raise LoginRequired("http_login", phase="http", status=status, write_uncertain=write)
             runner._check_response(status, media, response.headers.get("content-encoding", "identity"))
             if int(response.headers.get("content-length", "0")) > runner.MAX_RESPONSE:
                 raise runner._Unverified(f"HTTP {status}，响应超过 1 MiB。")
@@ -50,7 +52,7 @@ async def request(context, origin, step):
             if len(raw) > runner.MAX_RESPONSE:
                 raise runner._Unverified(f"HTTP {status}，响应超过 1 MiB。")
             if 200 <= status < 300 and raw.lstrip()[:16].lower().startswith((b"<!doctype html", b"<html")):
-                raise LoginRequired()
+                raise LoginRequired("http_login", phase="http", status=status, write_uncertain=write)
             return runner._decode(step, status, raw, media)
         finally:
             # BrowserContext lives across many checks. Release each response
@@ -61,7 +63,7 @@ async def request(context, origin, step):
         raise runner._Unverified("测试环境响应超时，未重发请求。") from None
     except (Error, OSError, ValueError, httpx.InvalidURL):
         if context.is_closed():
-            raise LoginRequired() from None
+            raise LoginRequired("window_closed", phase="http", write_uncertain=write) from None
         raise runner._Unverified("测试环境连接或传输异常，未重发请求。") from None
 
 

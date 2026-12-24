@@ -34,72 +34,183 @@ def _login_route(url):
     return bool(_LOGIN_ROUTE.search(url.path) or _LOGIN_ROUTE.search(unquote(url.fragment)))
 
 
-async def is_login(page, origin):
-    """Inspect only origin, route and presence of sign-in controls. Never read their values."""
-    from playwright.async_api import Error
+# Recovery is passive. Only the site's own scripts and browser may navigate.
+RECOVERY_SECONDS = 5.0
+_STABLE_SECONDS = .32
+_SESSION = re.compile(r"(?:^|/)(?:sessions?|check[-_]?login|current[-_]?user|whoami|userinfo|profile|auth|me)(?:/|$)", re.I)
 
+
+async def _business_chat(page):
+    """Independent evidence for a *weak* signal only. Never inspect field values."""
+    from . import cycle_chat_controls as chat
+
+    editor = await chat.composer(page, None, "")
+    if await editor.count() != 1:
+        return False
+    send = await chat.clickable(page, None, "submit", "")
+    if await send.count() != 1:
+        # Some chat windows swap the microphone for Send only while
+        # composing. Require a dedicated, rendered conversation pane.
+        if not await editor.evaluate("""el => {
+            const pane = el.closest('chat-window');
+            return !!pane && el.matches('[role=textbox][contenteditable=true]') &&
+                !!el.closest('rich-textarea') && !!pane.closest('main,[role=main]') &&
+                Array.from(pane.querySelectorAll('modular-zero-state, user-query, model-response'))
+                    .some(e => e.getBoundingClientRect().width && e.checkVisibility({visibilityProperty:true}));
+        }""", timeout=450):
+            return False
+    return await editor.evaluate("""el => {
+        const sensitive = """ + runner._SENSITIVE + """;
+        return el.isConnected && !sensitive(el) && !el.closest(
+            'nav,aside,dialog,[role=dialog],[inert],[aria-busy=true],[aria-disabled=true],[aria-hidden=true]') &&
+            !el.matches(':disabled,[readonly],[aria-readonly=true]');
+    }""", timeout=450)
+
+
+async def _surface(page, origin, *, need_chat=False):
+    """Return a closed vocabulary, never a URL, a DOM node, or a page string."""
+    from playwright.async_api import Error
+    if page.is_closed():
+        return "window_closed"
     try:
-        if page.is_closed():
-            return True
-        url = httpx.URL(page.url)
-        if cycle_login.entry(page.url)[0] != origin or _login_route(url):
-            return True
-        controls = page.locator(_LOGIN_FORM).or_(page.get_by_text(_LOGIN_PROMPT))
+        raw = page.url
+        url = httpx.URL(raw)
+        if cycle_login.entry(raw)[0] != origin:
+            return "off_origin"
+        if _login_route(url):
+            return "login_route"
         async with asyncio.timeout(2):
-            return bool(await controls.filter(visible=True).count())
-    except (TimeoutError, Error, Conflict, ValueError, httpx.InvalidURL):
-        # Do not approve or record a page whose identity cannot be established.
-        return True
+            if await page.locator(_LOGIN_FORM).filter(visible=True).count():
+                return "login_form"
+            prompts = page.get_by_text(_LOGIN_PROMPT).filter(visible=True)
+            label = bool(await prompts.count())
+            if label:
+                # A navigation button, unlike a modal, heading or expiry
+                # message, is not conclusive on an otherwise usable chat.
+                weak = await prompts.evaluate_all(r"""nodes => nodes.length > 0 && nodes.every(node =>
+                    !node.closest('dialog,form,[role=dialog],[role=alert],[aria-modal=true],h1,h2,[role=heading]') &&
+                    node.closest('button,a[href],[role=button],[role=link]') &&
+                    /^(?:登录|登陸|登陆|sign in|log ?in)$/i.test(node.innerText.trim()))""")
+                if not weak:
+                    return "login_prompt"
+            if (label or need_chat) and not await _business_chat(page):
+                return "login_prompt" if label else "request_denied"
+            if page.url != raw:
+                return "probe_failed"
+            return "login_label" if label else ""
+    except Conflict:
+        # Includes transient callbacks with authentication parameters.
+        return "login_route"
+    except (TimeoutError, Error, ValueError, httpx.InvalidURL):
+        return "window_closed" if page.is_closed() else "probe_failed"
+
+
+async def is_login(page, origin):
+    """A single conservative check for manual confirmation and image redaction."""
+    return await _surface(page, origin) not in ("", "login_label")
 
 
 class _Traffic(runner._Traffic):
-    """Detect session expiry passively, without fetching or fulfilling any request."""
+    """Combine passive authentication signals at the next safe observation boundary."""
 
-    def __init__(self, page, origin, writes, stopping):
+    def __init__(self, page, origin, writes, stopping, *, entry="", notice=None, notify=None):
         super().__init__(origin, writes, stopping)
-        self.page = page
-        self.origin = origin
-        self.expired = False
+        self.page, self.origin, self.entry = page, origin, entry
+        self.notice, self.notify = notice, notify
+        self.confirmed_start = ""
         self.probes = set()
+        self._guard = asyncio.Lock()
+        self._fatal = None
+        self._weak = self._challenge_code = ""
+        self._status = None
+        self._navigated = False
+        self._write_seen = False
+        self._announced = set()
+        self.auth_epoch = 0
+        self.observations = []
+
+    def context(self):
+        # After preparation begins a create, edit or send may have reached
+        # the application even in the absence of an observable request.
+        return dict(phase=self.phase, step=self.step, status=self._status,
+                    write_uncertain=self._write_seen or bool(self.allow_writes and self.phase != "open"))
+
+    def report(self, code):
+        if code in self._announced:
+            return
+        self._announced.add(code)
+        item = cycle_login.diagnostic(code, **self.context())
+        item.pop("write_uncertain", None)
+        if self.notice:
+            self.notice(item)
+        if code != "sso_checking":
+            self.observations.append(item)
+        if self.notify:
+            suffix = "（HTTP " + str(item["status"]) + "）" if item.get("status") else ""
+            self.notify(item["message"] + suffix)
+
+    def deny(self, code, status=None):
+        self.auth_epoch += 1
+        if not self._fatal:
+            self._fatal = LoginRequired(code, **{**self.context(), "status": status})
 
     def check(self):
-        if self.expired or self.page.is_closed():
-            raise LoginRequired()
+        if self.page.is_closed():
+            raise LoginRequired("window_closed", **self.context())
+        if self._fatal:
+            raise self._fatal
         super().check()
 
     def navigation(self, frame):
-        if frame == self.page.main_frame and (not self.on_target(frame.url) or _login_route(httpx.URL(frame.url))):
-            self.expired = True
-
-    async def check_page(self, page):
-        self.check()
-        if page.url != "about:blank" and await is_login(page, self.origin):
-            self.expired = True
-        self.check()
+        if frame != self.page.main_frame:
+            return
+        self._navigated = True
+        self.auth_epoch += 1
+        if not self.on_target(frame.url):
+            self._challenge_code = "off_origin"
+        elif _login_route(httpx.URL(frame.url)):
+            self._challenge_code = "login_route"
 
     def watch(self, request):
-        # Include initial session probes. Dependencies on other origins use
-        # independent authentication and cannot invalidate this login.
         return request.resource_type in {"xhr", "fetch"} and self.on_target(request.url)
 
+    def requested(self, request):
+        if request.method in runner._WRITE and self.phase != "open":
+            self._write_seen = True
+        super().requested(request)
+
     def response(self, response):
-        super().response(response)
         req = response.request
         if not self.on_target(req.url):
             return
         document = req.resource_type == "document" and req.frame == self.page.main_frame
         if not document and req not in self._pending:
             return
-        if response.status in (401, 419, 440) or (document and response.status == 403):
-            self.expired = True
-        elif 300 <= response.status < 400:
+        status = response.status
+        if status in (401, 419, 440) or (document and status == 403):
+            if document:
+                self.deny("document_denied", status)
+            elif (self.phase == "open" and status == 401 and req.method in ("GET", "HEAD")
+                  and not _login_route(httpx.URL(req.url)) and not _SESSION.search(unquote(httpx.URL(req.url).path))):
+                # A single optional bootstrap dependency may lack permission.
+                # Do not ignore it without a stable, independent business UI.
+                self._weak, self._status = "request_denied", status
+                self.auth_epoch += 1
+            else:
+                self.deny("operation_denied" if self.phase != "open" or
+                          req.method in runner._WRITE else "request_denied", status)
+            return
+        super().response(response)
+        if 300 <= status < 400:
             location = response.headers.get("location", "")
             with suppress(ValueError, httpx.InvalidURL):
                 if location and _login_route(httpx.URL(location)):
-                    self.expired = True
+                    if document:
+                        self._challenge_code = "login_route"
+                        self.auth_epoch += 1
+                    else:
+                        self.deny("request_login", status)
         elif not document and response.ok:
-            # A gateway can return a small sign-in form instead of a business
-            # response. Inspect only bounded same-site HTML, never log its body.
             size = response.headers.get("content-length", "")
             if (size.isdecimal() and len(size) < 6 and 0 < int(size) <= 65536
                     and response.headers.get("content-type", "").lower().startswith("text/html")):
@@ -112,48 +223,144 @@ class _Traffic(runner._Traffic):
         with suppress(Error, TimeoutError):
             async with asyncio.timeout(.75):
                 if _CHALLENGE.search(await response.body(), 0, 65536):
-                    self.expired = True
+                    self.deny("request_login", response.status)
 
     @property
     def pending(self):
         return super().pending or (bool(self.probes) and monotonic() < self._deadline)
 
+    async def check_page(self, page):
+        # Live preview and the running step may both notice the redirect.
+        # One observation window, no clicks, refreshes, model calls or retries.
+        async with self._guard:
+            self.check()
+            if page.url == "about:blank" and not self._navigated:
+                return
+            deadline = monotonic() + RECOVERY_SECONDS
+            stable, last = None, None
+            while True:
+                self.check()
+                epoch = self.auth_epoch
+                result = await _surface(page, self.origin, need_chat=bool(self._weak))
+                self.check()
+                if result == "window_closed":
+                    raise LoginRequired(result, **self.context())
+                if result not in ("", "login_label", "request_denied"):
+                    if result != self._challenge_code:
+                        self.auth_epoch += 1
+                    self._challenge_code = result
+                if not self._challenge_code and not self._weak and epoch == self.auth_epoch:
+                    if result == "login_label":
+                        self.report("login_label")
+                    return
+                # Never adopt a different document after a potentially
+                # irreversible action. Same-document transient overlays can clear.
+                if self._challenge_code in {"off_origin", "login_route"} and self.phase != "open":
+                    self.deny(self._challenge_code)
+                    self.check()
+                self.report("sso_checking")
+                valid = result in ("", "login_label") and epoch == self.auth_epoch
+                code = self._challenge_code or self._weak or "probe_failed"
+                if valid and self.phase == "open" and self.entry and page.url != self.entry:
+                    # Deep links can resolve to the already confirmed new-chat
+                    # landing page. No general same-origin redirect exemption.
+                    from . import cycle_first_turn
+                    from playwright.async_api import Error
+                    confirmed = False
+                    if page.url == self.confirmed_start:
+                        with suppress(Error):
+                            signal = await page.evaluate(cycle_first_turn._STATE)
+                            confirmed = signal in {"welcome", "explicit", "route"} and page.url == self.confirmed_start
+                    if not confirmed:
+                        code, valid = "sso_return_mismatch", False
+                if valid:
+                    # Navigation may commit before authentication UI mounts.
+                    # Require a rendered, stable business surface before resuming.
+                    key = (epoch, page.url)
+                    from playwright.async_api import Error
+                    valid = False
+                    with suppress(Error):
+                        valid = await page.evaluate("""() => document.readyState !== 'loading' &&
+                            !!document.body && document.body.getClientRects().length > 0 &&
+                            !document.querySelector('body[aria-busy=true],main[aria-busy=true]') &&
+                            (!!document.body.innerText.trim() || !!document.querySelector('input,textarea,button,[contenteditable]'))""")
+                        if valid and key == last and monotonic() - stable >= _STABLE_SECONDS and epoch == self.auth_epoch:
+                            self.check()
+                            if self._weak:
+                                self.report("background_denial")
+                            if self._challenge_code:
+                                self.report("sso_recovered")
+                            self._weak = self._challenge_code = ""
+                            self._status = None
+                            return
+                        if valid and key != last:
+                            last, stable = key, monotonic()
+                if not valid:
+                    stable = last = None
+                if monotonic() >= deadline:
+                    self.deny(code, self._status)
+                    self.check()
+                await asyncio.sleep(.12)
+
 
 @asynccontextmanager
-async def active_tab(page, origin, writes, stopping):
-    """The owner serializes use. An active tab has no route handlers."""
+async def active_tab(page, origin, writes, stopping, *, entry="", notice=None, notify=None):
+    """Only successful or ordinary business outcomes return to the idle guard.
+
+    A login interruption hands the same tab back to the human at its current
+    location, with all test observers detached. Never record the sign-in page.
+    """
     from playwright.async_api import Error
 
     context = page.context
-    if page.is_closed() or page.url != "about:blank" or len(context.pages) != 1:
-        raise LoginRequired()
-    scope = _Traffic(page, origin, writes, stopping)
+    if page.is_closed():
+        raise LoginRequired("window_closed", write_uncertain=False)
+    if len(context.pages) != 1:
+        raise LoginRequired("extra_tabs", write_uncertain=False)
+    if page.url != "about:blank":
+        raise LoginRequired("tab_changed", write_uncertain=False)
+    scope = _Traffic(page, origin, writes, stopping, entry=entry, notice=notice, notify=notify)
+    handback = False
     try:
         page.set_default_timeout(runner.ACTION_SECONDS * 1000)
         await context.unroute("**/*", cycle_login._parked)
-        try:
-            async with scope.observe(page):
-                yield scope
-        finally:
-            for task in scope.probes:
-                task.cancel()
-            await asyncio.gather(*scope.probes, return_exceptions=True)
-            await context.route("**/*", cycle_login._parked)
-            await page.goto("about:blank", wait_until="load", timeout=5000)
-            if page.is_closed() or page.url != "about:blank" or len(context.pages) != 1 or scope.expired:
-                raise LoginRequired()
-            await page.set_content(cycle_login._IDLE, timeout=3000)
+        async with scope.observe(page):
+            yield scope
+            await scope.check_page(page)
+    except LoginRequired:
+        handback = True
+        raise
     except Error:
-        raise LoginRequired() from None
+        handback = True
+        code = "window_closed" if page.is_closed() else "navigation_failed"
+        raise LoginRequired(code, **scope.context()) from None
+    finally:
+        for task in scope.probes:
+            task.cancel()
+        await asyncio.gather(*scope.probes, return_exceptions=True)
+        if not handback:
+            if len(context.pages) != 1 or page.is_closed():
+                raise LoginRequired("window_closed" if page.is_closed() else "extra_tabs", **scope.context())
+            try:
+                await cycle_login._park(page)
+            except (Error, LoginRequired):
+                raise LoginRequired("park_failed", **scope.context()) from None
 
 
-async def execute(page, origin, case, progress, *, allow_writes, frame, stopping):
+async def execute(page, origin, case, progress, *, allow_writes, frame, stopping, notice=None, confirmed_entry=""):
     start = monotonic()
     origin, steps = runner._validate_case(origin, case, allow_writes)
     if stopping():
         raise InterruptedError("cycle stopped")
-    if _login_route(httpx.URL(origin + steps[0].path)):
-        raise LoginRequired()
-    async with active_tab(page, origin, allow_writes, stopping) as scope:
+    entry = origin + steps[0].path
+    if _login_route(httpx.URL(entry)):
+        raise LoginRequired("login_route", phase="open", step=1, write_uncertain=False)
+    async with active_tab(page, origin, allow_writes, stopping, entry=entry,
+                          notice=notice, notify=case.get("_ui_event")) as scope:
+        if (case.get("environment") or {}).get("mode") == "fresh" and allow_writes and case.get("_navigator"):
+            scope.confirmed_start = confirmed_entry
         evidence = await runner._run_steps(page, scope, origin, steps, progress, frame, case=case)
-    return runner._result(case, evidence, start)
+    result = runner._result(case, evidence, start)
+    if scope.observations:
+        result["login_observations"] = scope.observations
+    return result

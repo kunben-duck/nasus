@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from threading import Event, Thread
 
@@ -35,18 +36,58 @@ def check_build(cycle, logins=None):
             raise Conflict("环境构建与本轮授权版本不一致，不能沿用本轮结论。请核对构建或发起新构建回归。")
 
 
-def _wait_login(db, cycle, resume):
+def _login_checkpoint(cycle, error):
+    """Keep only application-owned reason fields and this run's interrupted case."""
+    info = cycle_login.diagnostic(**error.diagnostic)
+    run = cycle["runs"][-1]
+    interrupted = getattr(error, "case_id", None)
+    for index, case in enumerate(cycle["cases"], 1):
+        if case["case_id"] == interrupted:
+            number = case["number"]
+            if not isinstance(number, str) or not re.fullmatch(r"TC-[A-Za-z0-9_-]{1,64}", number):
+                number = f"第 {index} 条"
+            info["case_number"] = number
+            break
+    if interrupted is None:
+        # All remaining callers are permission checks, read-only exploration,
+        # or GET build probes. No interrupted case can be repeated here.
+        info.setdefault("write_uncertain", False)
+    stage = ""
+    if delegate_store.preparing(cycle):
+        # The only browser action in the design loop is read-only exploration.
+        # Preserve the original queue and prior model results for the next tick.
+        cycle["_work"]["in_flight"] = False
+        stage = cycle["delegation"]["stage"]
+    for task in run.get("plan", {}).get("tasks", []):
+        matches = task["id"] == stage or (interrupted and task.get("case_id") == interrupted)
+        if task["status"] == "running" and matches:
+            task.update(status="pending", reason="等待登录后继续当前任务")
+    return info
+
+
+def _wait_login(db, cycle, resume, error):
     """Preserve the frozen run. Reauthorizing a build check must never sign a report."""
-    run_id = cycle["runs"][-1]["id"]
-    message = "专用窗口已关闭、登录过期或访问受限，请登录被测系统并重新授权。"
+    run = cycle["runs"][-1]
+    run_id = run["id"]
+    info = _login_checkpoint(cycle, error)
+    message = info["message"]
     if resume == "queued":
-        message += "已完成用例会保留，中断的用例将从头执行。"
+        # Once a report exists, watcher and sign-off probes must leave it intact.
+        run["login_interruptions"] = [*run.get("login_interruptions", []), info][-20:]
+        if delegate_store.preparing(cycle):
+            message += "已保存测试准备进度，确认登录后继续未完成的节点。"
+        elif "case_number" in info:
+            message += "保留已完成用例，确认登录后从中断用例的第一步继续。"
+            if cycle["allow_writes"] and info.get("write_uncertain") is not False:
+                message += "中断用例可能已写入数据，请先核对，重复执行可能再次写入或删除。"
+        else:
+            message += "确认登录后继续本轮检查，已完成用例不会重跑。"
         cycle_events.finish_open(db, cycle["id"], run_id, "activity.blocked", message)
     elif resume == "awaiting_signoff":
         message += "恢复后仍需人工重新签署。"
-    cycle.update(status="waiting_login", login_resume=resume, login_message=message, _active=False)
+    cycle.update(status="waiting_login", login_resume=resume, login_message=message, login_diagnostic=info, _active=False)
     node = (new_id(), "controller", "统一认证")
-    cycle_execution.event(db, cycle, *node, "activity.waiting", message)
+    cycle_execution.event(db, cycle, *node, "activity.waiting", message, {"login_diagnostic": info})
     cycle["_login_node"] = node[0]
     store.record(cycle, message, run_id=run_id)
 
@@ -133,7 +174,7 @@ class CycleService:
 
     def dispatch(self, project, command, key, identifier=None):
         digest = store.fingerprint(project, identifier, command)
-        expired = False
+        expired = None
         if identifier and command.action == "sign":
             with self.ws.transaction() as db:
                 if prior := store.replay(db, key, digest):
@@ -142,8 +183,8 @@ class CycleService:
                 store.check_action(db, cycle, command)
             try:
                 check_build(cycle, self.logins)
-            except cycle_login.LoginRequired:
-                expired = True
+            except cycle_login.LoginRequired as exc:
+                expired = exc
         with self.ws.transaction(write=True) as db:
             if prior := store.replay(db, key, digest):
                 return {"id": prior}
@@ -153,7 +194,7 @@ class CycleService:
                 cycle = store.get(db, project, identifier)
                 if expired:
                     store.check_action(db, cycle, command)
-                    _wait_login(db, cycle, "awaiting_signoff")
+                    _wait_login(db, cycle, "awaiting_signoff", expired)
                 else:
                     store.act(db, cycle, command, logins=self.logins)
                     if command.action == "resume" and cycle.get("_active"):
@@ -164,8 +205,8 @@ class CycleService:
                         # Rebind through the ordinary login gate before any billable replan.
                         try:
                             self.logins.require(project, cycle["origin"], cycle["_login_id"])
-                        except cycle_login.LoginRequired:
-                            _wait_login(db, cycle, "queued")
+                        except cycle_login.LoginRequired as exc:
+                            _wait_login(db, cycle, "queued", exc)
                     _manual_event(db, cycle, command.action)
             else:
                 cycle = store.new(db, project, command, logins=self.logins)
@@ -219,13 +260,13 @@ class CycleService:
                 return
             snapshot = json.loads(row[0])
             reason = store.stale(db, snapshot)
-        build, message, expired = "", "", False
+        build, message, expired = "", "", None
         if not reason:
             try:
                 build = _read_build(snapshot, self.logins)
                 message = f"当前构建 {build}，检测到新构建后将自动回归。"
-            except cycle_login.LoginRequired:
-                expired = True
+            except cycle_login.LoginRequired as exc:
+                expired = exc
             except Conflict as exc:
                 message = str(exc)
             except Exception:
@@ -238,7 +279,7 @@ class CycleService:
             if reason or (reason := store.stale(db, cycle)):
                 _stop_watch(db, cycle, reason)
             elif expired:
-                _wait_login(db, cycle, "waiting_fix")
+                _wait_login(db, cycle, "waiting_fix", expired)
                 store.save(db, cycle)
             elif build and not any(r["build"] == build for r in cycle["runs"]):
                 try:
@@ -275,11 +316,11 @@ class CycleService:
                 if cycle is None:
                     return True
             cycle_execution.execute(self, cycle, lambda current: check_build(current, self.logins))
-        except cycle_login.LoginRequired:
+        except cycle_login.LoginRequired as exc:
             with self.ws.transaction(write=True) as db:
                 current = store.get(db, cycle["project_id"], cycle["id"])
                 if current.get("_active") and current["runs"][-1]["id"] == run["id"]:
-                    _wait_login(db, current, "queued")
+                    _wait_login(db, current, "queued", exc)
                     store.save(db, current)
         except Exception:
             LOG.exception("Cycle interrupted")

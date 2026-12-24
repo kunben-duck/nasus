@@ -192,7 +192,15 @@ async function supplement(api, fixture, { base, path }, handoff, verifyGate, sig
   assert.equal(fixture.count, visits)
   assert.equal(fixture.ready, priorReady)
   assert.equal(blocked.runs.at(-1).results.some(row => row.steps.some(step => step.method === 'UI')), false)
-  await waitFor(() => fixture.approve, callback => !callback, 'Expired login page must be retired')
+  const window = await api(base + '/login', { action: 'status', url: fixture.origin + '/delivery' })
+  if (handoff) {
+    assert.equal(window.state, 'none')
+  } else {
+    assert.equal(window.state, 'pending')
+    assert.equal(typeof fixture.approve, 'function', 'The original sign-in page must remain open')
+    assert.equal(window.diagnostic.code, blocked.login_diagnostic.code)
+    assert.ok(['off_origin', 'login_route'].includes(window.diagnostic.code))
+  }
   const outputPath = 'cycles/' + blocked.id + '/output?limit=500'
   const before = await api(outputPath)
   assert.ok(before.some(event => event.run_id === blocked.runs.at(-1).id &&
@@ -205,7 +213,8 @@ async function supplement(api, fixture, { base, path }, handoff, verifyGate, sig
   assert.equal(fresh.runs.at(-1).id, blocked.runs.at(-1).id)
   assert.equal(fresh.runs.length, 3)
   assert.deepEqual(fresh.issues, detail.issues)
-  assert.equal(fixture.count, visits + 1)
+  assert.equal(fixture.count, visits + (handoff ? 1 : 0))
+  if (!handoff) assert.notEqual(window.login_id, login_id, 'Manual confirmation must renew the grant')
   await sign(api, path, fresh)
   await forget(api, base, fixture, login_id)
   console.log('Passed', process.platform, handoff ? 'executable restart' : 'expired browser login',

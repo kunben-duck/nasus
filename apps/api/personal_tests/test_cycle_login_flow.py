@@ -48,6 +48,7 @@ class LoginWindows(unittest.TestCase):
         self.addCleanup(self.manager.close)
         self.page = Mock(url=ORIGIN + "/qa", goto=AsyncMock(), set_content=AsyncMock(),
                          wait_for_load_state=AsyncMock())
+        self.page.goto.side_effect = lambda url, **_: setattr(self.page, "url", url)
         self.page.is_closed.return_value = False
         self.page.context = Mock(pages=[self.page], route=AsyncMock(), route_web_socket=AsyncMock())
 

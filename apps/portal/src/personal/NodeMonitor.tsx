@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { cycleRoles as roles, fieldNotice, type OutputEvent } from './nodeOutput'
 import { resultLabels, runLabels, type Run as CycleRun } from './cycles'
+import { loginEvent } from './cycleLogin'
 import { BrowserPreview } from './BrowserPreview'
 import { CycleBrowser } from './CycleBrowser'
 import type { BrowserFocus, BrowserTarget } from './browserTracks'
@@ -126,6 +127,9 @@ function activitiesAt(events: OutputEvent[], count: number) {
       if (e.kind === 'output.completed' && !e.text && !e.detail) continue
       entry = { seq: e.seq, kind: e.kind, text: e.text, created_at: e.created_at, detail: e.detail, updates: 1 }
       if (e.kind === 'execution.step') Object.assign(entry, stepEvidence(e.detail))
+      if (e.kind === 'activity.waiting' && e.role === 'controller' && e.label === '统一认证') {
+        entry.detail = loginEvent(e.detail)
+      }
       if (e.kind === 'progress' && e.item_id === 'model.field') Object.assign(entry, fieldNotice(e.detail))
       node.entries.push(entry)
       if (e.kind === 'output.delta') items.set(e.item_id, entry)

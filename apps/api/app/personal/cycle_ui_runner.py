@@ -198,9 +198,13 @@ async def _capture(page, target, scope):
                 masks.append(target)
         async with scope.capture_lock:
             await scope.check_page(page)
+            epoch = getattr(scope, "auth_epoch", None)
             image = await page.screenshot(type="jpeg", quality=74, timeout=1200, caret="hide",
                                           mask=masks, mask_color="#64748b")
         await scope.check_page(page)
+        if epoch != getattr(scope, "auth_epoch", None):
+            # A transient sign-in page could have occupied this frame.
+            return None
         if box and box["width"] and box["height"]:
             with Image.open(BytesIO(image)) as shot, BytesIO() as buf:
                 x, y = box["x"], box["y"]
@@ -533,6 +537,7 @@ async def _execute_steps(page, scope, origin, steps, progress, frame, case=None)
                 except Error:
                     raise _Unavailable("页面加载中断，未开始准备会话。") from None
                 await scope.settle()
+                await scope.check_page(page)
                 scope.phase = "prepare"
                 if announce:
                     announce("会话准备 · 入口已打开，开始核对会话。")
@@ -562,7 +567,12 @@ def _validate_case(origin, case, allow_writes):
         if not case["case_id"] or not isinstance(allow_writes, bool):
             raise ValueError
         if case.get("auto_ui"):
+            from . import cycle_business
             steps = cycle_ui.check_coverage(case["steps"], case["content"], case["entry_path"])
+            source = case["content"]["steps"]
+            if source and cycle_business.requires_fresh(source[0].get("action", "")):
+                if not isinstance(case.get("environment"), dict) or case["environment"].get("mode") != "fresh":
+                    raise ValueError
         else:
             steps = cycle_ui.validate_plan(case["steps"])
     except (TypeError, KeyError, ValueError):

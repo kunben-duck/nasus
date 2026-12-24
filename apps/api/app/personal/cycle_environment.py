@@ -13,7 +13,7 @@ from . import cycle_chat_controls, cycle_dynamic, cycle_targets, cycle_ui_runner
 SEED = "nasus 测试会话"
 _DEFAULT = re.compile(r"^(?:新(?:建的?)?(?:会话|对话|聊天)|未命名(?:会话|对话)?|new (?:conversation|chat))?$", re.I)
 _MESSAGES = (cycle_dynamic._REPLIES + ",[data-message-author-role],[data-message-role=user],"
-             "[data-role=user],[data-author=user],.user-message")
+             "[data-role=user],[data-author=user],.user-message,user-query,model-response")
 # A history preview can have exactly the same markup as a live message.
 # Keep _MESSAGES broad for masking and excluding unsafe click targets.
 _HISTORY_AREAS = ("aside,nav,[role=navigation],[data-testid=conversation-list],[data-testid=chat-list],"
@@ -70,6 +70,16 @@ def placeholder(value):
     return bool(_DEFAULT.fullmatch(value.strip()))
 
 
+# Read only an explicit conversation route. A generic /app/<id> can
+# identify an unrelated object on other sites. Use the same test for history.
+_ROUTE_ID = r"""url => {
+    const path = /^#!?\//.test(url.hash) ? url.hash.split('?')[0] : url.pathname;
+    if (url.origin === 'https://gemini.google.com')
+        return path.match(/^\/app\/([a-f0-9]{12,32})\/?$/i)?.[1] || '';
+    return path.match(/\/(?:chats?|conversations?|c)\/([A-Za-z0-9_-]{1,128})\/?$/i)?.[1] || '';
+}"""
+
+
 async def _active(page, *, strict=False):
     # Only read application-declared conversation IDs, never URL parameters,
     # storage, cookies or arbitrary item text. Several markers must agree.
@@ -82,10 +92,7 @@ async def _active(page, *, strict=False):
     if marker.lower() in reserved:
         marker = ""
     if strict or not marker:
-        route = await page.evaluate(r"""() => {
-            const path = /^#!?\//.test(location.hash) ? location.hash.split('?')[0] : location.pathname;
-            return path.match(/\/(?:chats?|conversations?|c)\/([A-Za-z0-9_-]{1,128})\/?$/i)?.[1] || '';
-        }""")
+        route = await page.evaluate("() => (" + _ROUTE_ID + ")(location)")
         if route and route.lower() not in reserved:
             if marker and marker != route:
                 raise runner._Unavailable("会话标识与当前页面路由冲突，已停止操作，未重复发送。")
@@ -188,6 +195,7 @@ class Environment:
                 or not any(step.action in {"upload", "send"} for step in steps)):
             raise runner._Unavailable("未确认本轮自主准备会话、写入授权或执行范围，未操作页面。")
         self.mode, self.instance = env["mode"], env["instance"]
+        self.entry_path = case.get("entry_path", "")
         self.initial_title = env.get("initial_title")
         if any(s.action == "expect_topic" for s in steps) and (self.mode != "fresh" or self.initial_title != ""):
             raise runner._Unavailable("首问主题核验须使用空标题的独立新会话，未操作页面。")
@@ -211,6 +219,13 @@ class Environment:
         from . import cycle_entry, cycle_first_turn
 
         probe = cycle_first_turn.FirstTurn(self) if self.can_defer else None
+        if probe and self.entry_path:
+            # Even if the site immediately canonicalized a deep link to its
+            # blank home, the original conversation can never be a fresh ID.
+            previous = await page.evaluate("path => (" + _ROUTE_ID + ")(new URL(path, location.origin))",
+                                           self.entry_path)
+            if previous:
+                probe.prior.add(previous)
         experience = scope.dynamic.experience
         self.emit("正在判断会话是否为空白首问页，探查可用的新建入口。")
 

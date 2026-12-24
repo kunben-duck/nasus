@@ -270,9 +270,11 @@ def review(config: ModelConfig, key: str, requirement: str, rows: list,
     cases = [{field: row[field] for field in ("point", "source", "content")} for row in rows]
     instruction = _REVIEW
     if fresh_dialogues:
-        instruction += ("各条用例已获授权使用各自独立的新会话，执行器核对会话标识、无历史消息及默认标题，"
-                        "记录操作前标题，切换智能体后核对选中状态和同一会话，首问只发送一次。"
-                        "无法定位标题、无法确认会话或未等到独立新回复均会记为未验证。"
+        instruction += ("各条用例已获授权使用各自独立的新会话，执行器核对会话标识和无历史消息，"
+                        "切换智能体后核对选中状态和同一会话，首问只发送一次。"
+                        "无法确认会话或未等到独立新回复均会记为未验证。"
+                        "仅要求收到非空助手回复时，核验本次提问后的独立非空回复，不添加关键词、语义或标题断言。"
+                        "仅对原文要求标题变化的场景记录操作前标题，无法核实标题时记为未验证。"
                         "上述运行时核验不必重复写入用例。仍须逐项核对原文中的业务限制和预期。")
         if clarifications:
             instruction += ("每条用例保留原文及逐项补充。若用户明确撤销本模式的标题指定词，以对应补充为准。"

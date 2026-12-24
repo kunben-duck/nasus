@@ -8,7 +8,8 @@ from . import cycle_targets as targets, cycle_ui_runner as runner
 _SEND = re.compile(r"^(?:发送(?:消息|问题)?|send(?: message)?)(?:\s*[(（](?:回车|enter)[)）])?$", re.I)
 AGENT = re.compile(r"^(?:选择|切换)?\s*(?:Agent|智能体)$", re.I)
 _COMPOSER = re.compile(r"^(?:(?:请)?输入(?:你[的]?|您[的]?)?)?(?:问题|消息|提问|对话内容|聊天内容|"
-                       r"(?:chat |type (?:a )?)?message|prompt|ask (?:me )?anything)[…。.\s]*$", re.I)
+                       r"(?:chat |type (?:a )?)?message|prompt|ask (?:me )?anything|"
+                       r"为 Gemini 输入提示|Enter a prompt (?:for )?Gemini|Ask Gemini)[…。.\s]*$", re.I)
 _EDITS = ('textarea,input:not([type]),input[type=text],[contenteditable=true],'
           '[contenteditable=""],[contenteditable=plaintext-only]')
 _OPTIONS = '[role=option],[role=menuitemradio],[role=radio],[role=menuitemcheckbox]'
@@ -27,10 +28,10 @@ REPLY_ROLES = ('[data-message-author-role=assistant],[data-role=assistant],[data
                '[data-message-role=ai],[aria-label=assistant i],[aria-label="回复"],[aria-label="助手回复"]')
 REPLY_ELEMENTS = ('[data-nasus-reply],.message.assistant,[data-testid=assistant-message],[data-testid=reply],'
                   '.assistant-message,.reply,[data-testid=assistant-reply],[data-testid=ai-message],'
-                  '.assistant-reply,.ai-message,#reply,#response')
+                  '.assistant-reply,.ai-message,#reply,#response,model-response message-content')
 REPLIES = REPLY_ROLES + "," + REPLY_ELEMENTS
 _EXCLUDE = (REPLIES + ',[inert],[aria-hidden=true],[hidden],aside [data-chat-id],aside [data-conversation-id],'
-            '[data-message-role],[data-message-author-role],[data-role=user],[data-author=user],.user-message,'
+            '[data-message-role],[data-message-author-role],[data-role=user],[data-author=user],.user-message,user-query,model-response,'
             '[data-testid=conversation-list],[data-testid=conversation-item],[data-testid=chat-item]')
 _SURFACE = f':not(:is({_EXCLUDE}),:is({_EXCLUDE}) *)'
 _FIELD = (f':is({_EDITS}){_SURFACE}:not([role=searchbox],[role=search] *,[name=search i],[id*=search i],'
