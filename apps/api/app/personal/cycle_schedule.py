@@ -1,0 +1,87 @@
+"""Select independent, host-bound business instances at the I/O boundary."""
+from __future__ import annotations
+
+from . import delegate_runtime
+from .storage import Conflict
+
+
+def enabled(cycle):
+    return cycle.get("prepare_sessions") is True and any(c.get("environment") for c in cycle["cases"])
+
+
+def _scope(cycle):
+    return (cycle["project_id"], cycle["runs"][-1]["id"], cycle["origin"], cycle["entry_path"],
+            cycle["build"], cycle.get("_login_id"))
+
+
+def acquire(service, cycle):
+    """Pop once. A new run or login never inherits a previous window's markers."""
+    from .cycle_environment import Instances
+    prior = service._paused_instances.pop(cycle["id"], None)
+    return prior[1] if prior and prior[0] == _scope(cycle) else Instances()
+
+
+def suspend(service, cycle, instances):
+    """Keep only run-local identities, never browser objects or serialized state."""
+    if instances is not None and not service.stop.is_set() and any(
+            (c.get("environment") or {}).get("mode") == "continue" for c in cycle["cases"]):
+        service._paused_instances[cycle["id"]] = _scope(cycle), instances
+
+
+def instance(cycle, case):
+    """A label alone can neither grant a write nor authorize parallel execution."""
+    env = case.get("environment")
+    if not env and not (cycle.get("prepare_sessions") and case.get("auto_ui")):
+        return None
+    from . import delegate_environment
+    if env != delegate_environment.expected(cycle, case):
+        raise Conflict("业务实例与已复核的操作或依赖不一致，未启动该场景。")
+    if not env:
+        return None
+    if not (case.get("auto_ui") and all(cycle.get(key) is True for key in (
+            "authorized", "browser_authorized", "allow_writes", "prepare_sessions"))):
+        raise Conflict("本轮缺少浏览器写入或独立会话准备授权。")
+    identity = env["instance"]
+    if env["mode"] == "continue":
+        # Success is checked separately against this run's complete evidence.
+        parents = delegate_runtime.prerequisites(cycle).get(case["case_id"], {})
+        if not any(c["case_id"] in parents and (c.get("environment") or {}).get("instance") == identity
+                   for c in cycle["cases"]):
+            raise Conflict("没有绑定同一实例的前置场景，未在其他会话继续。")
+    return identity
+
+
+def _slot(cycle, case):
+    """Only separate anonymous windows or side-effect-free GETs may share a wave."""
+    try:
+        key = instance(cycle, case)
+    except Conflict:
+        # Handle this item alone as unverified, preserving unaffected peers.
+        return None
+    if key:
+        return ("session", key)
+    if case["steps"] and all(step["method"] == "GET" for step in case["steps"]):
+        return ("read", case["case_id"])
+    return None
+
+
+def batch(cycle, ready, width=3):
+    """A signed-in task has one live tab. Unknown targets stay exclusive."""
+    if cycle.get("login_required") or len(ready) < 2:
+        return ready[:1]
+    slots, group, group_type = set(), [], None
+    for case in ready:
+        if ("session", (case.get("environment") or {}).get("instance")) in slots:
+            continue  # Only the first case for a given instance can possibly run in this wave.
+        slot = _slot(cycle, case)
+        if not slot:
+            break
+        if slots and slot[0] != group_type:
+            break
+        group_type = slot[0]
+        if slot not in slots:
+            slots.add(slot)
+            group.append(case)
+        if len(group) == width:
+            break
+    return group or ready[:1]

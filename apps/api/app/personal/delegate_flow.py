@@ -6,8 +6,8 @@ from concurrent.futures import ThreadPoolExecutor
 from . import (agent_service, controller_actions, controller_plan, cycle_execution as execution, cycle_intent,
                cycle_store as store,
                delegate_acceptance as acceptance, delegate_batch, delegate_checks as checks, delegate_clarify,
-               delegate_contract, delegate_coverage, delegate_decision_review, delegate_decisions as decisions,
-               delegate_dependencies, delegate_design as design, delegate_explore, delegate_html, delegate_strategy,
+               delegate_contract, delegate_coverage, delegate_decision_review, delegate_decisions as decisions, delegate_grant,
+               delegate_dependencies, delegate_design as design, delegate_environment, delegate_explore, delegate_html, delegate_strategy,
                delegate_model as model, delegate_planning,
                delegate_recovery, delegate_repair as repair, delegate_scope as scope,
                delegate_store as state, model_diagnostics, node_output, planning, provider)
@@ -663,6 +663,15 @@ def _compile(service, cycle, d, work, brief):
         with model_diagnostics.bind(node.diagnostic):
             plan = checks.compile_case(service.ws, cycle, row, node.output, feedback=work.pop("feedback", ""),
                                        output_limit=work.pop("output_limit", None))
+        try:
+            env = delegate_environment.expected(cycle, dict(plan, basis=row["source"]))
+        except Conflict as exc:
+            raise checks.NeedsInput(str(exc)) from None
+        if env:
+            if sum(r["source"] == row["source"] for r in work["rows"]) != 1:
+                raise checks.NeedsInput("同一会话步骤对应多条用例，无法唯一绑定测试实例。")
+            node.output("环境准备计划 · " + delegate_environment.describe(env))
+            plan["environment"] = env
         node.recovered(work)
     except checks.NeedsInput as exc:
         work["requires"] = [node.done("未能编译该用例，核对其余场景是否独立")]
@@ -703,7 +712,7 @@ def _compile(service, cycle, d, work, brief):
             node.output("按原文核验浏览器步骤 · " + " → ".join(cycle_ui.LABELS[s["action"]] for s in plan["steps"]))
             if any(s["action"] == "upload" for s in plan["steps"]):
                 node.output("执行时生成合成测试文件，仅使用需求中的文件名，不读取本机文件。")
-        if d.get("deferred_criteria"):
+        if d.get("deferred_criteria") and not plan.get("environment"):
             node.output("独立场景 · " + ("已复核同源写入授权，串行执行" if access else "仅允许只读请求"))
     work["plans"].append(plan)
     label = "浏览器" if plan["auto_ui"] else "接口"
@@ -759,9 +768,11 @@ def _publish(db, cycle):
         for row, plan in zip(work["rows"], work["plans"], strict=True):
             controller_actions.partial_access(cycle, row["source"], plan["steps"])
     basis = state.execution_basis(cycle)
+    delegate_grant.pin_reads(cycle)
     origins = delegate_batch.bind(db, cycle) if cycle.get("batch_id") else {}
+    publication = run["id"] if run.get("read_source_run") else cycle["id"]
     refs = scope.publish(db, cycle["project_id"], d["design_id"], d["design_revision"],
-                         basis, work["rows"], cycle["id"], acceptance.sources(d))
+                         basis, work["rows"], publication, acceptance.sources(d))
     if d.get("p6"):
         repair.bind(d, work["rows"], refs)
     store.bind(db, cycle, refs, browser_authorized=cycle["browser_authorized"])
@@ -769,6 +780,8 @@ def _publish(db, cycle):
         if case["content"] != row["content"]:
             raise Conflict("纳入内容已变化，请重新核对。")
         case.update(plan, basis=row["source"], reused=bool(row.get("case_id")))
+        if case.get("environment") != delegate_environment.expected(cycle, case):
+            raise Conflict("环境准备计划与已核验场景不一致，未执行。")
         if owner := origins.get(case["case_id"]):
             case["batch_source_cycle_id"] = owner
         if "exploration" in d:
@@ -788,6 +801,7 @@ def _publish(db, cycle):
     run.update(case_ids=[r.case_id for r in refs], admission=node[0])
     if "_skills" in cycle:
         controller_plan.bind(cycle)
+    delegate_grant.restore_reads(cycle)
     d["stage"] = "execution"
     cycle.pop("_work")
     text = f"本需求共 {len(refs)} 条用例 · 新增 {d['generated']} 条 · 复用 {d['reused']} 条"
@@ -808,6 +822,9 @@ def _tick(service, snapshot):
             cycle.update(status="queued", _active=False)
             store.save(db, cycle)
             return None
+        if cycle.get("_pending_write_grant"):
+            delegate_grant.checkpoint(db, cycle)
+            store.save(db, cycle)
         d, work = cycle["delegation"], cycle["_work"]
         if d["stage"] == "admission" and len(work["plans"]) == len(work["rows"]):
             _publish(db, cycle)

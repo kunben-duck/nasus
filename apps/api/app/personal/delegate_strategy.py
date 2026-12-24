@@ -118,7 +118,7 @@ def _rule_gap(rule, allow_writes=False):
     if content := cycle_business.plan(rule, ""):
         if not allow_writes and cycle_business.requires_write(cycle_intent.plan(content, "/")):
             return _issue("unsupported_operation", "当前周期未授权浏览器写入，不能执行本项操作。",
-                          "保留本项覆盖缺口，需要写入时在新周期核对授权。", retryable=False)
+                          "核对本周期的补充写入授权入口，未获授权前保留本项覆盖缺口。", retryable=False)
         return None
     if problem := cycle_business.file_problem(rule):
         return _issue("unsupported_file", problem,

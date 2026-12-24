@@ -160,7 +160,7 @@ async def execute(page, origin, case, progress, *, allow_writes, frame, stopping
         context.on("page", scope.popup)
         page.on("websocket", scope.socket)
         try:
-            evidence = await runner._run_steps(page, scope, origin, steps, progress, frame)
+            evidence = await runner._run_steps(page, scope, origin, steps, progress, frame, case=case)
         finally:
             scope.closing = True
             context.remove_listener("page", scope.popup)

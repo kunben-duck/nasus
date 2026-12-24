@@ -82,7 +82,8 @@ def create(db, project, command, key, digest, logins):
     manifest = dict(id=identifier, project_id=project, created_at=created, items=items,
                     title=command.title.strip() or f"批量全程测试 · {len(items)} 份需求",
                     environment=cycle["environment"], origin=cycle["origin"], entry_path=cycle["entry_path"],
-                    allow_writes=cycle["allow_writes"], login_required=bool(command.login_id),
+                    allow_writes=cycle["allow_writes"], prepare_sessions=cycle["prepare_sessions"],
+                    login_required=bool(command.login_id),
                     auto_regress=cycle["auto_regress"])
     if command.chat:
         manifest["_chat"] = command.chat.model_dump()

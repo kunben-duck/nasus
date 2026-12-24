@@ -137,8 +137,17 @@ function DelegateForm({ projectId, project, initialId, batch, chat, reconcile, d
       <small>{usingDefaults && '已带入项目默认设置。'}请使用同源测试环境的最终入口，勿包含账号、密码或令牌。</small>
       <LoginOption projectId={projectId} url={url} value={data.login} onChange={changeLogin} />
       <label className="csCheck"><input type="checkbox" checked={allow_writes} disabled={!authenticated}
-        onChange={e => set({ ...data, allow_writes: e.target.checked })} />
+        onChange={e => set({ ...data, allow_writes: e.target.checked,
+          prepare_sessions: e.target.checked && !off.has('ui-automation') })} />
         允许同源写入和删除，仅{rows ? '本批次全部需求' : '本次任务'}及其回归有效</label>
+      {allow_writes && !off.has('ui-automation') && <>
+        <label className="csCheck"><input type="checkbox" checked={!!data.prepare_sessions}
+          onChange={e => set({ ...data, prepare_sessions: e.target.checked })} />
+          自动创建独立测试会话并准备前置数据</label>
+        <p className="cyHint">{data.prepare_sessions
+          ? '已有会话场景会先在新会话中发送一次“nasus 测试会话”。这些会话和消息可能保留在被测系统中，可能产生费用。'
+          : '不新建测试会话，操作可能使用被测系统当前打开的会话。'}</p>
+      </>}
       {!off.has('ui-automation') && <p className="cyHint">上传和发送消息需要写入授权。nasus 会按需求中的文件名生成测试文件，不读取你的本地文件。下载时会核对文件名和大小。</p>}
       <label className="csCheck"><input type="checkbox" checked={target.auto_bug}
         onChange={e => set({ ...data, target: { ...target, auto_bug: e.target.checked } })} />

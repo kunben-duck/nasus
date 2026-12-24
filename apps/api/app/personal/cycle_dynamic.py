@@ -19,7 +19,8 @@ _REPLIES = ('[data-message-author-role=assistant],[data-role=assistant],[data-na
 _PLACEHOLDER = re.compile(r"^(?:(?:正在)?(?:生成|思考|回答|加载|回复|输入|处理中|连接)(?:中)?(?:回复|答案)?|"
                           r"(?:thinking|loading|typing|generating|processing)(?: response)?)?[\s.。…·]*$", re.I)
 MASK = (_TITLE + ',' + _REPLIES + ',[role=log],[aria-live],[data-message-author-role],h1,[role=heading],'
-        '[data-role=user],.user-message,#title,[data-testid=title],[aria-label$="标题"],[aria-label$="title" i]')
+        '[data-role=user],.user-message,#title,[data-testid=title],[aria-label$="标题"],[aria-label$="title" i],'
+        'aside,nav,[role=navigation],[data-testid=conversation-list]')
 _SEND = re.compile(r"^(?:发送(?:消息|问题)?|send(?: message)?)(?:\s*[(（](?:回车|enter)[)）])?$", re.I)
 _UPLOAD = re.compile(r"^(?:(?:点击)?上传(?:文件|附件)?|文件上传|(?:添加)?附件|选择文件|"
                      r"upload(?: file| attachment)?|choose file)$", re.I)
@@ -175,6 +176,7 @@ async def _value(locator):
 
 
 async def _compare(page, scope, step):
+    from . import cycle_environment
     state = scope.dynamic
     name, action = step.selector, step.action
     before = state.before.get(name)
@@ -193,10 +195,12 @@ async def _compare(page, scope, step):
             await asyncio.sleep(0.1)
             continue
         if action == "capture":
+            fresh = (scope.environment and scope.environment.mode == "fresh" and not state.turns
+                     and _TITLE_LABEL.fullmatch(name) and cycle_environment.placeholder(current))
             if step.value == "empty":
-                if current.strip():
+                if current.strip() and not fresh:
                     raise runner._Unavailable("当前已有标题，不符合无标题的场景前提。")
-            elif not current.strip():
+            elif not current.strip() and not fresh:
                 raise runner._Unavailable("未观察到非空的原始标题，无法验证已有会话。")
             state.before[name] = current
             return "已核对初始状态，对照值仅用于本场景。"
@@ -205,7 +209,8 @@ async def _compare(page, scope, step):
                 raise runner._AssertionMismatch("目标内容已变化，与保持不变的预期不符。")
             if monotonic() >= end:
                 return "观察期间目标内容与操作前一致。"
-        elif action == "expect_changed" and current.strip() and current != before:
+        elif (action == "expect_changed" and current.strip() and current != before
+              and not (scope.environment and _TITLE_LABEL.fullmatch(name) and cycle_environment.placeholder(current))):
             return "目标内容与操作前不同。"
         elif action == "expect_title" and current == step.value:
             return "标题与预期完全一致。"
@@ -232,6 +237,7 @@ async def _latest(page):
 
 
 async def _send(page, control, scope, message):
+    from . import cycle_environment
     state = scope.dynamic
     state.reply = ""
     state.status = f"正在准备第 {state.turns + 1} 轮消息。"
@@ -240,6 +246,11 @@ async def _send(page, control, scope, message):
         !el.closest('[data-nasus-mask]') && (!multiline || el.matches('textarea,[contenteditable=true]'))
     """, "\n" in message or "\r" in message):
         raise runner._Unavailable("消息控件受保护或不支持多行输入，未发送。")
+    if scope.environment:
+        await cycle_environment.verify(page, scope)
+        if not state.turns and await control.evaluate("""el =>
+            !!(el.matches('input,textarea') ? el.value : el.innerText.trim())"""):
+            raise runner._Unavailable("会话输入框中仍有草稿，未覆盖输入或发送消息。")
     await control.fill(message)
     # Use only an explicit send button or a field advertising Enter-to-send.
     # Never try both routes when no reply appears.
@@ -265,6 +276,8 @@ async def _send(page, control, scope, message):
     scope.check()
     if before != scope.write_count:
         raise runner._Unavailable("填写期间已出现写入请求，无法确定是否已提交，未重复发送。")
+    if scope.environment:
+        await cycle_environment.verify(page, scope)
     if button:
         await button.click()
     else:
@@ -289,6 +302,7 @@ async def _send(page, control, scope, message):
 
 async def _upload(page, scope, target, name):
     from playwright.async_api import TimeoutError as BrowserTimeout
+    from . import cycle_environment
 
     try:
         payload = await asyncio.to_thread(cycle_files.generate, name)
@@ -329,6 +343,8 @@ async def _upload(page, scope, target, name):
         raise runner._Unavailable("文件控件不可用、已有文件或不接受此格式，未提交文件。")
     if state.require_receipt or state.success_messages:
         state.pending_files.append(payload["buffer"])
+    if scope.environment:
+        await cycle_environment.verify(page, scope)
     await control.set_input_files(payload)
     return "已向文件控件提供内存生成的测试文件，业务结果以页面断言为准。"
 

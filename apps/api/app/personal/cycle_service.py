@@ -86,7 +86,7 @@ def recover(db):
 
 def _manual_event(db, cycle, action):
     run = cycle["runs"][-1]
-    if not run.get("started_at"):
+    if action == "grant_writes" or (not run.get("started_at") and action != "reauth"):
         return
     if action in ("sign", "return"):
         node_id, role, label = run["gate_id"], "gate", "人工准出"
@@ -109,6 +109,7 @@ class CycleService:
     def __init__(self, workspace):
         self.ws = workspace
         self.logins = cycle_login.LoginManager(lambda: browser_environment.preference(workspace)[0])
+        self._paused_instances = {}
         self.stop = Event()
         self.wake = Event()
         self.worker = Thread(target=self._loop, name="personal-cycles", daemon=True)
@@ -128,6 +129,7 @@ class CycleService:
         self.logins.close()
         for thread in (self.worker, self.companion, self.watcher):
             thread.join(timeout=2)
+        self._paused_instances.clear()
 
     def dispatch(self, project, command, key, identifier=None):
         digest = store.fingerprint(project, identifier, command)
@@ -156,6 +158,14 @@ class CycleService:
                     store.act(db, cycle, command, logins=self.logins)
                     if command.action == "resume" and cycle.get("_active"):
                         cycle["status"] = "running"
+                    if (command.action == "grant_writes" and cycle.get("login_required")
+                            and not cycle.get("_active")):
+                        # A stopped cycle can outlive its dedicated browser window.
+                        # Rebind through the ordinary login gate before any billable replan.
+                        try:
+                            self.logins.require(project, cycle["origin"], cycle["_login_id"])
+                        except cycle_login.LoginRequired:
+                            _wait_login(db, cycle, "queued")
                     _manual_event(db, cycle, command.action)
             else:
                 cycle = store.new(db, project, command, logins=self.logins)

@@ -20,6 +20,11 @@
 .dgHistory section + section { margin-top:10px; padding-top:10px; border-top:1px solid var(--line) }
 .dgHistory li,.dgNeed li,.dgBody p,.dgNeed p { white-space:pre-wrap; overflow-wrap:anywhere }
 .dgHistory p,.dgNeed p { margin:6px 0 }
+.dgImpacts { min-width:0; padding:10px 12px; background:var(--cyAlert); border-radius:10px; overflow-wrap:anywhere }
+.dgImpacts h3 { margin:0 0 6px; font-size:13px; color:var(--cyWaiting) }
+.dgImpacts small { display:block; line-height:1.65 }
+.dgImpacts details + details { margin-top:8px; border-top:1px solid var(--line) }
+.dgImpacts summary { font-weight:550 }
 .dgBody { margin-top:8px; padding:12px 14px; border-radius:12px; background:var(--raised); max-height:46dvh; overflow:auto }
 .dgBody details { border:0; padding:0; margin:0 }
 .dgBody h3 { margin-top:8px; font-size:13px }

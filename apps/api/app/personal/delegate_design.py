@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 
 from . import (controller_plan, cycle_intent, delegate_checks as checks, delegate_decisions as decisions,
-               delegate_dependencies,
+               delegate_dependencies, delegate_environment,
                delegate_http, delegate_preflight, delegate_repair as repair, delegate_store, delegate_strategy as strategy)
 from .agent_generation import InvalidResult, ReviewObjection, UnsafeProposal
 from .provider import OutputTruncated
@@ -23,9 +23,14 @@ def _record(d, record):
 
 def _describe(node, scenarios):
     for item in scenarios:
+        if item.get("environment") and item["status"] == "ready":
+            node.output(item["id"] + " · " + delegate_environment.describe(item["environment"]))
         if item["status"] != "ready" or item["depends_on"]:
             parents = "、".join(item["depends_on"]) or "无"
             node.output(f"{item['id']} · 前置 {parents} · {item['reason'][:180]}")
+    for group in delegate_environment.impacts(scenarios):
+        node.output(f"受限根因 · 直接受限 {len(group['roots'])} 项 · 连带影响 {len(group['affected'])} 项 · "
+                    + group["reason"][:160])
 
 
 def dependencies(service, cycle):
@@ -35,7 +40,8 @@ def dependencies(service, cycle):
     scenarios = delegate_dependencies.analyze(cycle)
     _describe(node, scenarios)
     pending = [dict(criteria=[r["id"]], question=r["id"] + " · " + r["reason"])
-               for r in scenarios if r["code"] in ("dependency_unknown", "dependency_cycle")]
+               for r in scenarios if r["code"] in ("dependency_unknown", "dependency_cycle",
+                                                   "ambiguous_session", "setup_excluded")]
     count = sum(bool(r["depends_on"]) for r in scenarios)
     work["requires"] = [node.done(f"核对 {len(scenarios)} 条业务规则，{count} 条有前置依赖")]
     if pending:

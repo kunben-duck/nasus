@@ -42,6 +42,7 @@ function Condition({ item, lines, expanded }: { item: Acceptance; lines: number[
 const designStatus = { designed: '已补全设计', pending: '待核对', unsupported: '执行能力受限', retrying: '自主纠错中' }
 const isolationStatus = { ready: '可推进', blocked: '已隔离', dependent: '前置场景受限' }
 const executionStatus = { running: '执行中', passed: '执行通过', failed: '执行失败', blocked: '执行受阻' }
+const preparation = { fresh: '新建独立会话', existing: '新建并准备已有会话', continue: '续用前置测试会话' }
 type Inspector = { inspect?: (activityId: string) => void }
 
 const fieldActions = {
@@ -117,6 +118,8 @@ function StrategyRow({ row, lines, inspect, steps }: Inspector & {
     <dl>
       {business && <><dt>业务规则</dt><dd>{business}</dd></>}
       {scenario && <><dt>前置场景</dt><dd>{scenario.depends_on.join('、') || '无'}</dd></>}
+      {scenario?.environment && <><dt>环境计划</dt>
+        <dd>{preparation[scenario.environment.mode]} · 实例 {scenario.environment.instance}</dd></>}
       {strategy?.action && <><dt>测试操作</dt><dd>{strategy.action}</dd></>}
       {strategy?.expected && <><dt>预期结果</dt><dd>{strategy.expected}</dd></>}
     </dl>
@@ -176,6 +179,17 @@ function Strategies({ data, lines, inspect, checks }: Inspector & {
       {!!retrying && ' · 自主纠错中 ' + retrying + ' 项'}
       {!!unsupported && !scenarios.length && ' · 受限 ' + unsupported + ' 项'}</span></summary>
     <div className="dgBody">
+      {!!data.impacts?.length && <section className="dgImpacts" aria-label="受限根因及影响范围">
+        <h3>受限根因及影响范围 · {data.impacts.length} 组</h3>
+        {data.impacts.map(({ roots, affected, reason, suggestion }, index) =>
+          <details key={roots[0]} open={index === 0 || undefined}>
+            <summary>直接影响 {roots.length} 项 · 连带影响 {affected.length} 项</summary>
+            <p>{reason}</p>
+            <small>直接影响 · {roots.join('、')}</small>
+            {!!affected.length && <small>连带影响 · {affected.join('、')}</small>}
+            {suggestion && <p className="dgAdvice">{suggestion}</p>}
+          </details>)}
+      </section>}
       <div className="cyLine dgFilter">
         <small>测试操作与预期来自设计。实际结果请查看执行证据。</small>
         {canFilter && <label className="cyPush"><input type="checkbox" checked={issuesOnly}
@@ -191,6 +205,40 @@ function Strategies({ data, lines, inspect, checks }: Inspector & {
   </details>
 }
 
+function WriteGrant({ cycle, send, disabled }: Controls) {
+  const [confirmed, confirm] = useState(false)
+  const [prepare, choose] = useState(true)
+  if (cycle.write_grant_pending) return <p role="status" className="cyHint">
+    已收到补充授权。当前操作仍按原权限完成，nasus 将在安全检查点核对后继续。
+  </p>
+  const run = cycle.runs?.at(-1)
+  const d = cycle.delegation
+  if (!cycle.can_grant_writes || !run || !d || !cycle.entry_path || cycle.signature || cycle.stale_reason) return null
+  return <details className="dgHistory" open={cycle.status === 'blocked'}>
+    <summary>{cycle.allow_writes ? '补充独立会话准备授权' : '补充写入授权'}</summary>
+    <fieldset className="dgBody" disabled={disabled}>
+      <strong>需求 v{d.design_revision} · 构建 {cycle.build}</strong>
+      <p>{cycle.origin}{cycle.entry_path}</p>
+      <p>{d.stage === 'execution' ? '本轮结束后保留通过的独立只读结果，重新核验受限场景。' :
+        'nasus 将在当前操作完成后核对新授权，保留已确认的业务决策。'}模型调用可能计费。</p>
+      <label className="csCheck"><input type="checkbox" checked={prepare} disabled={cycle.allow_writes}
+        onChange={e => { choose(e.target.checked); confirm(false) }} />
+        允许按需新建独立测试会话，必要时发送合成测试消息准备已有会话</label>
+      {prepare && <small>准备已有会话时仅发送一次“nasus 测试会话”。会话和消息可能保留在被测系统中。</small>}
+      <label className="csCheck"><input type="checkbox" checked={confirmed}
+        onChange={e => confirm(e.target.checked)} />
+        我已核对测试环境，授权本需求及其回归在此同源范围内写入和删除数据</label>
+      <button type="button" className="primary" disabled={!confirmed} onClick={() => {
+        if (!confirmed || !cycle.entry_path) return
+        void send({ action: 'grant_writes', write_scope: {
+          run_id: run.id, origin: cycle.origin, entry_path: cycle.entry_path, build: cycle.build,
+          design_id: d.design_id, design_revision: d.design_revision, confirm: true, prepare_sessions: prepare,
+        } })
+      }}>确认补充授权并继续</button>
+    </fieldset>
+  </details>
+}
+
 function CoverageGaps({ data, lines }: { data: Delegation; lines: number[] }) {
   if (!hasCoverageGap(data)) return null
   const gaps = data.deferred_criteria ?? []
@@ -200,7 +248,7 @@ function CoverageGaps({ data, lines }: { data: Delegation; lines: number[] }) {
   const missing = gaps.filter(({ card }) => !shown.has(card.id))
   return <section className="dgGap" role="status">
     <strong>{!!gaps.length && gaps.length + ' 项验收条件未纳入本轮执行，'}存在覆盖缺口，不能准出。</strong>
-    {data.stage === 'execution' && <p>本轮只检查已纳入的场景。缺口解决后，请重新发起全程测试。</p>}
+    {data.stage === 'execution' && <p>本轮只检查已纳入的场景。请核对下方可用的授权操作和上方受限原因。</p>}
     {!!(missing.length || reasons.length) && <details open={!shown.size}>
       <summary>{gaps.length || data.strategies?.length ? '查看未覆盖的场景和原因' : '查看未覆盖的规则'}</summary>
       <div className="dgBody">
@@ -283,6 +331,8 @@ export function DelegateProgress({ cycle, inspect, ...controls }: Controls & Ins
       </div>
     </details>}
     {!canRedesign(data) && <CoverageGaps data={data} lines={lines} />}
+    <WriteGrant key={JSON.stringify([cycle.id, cycle.runs?.at(-1)?.id, data.design_id, data.design_revision,
+      cycle.origin, cycle.entry_path, cycle.build, cycle.allow_writes])} cycle={cycle} {...controls} />
     {needsInput && <Decision key={cycle.id + '/' + cycle.revision} cycle={cycle} lines={lines} {...controls} />}
   </section>
 }
@@ -343,7 +393,7 @@ function Decision({ cycle, disabled, send, lines }: Controls & { lines: number[]
     </>}
     {continuation?.action === 'retry' && <p>{unknown
       ? '重试可能重复计费，请先核对上次调用记录。' : limited
-      ? '请先核对上方各场景的受限原因。重试沿用原授权，如需新增写入权限，请发起新周期。' : '请核对错误后再重试，nasus 会从未完成的节点继续。'}</p>}
+      ? '请先核对上方各场景的受限原因。普通重试沿用原授权，不会自动增加写入权限。' : '请核对错误后再重试，nasus 会从未完成的节点继续。'}</p>}
     <p>{!canContinue && '校验通过后将按原授权自动执行。'}模型调用可能计费。{cycle.allow_writes && '本次任务允许写入或删除数据。'}</p>
     <div className="cyLine">
       {continuation && <button type="button" className="primary" disabled={!!note}

@@ -406,6 +406,45 @@ test('P17 node logs classify field events without showing the internal event pay
   assert.deepEqual(fieldNotice('{"action":'), { kind: 'model.field', detail: '', problem: false })
 })
 
+test('P18 resets preparation on target changes and never infers consent from project defaults', () => {
+  const settings = fromDefaults({ url, prepare_sessions: true, allow_writes: true })
+  assert.equal(requestFor('p1', design, settings).prepare_sessions, undefined)
+  const prepared = { ...settings, allow_writes: true, prepare_sessions: true }
+  assert.equal(requestFor('p1', design, prepared).prepare_sessions, true)
+  assert.equal(changeAddress(prepared, 'https://qa.example.org/other').prepare_sessions, false)
+  assert.equal(requestFor('p1', design, { ...prepared, allow_writes: false }).prepare_sessions, undefined)
+})
+
+test('P18 shows real prerequisites, isolated resource plans and transitive failure impact separately', async t => {
+  const render = await progressRenderer(t)
+  const data = { stage: 'planning', requirement: '发送测试消息', design_revision: 2,
+    criteria: ['发送测试消息'], answers: [], questions: [], risks: [], points: [],
+    impacts: [{ reason: '测试会话不唯一', roots: ['AC-001'], affected: ['AC-002', 'AC-003'] }],
+    scenarios: [{ id: 'AC-002', rule: '续问', depends_on: ['AC-001'], status: 'dependent',
+      environment: { instance: 'AC-001', mode: 'continue' }, reason: '前置未通过' }] }
+  const html = render({ status: 'running', revision: 1, cases: [], delegation: data })
+  assert.match(html, /受限根因及影响范围.*直接影响 1 项 · 连带影响 2 项.*测试会话不唯一.*AC-002、AC-003/s)
+  assert.match(html, /前置场景.*AC-001.*环境计划.*续用前置测试会话 · 实例 AC-001/s)
+})
+
+test('P18 confirmation is scoped to a current cycle, disabled by default, and concealed while pending', async t => {
+  const render = await progressRenderer(t)
+  const data = { stage: 'planning', requirement: '发送消息后检查标题', design_id: 'req', design_revision: 4,
+    criteria: [], answers: [], questions: [], risks: [], points: [], issue: '' }
+  const cycle = { status: 'running', revision: 2, origin: 'https://qa.example', entry_path: '/chat', build: 'qa-v6',
+    delegation: data, runs: [{ id: 'run1' }], cases: [] }
+  assert.doesNotMatch(render(cycle), /补充写入授权/)
+  const shown = { ...cycle, can_grant_writes: true }
+  const panel = render(shown)
+  assert.match(panel, /补充写入授权.*需求 v4.*构建 qa-v6.*qa\.example\/chat.*合成测试消息.*同源范围内写入和删除数据/s)
+  assert.match(panel, /disabled="">确认补充授权并继续/)
+  assert.doesNotMatch(render({ ...shown, stale_reason: '已变化' }), /确认补充授权并继续/)
+  assert.doesNotMatch(render({ ...shown, signature: {} }), /确认补充授权并继续/)
+  const waiting = render({ ...shown, write_grant_pending: true })
+  assert.match(waiting, /已收到补充授权.*安全检查点/s)
+  assert.doesNotMatch(waiting, /确认补充授权并继续/)
+})
+
 test('P17 exposes only safe diagnostic paths and explanations, linked to node output without granting a new action', async t => {
   const render = await componentRenderer(t, 'DelegateProgress')
   const data = { stage: 'planning', requirement: '上传后检查标题', design_revision: 1,

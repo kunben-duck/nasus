@@ -68,6 +68,10 @@ def _evaluate(cycle, run):
             blockers.append("收到授权范围外的用例结果")
         results[cid] = None if cid in results else row
     assessed = []
+    if run.get("read_source_run"):
+        from . import delegate_grant
+        if not delegate_grant.matches_evidence(cycle, run):
+            blockers.append("补授权前的只读结果与原运行证据不一致")
     for cid in scope:
         case = cases.get(cid)
         row = results.get(cid)
@@ -201,6 +205,8 @@ def _evidence(assessed, priority):
         title = f"{case['number']} · {case['content']['title']} · {case['case_id']}"
         if case["case_id"] in priority:
             title += "（优先回归）"
+        if row and row.get("source_run_id"):
+            title += f"（沿用只读证据 · 运行 {row['source_run_id']}）"
         lines.append(_row(title, f"v{case['revision']}", f"{case['design_id']} v{case['design_revision']}",
                           case["point"], _STATUS[status], summary))
     lines.extend(["", "### 步骤明细", "", "| 用例 | 步骤 | 操作或请求 | 预期 | 实际 | 状态 | 耗时（ms） |",
@@ -319,7 +325,7 @@ def _coverage(cycle, assessed, blockers):
     return expected + deferred
 
 
-def _delegated_scope(cycle, coverage):
+def _delegated_scope(cycle, coverage, assessed=()):
     d = cycle["delegation"]
     lines = ["", "## 需求分析与用例复核", "",
              f"- 需求 {_md(d['design_id'])} · v{d['design_revision']} · 补充 {len(d['answers'])} 次",
@@ -347,6 +353,7 @@ def _delegated_scope(cycle, coverage):
                 lines.append("- " + _md(f"{item['id']} · 第 {attempt['attempt']} 次策略核验 · "
                                         + attempt["reason"] + " " + attempt["suggestion"]))
     if d.get("scenarios"):
+        from . import delegate_environment
         lines.extend(["", "### 场景依赖与隔离", "",
                       "| 条件 | 业务规则 | 操作类型 | 前置场景 | 结论 | 依据及建议 |", "| --- | --- | --- | --- | --- | --- |"])
         results = {c["criterion"]: c["status"] for c in coverage or []}
@@ -354,8 +361,30 @@ def _delegated_scope(cycle, coverage):
             label = {"dependent": "受前置影响", "blocked": "未执行"}.get(item["status"])
             label = label or _STATUS.get(results.get(item["rule"]), "未验证")
             access = {"write": "写入", "read": "只读"}.get(item.get("access"), "待核对")
+            detail = item["reason"] + " " + item["suggestion"]
+            if env := item.get("environment"):
+                detail += " · 计划" + delegate_environment.describe(env)
             lines.append(_row(item["id"], item["rule"], access, "、".join(item["depends_on"]) or "无",
-                              label, item["reason"] + " " + item["suggestion"]))
+                              label, detail))
+        errors = {case["case_id"]: summary[:320] for case, _, status, summary in assessed
+                  if status != "passed" and summary}
+        reasons = {row["criterion"]: next((errors[check["case_id"]] for check in row["checks"]
+                                          if check["case_id"] in errors), "") for row in coverage or []}
+        observations = []
+        for item in d["scenarios"]:
+            observed = dict(item)
+            if item["status"] == "ready" and results.get(item["rule"]) in {"failed", "unverified"}:
+                failed = results[item["rule"]] == "failed"
+                fallback = "断言失败" if failed else "未获得通过证据，请核对执行节点。"
+                observed.update(execution_status="failed" if failed else "blocked",
+                                execution_reason=reasons.get(item["rule"]) or fallback)
+            observations.append(observed)
+        if causes := delegate_environment.impacts(observations):
+            lines.extend(["", "### 受限根因及影响范围", "",
+                          "| 原因 | 直接影响 | 连带影响 | 建议 |", "| --- | --- | --- | --- |"])
+            for group in causes:
+                lines.append(_row(group["reason"], "、".join(group["roots"]),
+                                  "、".join(group["affected"]) or "无", group["suggestion"]))
     if d.get("deferred_questions"):
         lines.extend(["", "### 待核对规则与覆盖缺口", ""])
         lines.extend("- " + _md(question) for question in d["deferred_questions"])
@@ -454,7 +483,7 @@ def make_report(cycle, run):
     if run.get("reason"):
         lines.extend(["", "本轮原因 " + _md(run["reason"])])
     if cycle.get("delegation"):
-        lines.extend(_delegated_scope(cycle, coverage))
+        lines.extend(_delegated_scope(cycle, coverage, assessed))
     if run.get("plan"):
         lines.extend(_controller(run["plan"]))
     lines.extend(["", *_evidence(assessed, run.get("priority", [])), "", "## 本地缺陷", "",

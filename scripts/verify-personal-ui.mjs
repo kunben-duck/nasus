@@ -48,20 +48,30 @@ const page = `<!doctype html><meta charset="utf-8">
   </script>`
 const requests = []
 const operations = []
+const instances = new Map()
 const dialogue = `<!doctype html><meta charset="UTF-8">
+  <main data-conversation-id="private-original">
+  <button id="new-chat">新建会话</button>
   <h1 aria-label="会话标题">原会话</h1>
   <input type="file" aria-label="附件" accept=".xlsx">
   <textarea aria-label="问题"></textarea><button id="send">发送</button>
   <a href="/result.csv" download="result.csv">导出</a>
+  </main>
   <script>
+    const main = document.querySelector('main')
+    document.querySelector('#new-chat').onclick = async () => {
+      const response = await fetch('/new-chat', {method: 'POST'})
+      main.dataset.conversationId = await response.text()
+      document.querySelector('h1').textContent = '新对话'
+    }
     document.querySelector('input').onchange = async e => {
       const data = new FormData()
       data.append('budget', e.target.files[0])
-      await fetch('/upload', { method: 'POST', body: data })
+      await fetch('/upload?id=' + main.dataset.conversationId, { method: 'POST', body: data })
     }
     document.querySelector('#send').onclick = async () => {
       const input = document.querySelector('textarea')
-      const result = await fetch('/message', { method: 'POST', body: input.value })
+      const result = await fetch('/message?id=' + main.dataset.conversationId, { method: 'POST', body: input.value })
       const reply = document.createElement('div')
       reply.dataset.role = 'assistant'
       reply.textContent = await result.text()
@@ -75,6 +85,11 @@ const target = createServer((request, response) => {
   if (request.method === 'GET' && url.pathname === '/dialogue') {
     response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
     response.end(dialogue)
+  } else if (request.method === 'POST' && url.pathname === '/new-chat') {
+    const key = 'private-test-chat-' + randomUUID()
+    instances.set(key, [])
+    response.writeHead(200, { 'Content-Type': 'text/plain' })
+    response.end(key)
   } else if (request.method === 'GET' && url.pathname === '/result.csv') {
     operations.push('export')
     response.writeHead(200, { 'Content-Type': 'text/csv', 'Content-Disposition': 'attachment; filename=result.csv' })
@@ -87,6 +102,7 @@ const target = createServer((request, response) => {
       const action = url.pathname === '/message' ? data.toString() :
         data.includes('[Content_Types].xml') && data.includes('预算.v2.xlsx') ? 'xlsx' : 'invalid'
       operations.push(action)
+      instances.get(url.searchParams.get('id'))?.push(action)
       response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
       response.end('已收到' + action)
     })
@@ -356,7 +372,8 @@ async function verifyDynamic(api, url, savedPath) {
     const { id: designId } = await api('designs', { project, source_id: source.id, requirement })
     const design = await api('designs/' + designId)
     const cycle = await api(base + '/delegate', { design_id: designId, design_revision: design.revision,
-      url: new URL('/dialogue', url).href, authorized: true, browser_authorized: true, allow_writes: true })
+      url: new URL('/dialogue', url).href, authorized: true, browser_authorized: true,
+      allow_writes: true, prepare_sessions: true })
     path = base + '/' + cycle.id
   } else {
     const reopened = await api(path)
@@ -383,7 +400,11 @@ async function verifyDynamic(api, url, savedPath) {
   assert.deepEqual(detail.delegation.questions, [])
   assert.ok(run.report.eligible && !detail.signature)
   assert.deepEqual(run.report.coverage.map(c => c.status), ['passed', 'passed', 'passed'])
-  assert.deepEqual(operations.splice(0), ['xlsx', '你好', '查一下四季度回款计划', '按月列出', 'export'])
+  assert.deepEqual(operations.splice(0).sort(), ['nasus 测试会话', 'xlsx', '你好', '查一下四季度回款计划', '按月列出', 'export'].sort())
+  assert.equal(detail.prepare_sessions, true)
+  assert.deepEqual([...instances.values()].sort((a, b) => a.length - b.length),
+    [['nasus 测试会话', 'xlsx'], ['你好', '查一下四季度回款计划', '按月列出']])
+  instances.clear()
   if (previous) {
     assert.equal(detail.runs.length, 2)
     assert.notEqual(run.report.id, previous.report.id)
@@ -404,6 +425,13 @@ async function verifyDynamic(api, url, savedPath) {
     assert.ok(notice && events.some(e => e.activity_id === notice.activity_id && e.item_id === 'model.field'))
   }
   assert.ok(!JSON.stringify([detail, events]).includes('p17-private-description'))
+  assert.ok(!JSON.stringify([detail, events]).includes('private-test-chat-'))
+  for (const scene of detail.delegation.scenarios.slice(0, 2)) {
+    assert.equal(scene.environment.instance, scene.id)
+    assert.ok(events.some(e => e.activity_id === scene.activity_id && e.text.includes('环境准备')))
+  }
+  console.log('Passed', process.platform, savedPath ? mode + ' authorized retest' : 'source',
+    'P18 two independent conversations, synthetic prerequisite, live preparation and scoped replay')
   console.log('Passed', process.platform, savedPath ? mode + ' authorized retest' : 'source',
     'P17 field filtering, autonomous correction, unchanged grants, private values omitted and node replay')
   for (const scene of detail.delegation.scenarios) {

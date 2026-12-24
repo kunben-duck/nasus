@@ -1,7 +1,7 @@
 """Physical browser and HTTP actions for an approved, frozen case."""
 from __future__ import annotations
 
-from . import cycle_runner
+from . import cycle_runner, cycle_schedule
 from .storage import Conflict
 
 
@@ -42,6 +42,8 @@ def run_ui(service, cycle, case, progress, frame):
     if case.get("auto_ui"):
         case = {**case, "entry_path": cycle["entry_path"]}
     writes = partial_access(cycle, case.get("basis"), case.get("steps"))
+    if cycle_schedule.instance(cycle, case) and (not writes or case.get("_instances") is None):
+        raise Conflict("未核实本轮独立会话和写入授权，未操作页面。")
     if writes != cycle["allow_writes"]:
         cycle = {**cycle, "allow_writes": writes}
     if cycle.get("login_required"):

@@ -63,7 +63,9 @@ export type Start = {
 
 export type Action = {
   revision: number; action: 'pause' | 'resume' | 'retry' | 'regress' | 'file' | 'assign'
-    | 'fixed' | 'sign' | 'return' | 'supplement' | 'clarify' | 'continue_design' | 'reauth'
+    | 'fixed' | 'sign' | 'return' | 'supplement' | 'clarify' | 'continue_design' | 'reauth' | 'grant_writes'
+  write_scope?: { run_id: string; origin: string; entry_path: string; design_id: string; design_revision: number
+    build: string; confirm: true; prepare_sessions: boolean }
   login_id?: string; confirm_repeat?: boolean
   issue_id?: string; owner?: string; note?: string; build?: string; name?: string
   replies?: { id: string; answer: string }[]
@@ -120,12 +122,13 @@ export type Issue = {
   history: { at: string; build: string; text: string; run_id: string; kind?: string }[]
 }
 export type Cycle = CycleSummary & {
+  can_grant_writes?: boolean; write_grant_pending?: boolean
   chat?: { task_id: string; turn_id: string }
   delegation?: Delegation
   login_message?: string; login_resume?: '' | 'queued' | 'waiting_fix' | 'awaiting_signoff'
   auto_ui?: boolean; entry_path?: string; model_planning?: boolean; build_source?: 'manual' | 'probe' | 'unknown'
   origin: string; build_path: string; build_field: string; auto_regress: boolean; auto_bug: boolean
-  allow_writes: boolean; browser_authorized?: boolean; parallel_review: boolean; cases: TestCase[]
+  allow_writes: boolean; browser_authorized?: boolean; prepare_sessions?: boolean; parallel_review: boolean; cases: TestCase[]
   runs: Run[]; issues: Issue[]; history: { at: string; text: string; run_id?: string; report_id?: string }[]
   signature: null | { name: string; note: string; at: string; build: string; run_id: string; report_id: string }
   stale_reason: string; watch_message: string

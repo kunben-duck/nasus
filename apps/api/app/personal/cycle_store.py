@@ -100,6 +100,7 @@ class AutoStart(AutoOptions):
 
 
 class DelegateOptions(AutoOptions):
+    prepare_sessions: bool = False
     chat: chat_cycle.ChatLink | None = Field(default=None, exclude_if=lambda value: value is None)
     auto_bug: bool = True
     include_code: bool = False
@@ -116,10 +117,22 @@ class ClarificationReply(Contract):
     answer: str = Field(min_length=1, max_length=1000)
 
 
+class WriteScope(Contract):
+    confirm: bool
+    run_id: str = Field(min_length=1, max_length=100)
+    design_id: str = Field(min_length=1, max_length=100)
+    design_revision: int = Field(ge=1)
+    origin: str = Field(min_length=1, max_length=2048)
+    entry_path: str = Field(min_length=1, max_length=2048)
+    build: str = Field(min_length=1, max_length=120)
+    prepare_sessions: bool = False
+
+
 class Action(Contract):
     revision: int = Field(ge=1)
     action: Literal["pause", "resume", "retry", "regress", "file", "assign", "fixed",
-                    "sign", "return", "supplement", "clarify", "continue_design", "reauth"]
+                    "sign", "return", "supplement", "clarify", "continue_design", "reauth", "grant_writes"]
+    write_scope: WriteScope | None = Field(default=None, exclude_if=lambda value: value is None)
     login_id: str = Field(default="", max_length=100)
     confirm_repeat: bool = False
     issue_id: str = Field(default="", max_length=100)
@@ -145,7 +158,7 @@ def fingerprint(project, identifier, command):
         del fields["browser_authorized"]
     if not fields.get("auto_cases"):
         fields.pop("auto_cases", None)
-    for name in ("login_id", "confirm_repeat", "replies"):
+    for name in ("login_id", "confirm_repeat", "replies", "prepare_sessions"):
         if not fields.get(name):
             fields.pop(name, None)
     payload = json.dumps([project, identifier, fields], sort_keys=True, allow_nan=False)
@@ -178,6 +191,10 @@ def summaries(db, project):
 
 
 def save(db, cycle, *, bump=True):
+    if cycle.get("_pending_write_grant") and not cycle.get("_active"):
+        from . import delegate_grant
+        delegate_grant.checkpoint(db, cycle)
+        bump = True
     initial = not cycle["revision"]
     cycle["revision"] += int(bump)
     cycle["updated_at"] = now()
@@ -246,15 +263,30 @@ def stale(db, cycle):
 def detail(db, project, identifier):
     cycle = get(db, project, identifier)
     if cycle.get("delegation"):
-        from . import model_diagnostics
+        from . import delegate_grant, model_diagnostics
+        if cycle.get("_pending_write_grant"):
+            cycle["write_grant_pending"] = True
+        elif delegate_grant.available(cycle):
+            cycle["can_grant_writes"] = True
+            # Older blocked cycles persisted advice that a new cycle was mandatory.
+            for group in ("scenarios", "strategies"):
+                for item in cycle["delegation"].get(group, []):
+                    if item.get("code") == "write_denied":
+                        item["suggestion"] = "可在下方确认补充写入授权，沿用本周期继续核验。"
         if items := model_diagnostics.history(db, identifier):
             cycle["delegation"]["field_diagnostics"] = items
     if cycle.get("delegation", {}).get("scenarios") and cycle["cases"]:
         from . import delegate_runtime
         delegate_runtime.refresh(cycle)
+    if scenarios := cycle.get("delegation", {}).get("scenarios"):
+        from . import delegate_environment
+        if impacts := delegate_environment.impacts(scenarios):
+            cycle["delegation"]["impacts"] = impacts
     reason = stale(db, cycle)
     if reason and cycle["status"] not in ("queued", "running"):
         cycle.update(status="stale", stale_reason=reason, watch_message="")
+    if reason:
+        cycle.pop("can_grant_writes", None)
     if cycle["status"] == "blocked" and cycle.get("delegation"):
         from . import delegate_store
         if delegate_store.can_continue(cycle):
@@ -423,6 +455,8 @@ def outcome(cycle):
 
 def check_action(db, cycle, command):
     state = cycle["status"]
+    if command.write_scope and command.action != "grant_writes":
+        raise Conflict("请通过补充写入授权单独确认授权范围。")
     if command.replies and (command.action != "clarify" or command.note.strip()):
         raise Conflict("逐题回答仅限当前澄清，不能和整轮补充同时提交。")
     if cycle["revision"] != command.revision or cycle["signature"]:
@@ -443,6 +477,10 @@ def act(db, cycle, command, *, logins=None):
     check_action(db, cycle, command)
     kind, note, state = command.action, command.note.strip(), cycle["status"]
     run = cycle["runs"][-1]
+    if kind == "grant_writes":
+        from . import delegate_grant
+        delegate_grant.request(db, cycle, command)
+        return
     if kind == "reauth":
         if (not cycle.get("login_required") or state != "waiting_login" or cycle.get("_active")
                 or cycle["login_resume"] not in {"queued", "waiting_fix", "awaiting_signoff"}

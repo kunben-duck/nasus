@@ -6,7 +6,8 @@ from graphlib import CycleError, TopologicalSorter
 import re
 from urllib.parse import unquote
 
-from . import case_quality, cycle_business, cycle_intent, delegate_contract, delegate_coverage, delegate_http
+from . import (case_quality, cycle_business, cycle_intent, delegate_contract, delegate_coverage,
+               delegate_environment, delegate_http)
 
 _ID = re.compile(r"(?<![\w/-])AC-(\d{3,})(?![\d/])|第\s*(\d+)\s*条验收条件", re.ASCII | re.I)
 _SCENE = re.compile(r"场景\s*(\d+)")
@@ -182,6 +183,11 @@ def _resources(scenes, plans=None, notes=None):
     targets, groups = defaultdict(set), defaultdict(list)
     for identity, scene in scenes.items():
         keys = targets[identity]
+        if scene.get("environment"):
+            # Controls and generated files are local to a verified browser
+            # instance. Only the directed prerequisite chain shares that slot.
+            # Do not propagate a child's failure back into its prerequisite.
+            continue
         rule = "\n".join([scene["rule"], *(notes or {}).get(identity, [])])
         for path in _ENDPOINT.findall(rule):
             keys.add(("api", unquote(path.split("?")[0]).rstrip("/").casefold()))
@@ -265,6 +271,7 @@ def analyze(cycle, pending=()):
                     _blocked(scene, item.get("code") or item.get("kind") or fault.get("code") or "unsupported",
                              item.get("reason") or fault.get("reason") or item["question"],
                              item.get("suggestion") or fault.get("suggestion") or "执行条件恢复后重新验证。")
+    delegate_environment.layout(cycle, scenes)
     _propagate(scenes, linked)
     d["scenarios"] = list(scenes.values())
     return d["scenarios"]
@@ -353,7 +360,7 @@ def _candidate(cycle, scene, brief, drafts, derive, plans):
         if not content:
             if not writes and scene["access"] == "write":
                 return _blocked(scene, "write_denied", "当前周期未授权这项写入操作。",
-                                "仅在明确授权写入的新周期内验证，不会用读取代替写入。")
+                                "如有补充授权入口，可确认本周期同源写入后继续。其他情况请重新发起测试。")
             if gap := delegate_strategy._rule_gap(source, allow_writes=writes):
                 return _blocked(scene, gap["code"], gap["reason"], gap["suggestion"])
             raise ValueError
@@ -370,17 +377,22 @@ def _candidate(cycle, scene, brief, drafts, derive, plans):
         scene["access"] = access
         if access == "write" and not writes:
             return _blocked(scene, "write_denied", "当前周期未授权这项写入操作。",
-                            "仅在明确授权写入的新周期内验证，不会用读取代替写入。")
+                            "如有补充授权入口，可确认本周期同源写入后继续。其他情况请重新发起测试。")
+        prior_reads = cycle.get("_granted_read_runs", [])
         if access == "write" and (cycle.get("cases") or any(
-                run.get("case_ids") or run.get("results") or run.get("activities") for run in cycle.get("runs", []))):
+                run.get("case_ids") or run.get("results") or run.get("activities")
+                for run in cycle.get("runs", []) if run.get("id") not in prior_reads)):
             return _blocked(scene, "execution_started", "已有执行记录，无法排除该写入已经生效。",
                             "先核对本轮执行记录和业务状态，不会重新分流或自动重发写入。")
         row = dict(point=content["title"], source=rule, content=content)
         if source != rule and not delegate_coverage.links([rule], [row])[0]:
             return _blocked(scene, "incomplete_coverage", "操作和断言未覆盖完整的前置条件。",
                             "保留原文条件并核对上游场景的执行结果。")
-        scene["reason"] = ("写入已获授权，操作和断言已与原文核对，须复核后串行执行。" if access == "write"
-                           else "只读操作和断言已与原文核对。")
+        if env := scene.get("environment"):
+            scene["reason"] = delegate_environment.describe(env) + "，执行前核验会话状态。"
+        else:
+            scene["reason"] = ("写入已获授权，操作和断言已与原文核对，须复核后串行执行。" if access == "write"
+                               else "只读操作和断言已与原文核对。")
         return row
     except (ValueError, RecursionError):
         if api:
@@ -396,6 +408,8 @@ def _isolate_writes(scenes, resources):
     downstream = {parent: s["id"] for s in scenes.values() for parent in s["depends_on"]}
     for key, scene in scenes.items():
         if scene["status"] != "ready" or scene["access"] != "write":
+            continue
+        if scene.get("environment"):
             continue
         if scene["depends_on"] or key in downstream:
             related = scene["depends_on"][0] if scene["depends_on"] else downstream[key]

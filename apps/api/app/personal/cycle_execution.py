@@ -4,7 +4,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 
-from . import (case_output, controller_actions, controller_plan, cycle_events, cycle_frames, cycle_quality,
+from . import (case_output, controller_actions, controller_plan, cycle_events, cycle_frames, cycle_quality, cycle_schedule,
                cycle_store as store, cycle_ui, delegate_runtime, node_output)
 from .storage import Conflict, new_id
 
@@ -86,13 +86,22 @@ def _prepare(service, cycle, case, requires):
     return saved, [node[0]]
 
 
-def _case(service, cycle, case, requires):
+def _case(service, cycle, case, requires, instances=None):
     if service.stop.is_set():
         return None
     cid = case["case_id"]
     blocked = delegate_runtime.blocked(cycle, cid)
     browser = cycle_ui.browser_case(case)
-    if browser and not cycle.get("browser_authorized"):
+    instance = None
+    if not blocked:
+        try:
+            instance = cycle_schedule.instance(cycle, case)
+            if instance and (instances is None or not controller_actions.partial_access(
+                    cycle, case.get("basis"), case["steps"])):
+                blocked = "未确认本轮独立测试会话和写入授权，未操作页面。"
+        except Conflict as exc:
+            blocked = str(exc)
+    if browser and not cycle.get("browser_authorized") and not blocked:
         raise Conflict("缺少浏览器操作授权。")
     if case.get("auto_ui") and not blocked:
         prepared = _prepare(service, cycle, case, requires)
@@ -138,6 +147,11 @@ def _case(service, cycle, case, requires):
             # Do not send later steps (particularly writes) after desktop exit.
             raise InterruptedError("cycle stopped")
 
+    def prepare_event(text):
+        # Never include a browser marker, route, title or the test data in an event.
+        with service.ws.transaction(write=True) as db:
+            event(db, cycle, *node, "progress", f"环境准备 · {instance} · {text}")
+
     if service.stop.is_set():
         raise InterruptedError("cycle stopped")
     if changed or (case.get("auto_ui") and not case["steps"]):
@@ -145,6 +159,9 @@ def _case(service, cycle, case, requires):
     else:
         skill, action = (("ui-automation", controller_actions.run_ui) if browser else
                          ("api-testing", controller_actions.run_http))
+        if instance:
+            # Runtime-only callbacks and mappings cannot enter a stored snapshot.
+            case = {**case, "_instances": instances, "_prepare_event": prepare_event}
         result = _invoke(cycle, skill, action, service, cycle, case, progress, frame)
     if result["case_id"] != cid:
         raise Conflict("用例执行结果与本轮授权编号不一致。")
@@ -203,7 +220,10 @@ def _planned_batch(current, parallelism):
         raise Conflict("调度批次与本轮授权范围或已完成记录不一致，已停止执行。")
     batch = [pending[cid] for cid in ids]
     if len(batch) > 1 and (current["allow_writes"] or any(_writes(case, False) for case in batch)):
-        raise Conflict("授权写入的任务不能与其他用例并行，已停止执行。")
+        parents = delegate_runtime.prerequisites(current)
+        if (not cycle_schedule.enabled(current) or cycle_schedule.batch(current, batch, parallelism) != batch
+                or any(set(parents.get(cid, {})).intersection(ids) for cid in ids)):
+            raise Conflict("并行用例未绑定独立的授权实例，已停止执行。")
     return batch
 
 
@@ -261,6 +281,7 @@ def execute(service, cycle, check_build):
         # A signed-in run owns one interactive tab. Never queue another authorized
         # operation behind an expired login or overlap that tab across cases.
         parallelism = 1 if cycle.get("login_required") else 3
+        instances = cycle_schedule.acquire(service, cycle) if cycle_schedule.enabled(cycle) else None
         legacy = None
         if "_skills" not in cycle:
             completed = {r["case_id"] for r in run["results"]}
@@ -275,6 +296,7 @@ def execute(service, cycle, check_build):
                 with service.ws.transaction(write=True) as db:
                     current = _checkpoint(db, cycle)
                     if not current:
+                        cycle_schedule.suspend(service, cycle, instances)
                         return
                     reason = store.stale(db, current)
                     if service.stop.is_set() or reason:
@@ -289,6 +311,11 @@ def execute(service, cycle, check_build):
                         if not batch:
                             break
                         controller_plan.begin_batch(current, batch)
+                        if instances is not None:
+                            names = "、".join(case["number"] for case in batch)
+                            mode = "并行" if len(batch) > 1 else "单独"
+                            event(db, current, run["id"], "controller", "nasus", "progress",
+                                  f"按实例核对依赖后{mode}调度 · {names}")
                         store.save(db, current, bump=False)
                 # Keep the actual business edges in the live replay even if two
                 # dependency levels are separated by other scheduling waves.
@@ -297,8 +324,11 @@ def execute(service, cycle, check_build):
                 jobs = []
                 for case in batch:
                     refs = [activities[c] for c in parents.get(case["case_id"], {}) if c in activities]
-                    deps = list(dict.fromkeys([*requires, *refs]))
-                    jobs.append(pool.submit(_case, service, current, case, deps))
+                    # Resource scheduling is driven by actual prerequisites, not
+                    # a dependency on every unrelated node in the previous wave.
+                    base = [check] if instances is not None else requires
+                    deps = list(dict.fromkeys([*base, *refs]))
+                    jobs.append(pool.submit(_case, service, current, case, deps, instances))
                 done = [job.result() for job in jobs]
                 requires = [node for node in done if node] or requires
                 if None in done:
@@ -306,13 +336,19 @@ def execute(service, cycle, check_build):
                     with service.ws.transaction(write=True) as db:
                         current = _checkpoint(db, cycle)
                         if not current:
+                            cycle_schedule.suspend(service, cycle, instances)
                             return
                         if service.stop.is_set():
                             error = "本轮中断，请先核对执行结果。"
                             break
                         current.update(status="queued", _active=False)
+                        cycle_schedule.suspend(service, cycle, instances)
                         store.save(db, current)
                         return
+        if instances is not None:
+            with service.ws.transaction() as db:
+                activities = _current(db, cycle)["runs"][-1].get("activities", {})
+                requires = [check, *activities.values()]
         if not error and cycle["build_path"]:
             check, error = _verify(service, cycle, check_build, requires, "执行后检查")
             requires = [check]

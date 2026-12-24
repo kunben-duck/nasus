@@ -61,6 +61,7 @@ class _Traffic:
         self.closing = False
         self.anchor = None
         self.dynamic = None
+        self.environment = None
 
     async def start(self, stack):
         secure = self.url.scheme == "https"
@@ -264,7 +265,7 @@ async def _perform(page, origin, step, target):
 async def _drive(page, origin, step, target, scope, live):
     """Sample during waits as well as at boundaries. Do not re-issue the action."""
     from playwright.async_api import Error
-    from . import cycle_dynamic, cycle_targets
+    from . import cycle_dynamic, cycle_environment, cycle_targets
     scope.check()
     await scope.check_page(page)
     automatic = isinstance(step, cycle_ui.Intent)
@@ -273,6 +274,8 @@ async def _drive(page, origin, step, target, scope, live):
     assertion = step.action.startswith("expect_")
 
     async def action():
+        if scope.environment:
+            await cycle_environment.verify(page, scope)
         if automatic and scope.dynamic and assertion:
             await scope.dynamic.check_upload(scope)
         if automatic and step.action in cycle_dynamic.ACTIONS:
@@ -300,6 +303,8 @@ async def _drive(page, origin, step, target, scope, live):
                 if not job.done():
                     await live()
             message = await job
+        if scope.environment:
+            await cycle_environment.verify(page, scope)
         if not scope.permitted(httpx.URL(page.url)):
             raise _Unavailable("测试已离开授权页面，未继续执行。")
         if automatic and step.action in cycle_dynamic.ACTIONS:
@@ -393,28 +398,60 @@ async def isolated_page(origin, allow_writes, stopping, browser_path):
         yield page, scope
 
 
-async def _run(origin, steps, allow_writes, progress, frame, stopping, browser_path, explored_path=""):
+async def _run(origin, steps, allow_writes, progress, frame, stopping, browser_path, case):
     async with isolated_page(origin, allow_writes, stopping, browser_path) as (page, scope):
-        scope.explored_path = explored_path
-        return await _run_steps(page, scope, origin, steps, progress, frame)
+        scope.explored_path = case.get("explored_path", "")
+        return await _run_steps(page, scope, origin, steps, progress, frame, case=case)
 
 
-async def _run_steps(page, scope, origin, steps, progress, frame):
+async def _run_steps(page, scope, origin, steps, progress, frame, *, case=None):
     """One plan, one set of evidence rules for both browser modes."""
     from . import cycle_business, cycle_dynamic
     scope.dynamic = cycle_dynamic.State() if cycle_business.dynamic(steps) else None
     if not any(step.action == "upload" for step in steps):
-        return await _execute_steps(page, scope, origin, steps, progress, frame)
+        return await _execute_steps(page, scope, origin, steps, progress, frame, case)
     observed = scope.dynamic.observe_upload
     page.on("response", observed)
     try:
-        return await _execute_steps(page, scope, origin, steps, progress, frame)
+        return await _execute_steps(page, scope, origin, steps, progress, frame, case)
     finally:
         page.remove_listener("response", observed)
         scope.dynamic.pending_files.clear()
 
 
-async def _execute_steps(page, scope, origin, steps, progress, frame):
+async def _prepare(page, scope, steps, case, snapshot):
+    """Show preparation within the opening step. Never replay a setup mutation."""
+    from playwright.async_api import Error
+    from . import cycle_environment
+
+    scope.environment = cycle_environment.Environment(case, steps, "POST" in scope.methods)
+    env = scope.environment
+    emit = env.emit
+
+    def notify(text):
+        scope.dynamic.status = text
+        emit(text)
+
+    env.emit = notify
+    task = asyncio.create_task(env.prepare(page, scope, steps))
+    try:
+        async with asyncio.timeout(3 * ACTION_SECONDS):
+            while not task.done():
+                await asyncio.wait([task], timeout=LIVE_INTERVAL)
+                scope.check()
+                if not task.done():
+                    await snapshot("live")
+            await task
+        return "已核实本轮前置会话。" if env.mode == "continue" else "已准备并核验独立会话。"
+    except (TimeoutError, Error, httpx.InvalidURL):
+        raise _Unavailable("准备会话时页面变化或操作超时，未重复创建或发送消息。") from None
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def _execute_steps(page, scope, origin, steps, progress, frame, case=None):
     evidence = []
     for index, step in enumerate(steps, 1):
         begin = monotonic()
@@ -438,6 +475,8 @@ async def _execute_steps(page, scope, origin, steps, progress, frame):
             if scope.explored_path and step.action == "click" and page.url != origin + steps[0].path:
                 raise _Unavailable("探索入口已变化，未在其他页面执行点击。")
             status, actual = await _drive(page, origin, step, target, scope, lambda: snapshot("live"))
+            if index == 1 and status == "passed" and case and "environment" in case:
+                actual = await _prepare(page, scope, steps, case, snapshot)
             image = await _capture(page, target, scope)
             if scope.pending:
                 await scope.settle(snapshot)
@@ -485,7 +524,7 @@ def execute(origin: str, case: dict, progress: Callable[[dict], None], *, allow_
         raise InterruptedError("cycle stopped")
     try:
         evidence = asyncio.run(_run(origin, steps, allow_writes, progress, frame, stopping, browser_path,
-                                    case.get("explored_path", "")))
+                                    case))
     except (ImportError, _Unavailable) as error:
         message = str(error) if isinstance(error, _Unavailable) else "请在个人版环境中安装 Playwright 浏览器依赖。"
         evidence = [_evidence(steps[0], 1, "unverified", message, start)]

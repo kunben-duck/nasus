@@ -41,6 +41,8 @@ def _initial():
 
 
 def start(db, cycle, command):
+    if command.prepare_sessions and not command.allow_writes:
+        raise Conflict("新建测试会话和发送准备消息需要先授权写入。")
     if not command.browser_authorized:
         raise Conflict("全程测试需要授权隔离浏览器操作和本机画面记录。")
     pid = cycle["project_id"]
@@ -65,6 +67,8 @@ def start(db, cycle, command):
     store.queue(cycle, "initial", cycle["build"], "已授权 nasus 全程测试 · 需求 v" + str(command.design_revision))
     store.record(cycle, "仅纳入本需求复核通过的用例 · 隔离浏览器与同源接口 · " +
                  ("允许写入" if command.allow_writes else "只读请求") + " · 最终由人工准出")
+    if command.prepare_sessions:
+        store.record(cycle, "已授权按需新建独立测试会话，并在需要已有会话时发送合成测试消息。")
 
 
 def requirement(cycle):

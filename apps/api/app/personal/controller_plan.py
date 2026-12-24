@@ -1,7 +1,7 @@
 """The controller owns a versioned plan per run. Only frozen cases can become actions."""
 from __future__ import annotations
 
-from . import delegate_runtime, skill_registry
+from . import cycle_schedule, delegate_runtime, skill_registry
 from .storage import Conflict
 
 _STAGES = (
@@ -190,20 +190,24 @@ def bind(cycle):
     if len(cases) == 1:
         strategy = "按原顺序执行全部步骤，逐项核对证据"
     parents = delegate_runtime.prerequisites(cycle)
+    instances = cycle_schedule.enabled(cycle)
     if parents:
         # An advisory model order cannot put a dependent before its prerequisite.
         # Login limits concurrency, not business order. Preserve the approved
         # order only when something in the scope can actually mutate state.
         read_only = not cycle["allow_writes"] or all(
             not c["auto_ui"] and all(s["method"] == "GET" for s in c["steps"]) for c in cases)
-        if read_only:
+        if read_only or instances:
             cases = delegate_runtime.order(cases, parents)
         strategy = "按场景前置关系核对本轮证据，依赖未通过时仅隔离相关场景"
+    if instances:
+        strategy = ("登录窗口按业务前置顺序逐项切换测试会话" if cycle.get("login_required") else
+                    "按业务实例调度，独立测试会话最多 3 项并行，同一会话和前置操作按顺序执行")
     data["strategy"] = strategy
     wave, keys = [], {}
     for i, case in enumerate(cases):
         predecessors = [keys[cid] for cid in parents.get(case["case_id"], {}) if cid in keys]
-        if i == 1 or len(wave) == width or any(p in wave for p in predecessors):
+        if not instances and (i == 1 or len(wave) == width or any(p in wave for p in predecessors)):
             deps, wave = wave, []
         key = f"case-{i + 1}"
         keys[case["case_id"]] = key
@@ -211,6 +215,8 @@ def bind(cycle):
         task = _add(cycle, key, action(case), required, case["number"] + " · " + case["content"]["title"],
                     case_id=case["case_id"])
         task["reason"] = f"核对 {len(case['steps'])} 个步骤" if case["steps"] else "执行前解析步骤"
+        if instances and (env := case.get("environment")):
+            task["reason"] += f" · 测试会话 {env['instance']}"
         wave.append(key)
     deps = list(wave)
     if cycle["parallel_review"]:
@@ -246,7 +252,7 @@ def next_batch(cycle):
             raise Conflict("计划任务与本轮授权用例不一致。")
         if all(tasks[d]["status"] in _FINAL for d in task["depends_on"]):
             batch.append(case)
-    return batch
+    return cycle_schedule.batch(cycle, batch) if cycle_schedule.enabled(cycle) else batch
 
 
 def begin_batch(cycle, batch):
