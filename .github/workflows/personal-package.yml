@@ -17,12 +17,14 @@ on:
       - apps/api/app/personal/model_fields.py
       - apps/api/personal_tests/test_delegate*.py
       - apps/api/personal_tests/test_p14*.py
+      - apps/api/personal_tests/test_p10_independent.py
       - apps/api/personal_tests/test_model_fields.py
       - tests/unit/personal-delegate.cjs
       - apps/api/app/personal/cycle_*.py
       - apps/api/app/personal/browser*.py
       - apps/api/app/personal/api.py
       - apps/api/app/personal/controller_actions.py
+      - apps/api/app/personal/controller_plan.py
       - apps/api/app/personal/storage.py
       - apps/api/app/personal/requirements.txt
       - apps/api/personal_tests/test_browser_*.py
@@ -122,7 +124,10 @@ jobs:
         shell: pwsh
         env:
           PYTHONUTF8: "1"
-        run: python -m unittest discover -v -s apps/api/personal_tests -p 'test_delegate_p15*.py'
+        run: |
+          python -m unittest discover -v -s apps/api/personal_tests -p 'test_delegate_p15*.py'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest -v apps.api.personal_tests.test_delegate_truncation apps.api.personal_tests.test_p10_independent
       - name: Test Windows startup, design inference, browser self-check, login, clarification, automatic regression and signoff
         if: runner.os == 'Windows'
         env:

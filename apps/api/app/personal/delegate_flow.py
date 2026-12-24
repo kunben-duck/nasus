@@ -456,9 +456,10 @@ def _generation(service, cycle, d, work, brief):
                        targeted=bool(work.get("repair")), corrections=[])
     try:
         result = batch.call(model.generate, points, context, generator=True)
-    except (InvalidResult, provider.OutputTruncated) as exc:
+    except InvalidResult as exc:
         # A malformed single-case reply can be attributed only to that exact
-        # point. Multi-case replies, review objections and unknown I/O cannot.
+        # point. A truncated reply is incomplete even after splitting the
+        # batch, so preserve its checkpoint for the normal recovery flow.
         if (exc.unknown or isinstance(exc, ReviewObjection) or _can_retry(cycle, work)
                 or len(points) != 1 or len(d["criteria"]) < 2 or not d.get("p7")
                 or work.get("repair_queue") or "case-repair" not in cycle.get("_skills", {})):
@@ -634,9 +635,7 @@ def _compile(service, cycle, d, work, brief):
         try:
             controller_plan.require(cycle, controller_plan.action(plan))
         except Conflict as exc:
-            if len(d["criteria"]) > 1:
-                work["requires"] = [node.done("当前执行能力未启用，核对其余场景")]
-                return design.admission_gap(service, cycle, row, checks.RequiresNewCycle(str(exc)))
+            # A missing or changed grant invalidates the frozen plan as a whole.
             raise checks.RequiresNewCycle(str(exc)) from None
     work["plans"].append(plan)
     label = "浏览器" if plan["auto_ui"] else "接口"
