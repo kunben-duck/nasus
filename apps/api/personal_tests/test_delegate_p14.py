@@ -87,13 +87,13 @@ class StrategyFlow(unittest.TestCase):
         self.start(allow_writes=True)
         result = self.f.run_once("blocked")
         self.assertFalse(result["delegation"]["questions"])
-        self.assertIn("执行能力受限", result["delegation"]["issue"])
-        self.assertFalse(result["cases"])
+        self.assertEqual([r["basis"] for r in result["cases"]], [READ])
+        self.assertEqual([step["method"] for c in result["cases"] for step in c["steps"]], ["GET"])
+        self.assertEqual(result["delegation"]["deferred_criteria"][0]["rule"], UPLOAD)
+        self.assertFalse(result["runs"][0]["report"]["eligible"])
         self.assertFalse(self.f.decision_calls)
-        self.f.visit.assert_not_called()
-        self.f.action("retry")
-        self.assertFalse(self.f.run_once("blocked")["cases"])
-        self.assertEqual(len(self.proposals), 2)
+        self.f.visit.assert_called_once()
+        self.assertEqual(len(self.proposals), 1)
 
     def test_missing_business_fact_goes_to_independent_review_once(self):
         self.rules = [READ, "已有会话上传文件后，应按会话状态处理标题。"]

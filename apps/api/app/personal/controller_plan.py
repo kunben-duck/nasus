@@ -1,7 +1,7 @@
 """The controller owns a versioned plan per run. Only frozen cases can become actions."""
 from __future__ import annotations
 
-from . import skill_registry
+from . import delegate_runtime, skill_registry
 from .storage import Conflict
 
 _STAGES = (
@@ -170,7 +170,7 @@ def serial(cycle):
 
 
 def bind(cycle):
-    """Expand admitted cases into waves. Dependencies mean completion, never a required pass."""
+    """Schedule waves by completion. Business prerequisites additionally require evidence."""
     run, data = cycle["runs"][-1], plan(cycle)
     cases = cycle["cases"]
     schedule = cycle.get("_work", {}).get("schedule")
@@ -189,13 +189,23 @@ def bind(cycle):
         strategy = "优先复测未解决项，再验证其余用例" if run["priority"] else "先验证首条，只读用例通过后分批并行"
     if len(cases) == 1:
         strategy = "按原顺序执行全部步骤，逐项核对证据"
+    parents = delegate_runtime.prerequisites(cycle)
+    if parents:
+        # An advisory model order cannot put a dependent before its prerequisite.
+        # Preserve the operator's serial order when login or writes are enabled.
+        if not serial(cycle):
+            cases = delegate_runtime.order(cases, parents)
+        strategy = "按场景前置关系核对本轮证据，依赖未通过时仅隔离相关场景"
     data["strategy"] = strategy
-    wave = []
+    wave, keys = [], {}
     for i, case in enumerate(cases):
-        if i == 1 or len(wave) == width:
+        predecessors = [keys[cid] for cid in parents.get(case["case_id"], {}) if cid in keys]
+        if i == 1 or len(wave) == width or any(p in wave for p in predecessors):
             deps, wave = wave, []
         key = f"case-{i + 1}"
-        task = _add(cycle, key, action(case), deps, case["number"] + " · " + case["content"]["title"],
+        keys[case["case_id"]] = key
+        required = list(dict.fromkeys([*deps, *predecessors]))
+        task = _add(cycle, key, action(case), required, case["number"] + " · " + case["content"]["title"],
                     case_id=case["case_id"])
         task["reason"] = f"核对 {len(case['steps'])} 个步骤" if case["steps"] else "执行前解析步骤"
         wave.append(key)
@@ -257,6 +267,10 @@ def observe(cycle, result):
     review = _add(cycle, "check-" + task["id"], "evidence-review", [task["id"]],
                   case["number"] + " · 异常证据复核", after=task)
     review.update(status="done", reason=label + "，保留原始证据，不重复操作")
+    if cycle.get("delegation", {}).get("scenarios"):
+        task["reason"] = result["summary"][:240]
+        change(cycle, f"{case['number']} {label}，保留独立场景，逐项核对后续依赖，不自动重放")
+        return
     pending = [t for t in tasks if t["status"] == "pending"]
     deps = [t["id"] for t in tasks if t["status"] == "running"] + [review["id"]]
     for future in pending:

@@ -216,7 +216,7 @@ class AutonomousDesignTests(unittest.TestCase):
         self.assertFalse(d["cases"])
         f.visit.assert_not_called()
 
-    def test_repeated_review_cannot_spin_or_accept(self):
+    def test_repeated_review_never_accepts_rejected_case_or_blocks_independent_read(self):
         def fault(phase, user, data):
             if phase == "review":
                 data["repairs"] = [dict(row=1, reason="缺失依据")]
@@ -224,8 +224,12 @@ class AutonomousDesignTests(unittest.TestCase):
         self.flow.start()
         d = self.flow.run_once("blocked")
         self.assertEqual(self.batches, [[1, 2], [1]])
-        self.assertFalse(d["cases"])
-        self.flow.visit.assert_not_called()
+        self.assertEqual([case["basis"] for case in d["cases"]], [source(2)])
+        self.assertEqual(d["delegation"]["deferred_criteria"][0]["rule"], source(1))
+        self.assertEqual(d["delegation"]["scenarios"][0]["code"], "case_quality")
+        self.assertFalse(d["runs"][0]["report"]["eligible"])
+        self.flow.visit.assert_called_once()
+        self.assertEqual(self.flow.visit.call_args.args[1].path, "/area/2")
 
     def test_clarification_preserves_unchanged_drafts_only_and_reviews_new_scope(self):
         f = self.flow

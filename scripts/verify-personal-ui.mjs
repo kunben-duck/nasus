@@ -256,6 +256,49 @@ async function verifyStrategy(api, url) {
   return path
 }
 
+async function verifyIsolation(api, url, savedPath) {
+  let path = savedPath
+  if (!path) {
+    const project = '执行策略纠错与隔离'
+    const { id } = await api('projects', { name: project })
+    const base = 'projects/' + id + '/cycles'
+    const requirement = ['GET /availability 返回 HTTP 200，available = true。',
+      '用户点击“查询”按钮，页面显示“地址错误”。', '已有会话仅上传“预算.v2.xlsx”后，原会话标题保持不变。'].join('\n')
+    const source = await api('files?name=scenarios.md', requirement)
+    const { id: designId } = await api('designs', { project, source_id: source.id, requirement })
+    const design = await api('designs/' + designId)
+    const cycle = await api(base + '/delegate', { design_id: designId, design_revision: design.revision, url,
+      authorized: true, browser_authorized: true })
+    path = base + '/' + cycle.id
+  }
+  let detail
+  for (let n = 0; n < 180; n++) {
+    detail = await api(path)
+    if (!['queued', 'running'].includes(detail.status)) break
+    await pause(250)
+  }
+  const d = detail.delegation
+  assert.equal(detail.status, 'blocked', JSON.stringify(d))
+  assert.equal(d.stage, 'execution', JSON.stringify(d))
+  assert.deepEqual(d.questions, [])
+  assert.deepEqual(d.scenarios.map(s => s.execution_status ?? s.status), ['passed', 'passed', 'blocked'])
+  const strategy = d.strategies.find(s => s.id === 'AC-002')
+  assert.equal(strategy.attempts, 2)
+  assert.equal(strategy.history[0].code, 'target_mismatch')
+  const events = await api('cycles/' + detail.id + '/output?limit=500')
+  for (const id of [strategy.history[0].activity_id, strategy.activity_id, d.scenarios[1].activity_id]) {
+    assert.ok(id && events.some(e => e.activity_id === id && e.kind === 'activity.completed'))
+  }
+  const report = detail.runs.at(-1).report
+  assert.equal(report.eligible, false)
+  assert.deepEqual(report.coverage.map(c => c.status), ['passed', 'passed', 'unverified'])
+  assert.match(report.markdown, /场景依赖与隔离/)
+  assert.deepEqual(requests.splice(0).sort(), savedPath ? [] : ['', '/availability'])
+  console.log('Passed', process.platform, savedPath ? 'packaged reopen' : 'source',
+    'P15 strategy repair, partial HTTP and browser execution, node replay and release hold')
+  return path
+}
+
 async function sign(api, path, detail) {
   const run = detail.runs.at(-1)
   await api(path + '/actions', { revision: detail.revision, action: 'sign', name: '测试签署人',
@@ -394,11 +437,13 @@ try {
     const record = await launch(isolated, true, async api => {
       const result = await delegate(api, url)
       result.strategyPath = await verifyStrategy(api, url)
+      result.isolationPath = await verifyIsolation(api, url)
       if (!handoff) await sign(api, result.path, result.detail)
       return result
     })
     if (handoff) await launch(isolated, false, async api => {
       await strategyGate(api, record.strategyPath, true)
+      await verifyIsolation(api, url, record.isolationPath)
       await verifyHandoff(api, record)
     })
   }

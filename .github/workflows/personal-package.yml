@@ -117,6 +117,12 @@ jobs:
             apps.api.personal_tests.test_delegate_strategy apps.api.personal_tests.test_delegate_preflight `
             apps.api.personal_tests.test_delegate_planning_batches apps.api.personal_tests.test_p14_plan_fields `
             apps.api.personal_tests.test_p14_large_cycles
+      - name: Check P15 strategy repair, scenario dependencies and failure isolation
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+        run: python -m unittest discover -v -s apps/api/personal_tests -p 'test_delegate_p15*.py'
       - name: Test Windows startup, design inference, browser self-check, login, clarification, automatic regression and signoff
         if: runner.os == 'Windows'
         env:

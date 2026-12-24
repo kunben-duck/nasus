@@ -4,7 +4,10 @@ from __future__ import annotations
 import re
 
 from . import (controller_plan, cycle_intent, delegate_checks as checks, delegate_decisions as decisions,
+               delegate_dependencies,
                delegate_http, delegate_preflight, delegate_repair as repair, delegate_store, delegate_strategy as strategy)
+from .agent_generation import InvalidResult
+from .provider import OutputTruncated
 
 
 def _node(service, cycle, role, label):
@@ -16,6 +19,27 @@ def _record(d, record):
     rows = d.setdefault("strategies", [])
     rows[:] = [r for r in rows if r["id"] != record["id"]]
     rows.append(record)
+
+
+def _describe(node, scenarios):
+    for item in scenarios:
+        if item["status"] != "ready" or item["depends_on"]:
+            parents = "、".join(item["depends_on"]) or "无"
+            node.output(f"{item['id']} · 前置 {parents} · {item['reason'][:180]}")
+
+
+def dependencies(service, cycle):
+    """Resolve business prerequisites independently from the model's execution order."""
+    d, work = cycle["delegation"], cycle["_work"]
+    node = _node(service, cycle, "analyst", "场景依赖分析")
+    scenarios = delegate_dependencies.analyze(cycle)
+    _describe(node, scenarios)
+    pending = [dict(criteria=[r["id"]], question=r["id"] + " · " + r["reason"])
+               for r in scenarios if r["code"] in ("dependency_unknown", "dependency_cycle")]
+    count = sum(bool(r["depends_on"]) for r in scenarios)
+    work["requires"] = [node.done(f"核对 {len(scenarios)} 条业务规则，{count} 条有前置依赖")]
+    if pending:
+        partition(service, cycle, pending)
 
 
 def stop(d, work, message):
@@ -30,7 +54,8 @@ def _equivalent(cycle, row, draft):
     if row["source"] != draft["source"] or row["content"]["precondition"].strip():
         return False
     def compile_read(content):
-        api = delegate_http.plan(content, row["source"], requirement=delegate_store.requirement(cycle))
+        source = delegate_http.read_source(cycle["delegation"], row["source"])
+        api = delegate_http.plan(content, source, requirement=delegate_store.requirement(cycle))
         return api if api is not None else cycle_intent.plan(content, cycle["entry_path"])
     try:
         return compile_read(row["content"]) == compile_read(draft["content"])
@@ -42,18 +67,22 @@ def partition(service, cycle, pending, *, admission=False):
     """Isolate only provably independent reads, never a model-selected subset."""
     d, work = cycle["delegation"], cycle["_work"]
     node = _node(service, cycle, "controller", "独立场景分流")
-    d["deferred_questions"] = [item["question"] for item in pending]
+    d["deferred_questions"] = list(dict.fromkeys([*d.get("deferred_questions", []),
+                                                  *(item["question"] for item in pending)]))
     previous = d.get("deferred_criteria", [])
     original = d["criteria"], d["acceptance"]
-    subset = [] if previous else decisions.independent_subset(cycle, pending, derive=True)
+    subset = decisions.independent_subset(cycle, [dict(p, implementation=True) for p in pending], derive=True)
+    _describe(node, d.get("scenarios", []))
     if not subset:
-        message = "执行能力受限，未找到可安全分离的独立只读场景。" + pending[0]["question"][:180]
+        message = "执行能力受限，当前没有可独立执行的场景。" + pending[0]["question"][:240]
         work["requires"] = [node.done(message)]
         stop(d, work, message)
         return
     d.pop("pending_decisions", None)
     d["questions"] = []
     work.pop("cache", None)
+    for key in ("repair", "repair_feedback", "repair_queue", "review_parts", "single_left", "feedback", "output_limit"):
+        work.pop(key, None)
     if admission:
         # Only retain exactly the reviewed cases. Never add a replacement
         # after the coverage review or reuse an unrelated compiled plan.
@@ -67,11 +96,23 @@ def partition(service, cycle, pending, *, admission=False):
             checks.validate_batch(cycle, keep)
         except checks.NeedsInput as error:
             d["criteria"], d["acceptance"] = original
-            d.pop("deferred_criteria", None)
+            if previous:
+                d["deferred_criteria"] = previous
+            else:
+                d.pop("deferred_criteria", None)
             work["requires"] = [node.done(str(error))]
             stop(d, work, str(error))
             return
+        # Preserve the already compiled prefix of the exact, reviewed survivors.
+        compiled = {id(r): (plan, ref) for r, plan, ref in
+                    zip(work["rows"], work.get("plans", []), work.get("compiled", []))}
         work.update(rows=keep, compiled=[], plans=[])
+        for row in keep:
+            if id(row) not in compiled:
+                break
+            plan, ref = compiled[id(row)]
+            work["plans"].append(plan)
+            work["compiled"].append(ref)
         work.pop("schedule", None)
         d.update(points=[r["point"] for r in keep], reused=sum(bool(r.get("case_id")) for r in keep))
         d["generated"] = len(keep) - d["reused"]
@@ -89,12 +130,33 @@ def admission_gap(service, cycle, row, error):
     """A compiler limitation is not a request to supply a new business rule."""
     d = cycle["delegation"]
     ids = [card["id"] for card, rule in zip(d.get("acceptance", []), d["criteria"]) if rule == row["source"]]
-    if len(ids) != 1 or d.get("deferred_criteria") or d.get("exploration") or d.get("html_probe"):
+    if len(ids) != 1 or d.get("exploration") or d.get("html_probe"):
         raise error
-    reason = "当前执行器无法核验该操作与断言。" + str(error)[:160]
+    reason = "执行计划核验失败 · " + str(error)[:240]
     prior = next((s for s in d.get("strategies", []) if s["id"] == ids[0]), {})
-    _record(d, dict(id=ids[0], source=prior.get("source", "local"), status="unsupported", reason=reason))
-    partition(service, cycle, [dict(criteria=ids, question=ids[0] + " · " + reason)], admission=True)
+    _record(d, dict(prior, id=ids[0], source=prior.get("source", "local"), status="unsupported",
+                    reason=reason, code="plan_validation", activity_id=cycle["_work"]["requires"][-1],
+                    suggestion="查看执行计划核验节点，核对操作支持范围和本轮授权。"))
+    partition(service, cycle, [dict(criteria=ids, question=ids[0] + " · " + reason,
+                                    code="plan_validation", reason=reason)], admission=True)
+
+
+def quality_gaps(service, cycle, issues):
+    """Isolate rejected case groups only when the reviewer identified exact bindings."""
+    d, work = cycle["delegation"], cycle["_work"]
+    if d.get("exploration") or d.get("html_probe") or len(d["criteria"]) < 2:
+        return
+    cards = dict(zip(d["criteria"], d["acceptance"], strict=True))
+    pending = {}
+    for index, reason in issues:
+        card = cards.get(work["rows"][index]["source"])
+        if not card:
+            return  # A compound objection cannot be assigned to an arbitrary rule.
+        key = card["id"]
+        pending[key] = dict(criteria=[key], code="case_quality", reason=reason[:240],
+                            question=f"{key} · 用例复核未通过 · {reason[:240]}")
+    if pending:
+        partition(service, cycle, list(pending.values()))
 
 
 def _finish(service, cycle, d, work):
@@ -127,26 +189,60 @@ def advance(service, cycle, d, work, brief):
             job["observations"] = delegate_preflight.inspect(service, cycle, ui, browser)
             work["requires"] = [browser.done(f"获得 {len(job['observations'])} 条控件线索，未执行测试操作")]
             return
-    items = job["remaining"][:1 if job.get("single") else 5]
-    designer = _node(service, cycle, "generator", "自主测试设计与策略推导")
+    retries = job.setdefault("corrections", {})
+    first = job["remaining"][0]["id"]
+    correcting = first in retries
+    items = []
+    for item in job["remaining"][:1 if correcting or job.get("single") else 5]:
+        if items and item["id"] in retries:
+            break
+        items.append(item)
+    label = f"执行策略纠错 · {first}" if correcting else "自主测试设计与策略推导"
+    designer = _node(service, cycle, "generator", label)
+    if correcting:
+        if "_skills" in cycle:
+            controller_plan.require(cycle, "case-repair")
+        fault = retries[first]
+        hint = f"{first} · {fault['reason']} {fault['suggestion']} 只调整测试实现，保留业务前提、操作次数与全部预期。"
+        designer.output(hint)
+        work["feedback"] = (hint + "\n" + work.get("feedback", "")).strip()
     designer.output("根据已复核原文、业务决策和控件线索推导 " + "、".join(i["id"] for i in items))
     proposed, remaining = {}, []
     for item in items:
-        content = strategy.local(item["rule"], brief, "补充验证 · " + item["id"])
+        content = None if correcting else strategy.local(item["rule"], brief, "补充验证 · " + item["id"])
         if content:
             proposed[item["id"]] = dict(id=item["id"], verdict="designed", source="local",
                                         reason="从原文推导操作与可观察结果。", content=content)
         else:
             remaining.append(item)
     if remaining:
-        replies = designer.call(strategy.design, brief, remaining, decisions.active(d),
-                                job["observations"], generator=True)
+        try:
+            replies = designer.call(strategy.design, brief, remaining, decisions.active(d),
+                                    job["observations"], generator=True)
+        except (InvalidResult, OutputTruncated) as error:
+            if (error.unknown or repair.retry_available(d, work)
+                    or "case-repair" not in cycle.get("_skills", {})):
+                raise
+            # No usable structured response. Subdivide once before attributing
+            # a format failure to an individual criterion. Never replay unknown I/O.
+            if len(remaining) > 1:
+                job["single"] = True
+                return
+            designer = _node(service, cycle, "controller", "隔离无效的执行策略")
+            replies = [dict(id=remaining[0]["id"], verdict="unsupported", code="strategy_format",
+                            reason="策略输出仍无法解析 · " + str(error)[:180],
+                            suggestion="查看该条件的策略节点，核对模型的结构化输出。")]
         proposed.update({r["id"]: dict(r, source="model") for r in replies})
+    del job["remaining"][:len(items)]
     for item in items:
         identity = item["id"]
         result = proposed[identity]
         verdict, reason = result["verdict"], result["reason"]
-        record = dict(id=identity, source=result["source"], reason=reason)
+        prior = next((s for s in d["strategies"] if s["id"] == identity), {})
+        history = list(prior.get("history", []))
+        attempt = prior.get("attempts", 0) + 1
+        record = dict(id=identity, source=result["source"], reason=reason, activity_id=designer.ref[0],
+                      attempts=attempt, history=history)
         if verdict == "designed":
             content = result["content"]
             action = "；".join(s["action"] for s in content["steps"])
@@ -157,6 +253,8 @@ def advance(service, cycle, d, work, brief):
             d["points"].append(row["point"])
             d["reused" if row.get("case_id") else "generated"] += 1
             record.update(status="designed", action=action, expected=expected)
+            if result.get("normalized") or correcting:
+                repair.note(d, designer, f"{identity} · 已纠正测试实现，业务规则和原文依据保持不变，转交复核。")
             designer.output(f"{identity} · 操作 {action[:160]} · 断言 {expected[:160]}，等待复核")
         elif verdict in ("missing", "conflict") and identity not in job["revisited"]:
             job["objections"].append(dict(item, kind=verdict, reason=reason))
@@ -165,11 +263,22 @@ def advance(service, cycle, d, work, brief):
         else:
             if verdict != "unsupported":
                 reason = "已有业务依据，但仍无法形成可验证的操作与断言。"
-            record.update(status="unsupported", reason=reason)
-            job["unresolved"].append(dict(criteria=[identity], question=identity + " · " + reason))
-            designer.output(f"{identity} · 执行能力受限 · {reason[:160]}")
+            code = result.get("code", "unsupported")
+            suggestion = result.get("suggestion") or "保留原业务规则，待执行能力具备后再验证。"
+            fault = dict(code=code, reason=reason, suggestion=suggestion)
+            history.append(dict(fault, attempt=attempt, activity_id=designer.ref[0]))
+            record.update(fault)
+            if (result.get("retryable") and identity not in retries and
+                    ("_skills" not in cycle or "case-repair" in cycle["_skills"])):
+                retries[identity] = fault
+                job["remaining"].append(item)
+                record.update(status="retrying")
+                repair.note(d, designer, f"{identity} · {reason[:180]} 仅重新推导此场景的测试实现。")
+            else:
+                record.update(status="unsupported")
+                job["unresolved"].append(dict(fault, criteria=[identity], question=identity + " · " + reason))
+                designer.output(f"{identity} · 执行能力受限 · {reason[:160]}")
         _record(d, record)
-    del job["remaining"][:len(items)]
     work["requires"] = [designer.done(f"已核对 {len(items)} 项，剩余 {len(job['remaining'])} 项")]
     if job["remaining"]:
         return

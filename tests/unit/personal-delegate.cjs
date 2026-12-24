@@ -3,6 +3,7 @@ const assert = require('node:assert/strict')
 const {
   fromDefaults, changeAddress, requestFor, position, latestActivities, stages, designChecks,
   clarificationHistory, collectReplies, selectReply, designContinuation, preparationStatus, sourceLines,
+  scenarioRows, hasCoverageGap,
 } = require('../../apps/portal/src/personal/delegation.ts')
 const { supportsBrowser, reportCoverage } = require('../../apps/portal/src/personal/cycles.ts')
 
@@ -292,6 +293,75 @@ test('P14 distinguishes inferred steps and unsupported scenarios from actual res
   assert.match(mixed, /待核对 1 项.*第 1 轮澄清.*已回答 0 \/ 1.*Q-001.*需求冲突/s)
   assert.equal(mixed.match(/<textarea/g).length, 1)
   assert.doesNotMatch(mixed, /授权重试测试准备/)
+})
+
+test('P15 keeps corrected implementations and node history separate from business rules and actual results', async t => {
+  const render = await componentRenderer(t, 'DelegateProgress')
+  const rule = '查询后应显示订单号'
+  const id = 'AC-005'
+  const card = { id, statement: rule, status: 'verified', evidence: [] }
+  const fault = { attempt: 1, activity_id: 'n1', code: 'control', reason: '第 1 步控件未匹配', suggestion: '重新定位查询控件' }
+  const strategy = { ...fault, id, history: [fault], attempts: 1, source: 'model', status: 'retrying' }
+  const delegation = { stage: 'planning', requirement: rule, design_revision: 1, criteria: [rule], risks: [], points: [],
+    answers: [], questions: [], acceptance: [card], strategies: [strategy] }
+  const cycle = { status: 'running', cases: [], revision: 1, delegation }
+  const panel = () => render({ cycle, disabled: false, inspect() {} })
+  const retrying = panel()
+  assert.match(retrying, /自主纠错中 1 项.*业务规则.*查询后应显示订单号.*第 1 步控件未匹配.*建议 · 重新定位查询控件/s)
+  assert.equal(retrying.match(/第 1 步控件未匹配/g).length, 1)
+  assert.doesNotMatch(retrying, /待核对|执行通过|提交并继续|textarea|重试测试准备/)
+  Object.assign(strategy, { status: 'designed', attempts: 2, activity_id: 'n2', action: '点击查询按钮',
+    expected: '显示订单号', reason: '已核对控件', suggestion: '' })
+  const scene = { id, rule, status: 'ready', depends_on: ['AC-001'], code: 'ready', reason: '已核对依赖。' }
+  delegation.scenarios = [scene]
+  const corrected = panel()
+  assert.match(corrected, /场景依赖与执行策略.*已尝试 2 次.*查看 AC-005 策略节点输出.*业务规则.*前置场景.*AC-001.*测试操作.*点击查询按钮.*预期结果.*显示订单号/s)
+  assert.match(corrected, /自主纠错记录 · 1 条.*第 1 次 · 第 1 步控件未匹配.*查看 AC-005 第 1 次推导的节点输出.*调整方向 · 重新定位查询控件/s)
+  assert.doesNotMatch(corrected, /执行通过|提交并继续|textarea/)
+  delegation.stage = 'execution'
+  Object.assign(scene, { execution_status: 'blocked', activity_id: 'n3', execution_reason: '前置场景 AC-001 断言失败，未执行后续操作。' })
+  assert.match(panel(), /执行受阻.*查看 AC-005 策略节点输出.*查看 AC-005 执行节点输出.*本轮执行 · 前置场景 AC-001 断言失败/s)
+  scene.execution_status = 'passed'
+  assert.match(panel(), /执行通过/)
+  assert.doesNotMatch(panel(), /前置场景 AC-001 断言失败/)
+})
+
+test('P15 isolates dependencies by AC id, preserves the surviving steps and retains the signoff warning', async t => {
+  const render = await progressRenderer(t)
+  const all = Array.from({ length: 50 }, (_, i) => ({
+    id: 'AC-' + String(i + 1).padStart(3, '0'), statement: '业务规则 ' + (i + 1), status: 'verified', evidence: [],
+  }))
+  const scenes = all.map(({ id, statement }) => ({ id, rule: statement, status: 'ready', code: 'ready', depends_on: [], reason: '' }))
+  Object.assign(scenes[0], { status: 'blocked', reason: 'AC-001 · 不支持上传文件', code: 'unsupported' })
+  Object.assign(scenes[1], { status: 'dependent', depends_on: ['AC-001'], reason: '上传未完成，无法回读', code: 'dependency_blocked' })
+  scenes[2].execution_status = 'failed'
+  scenes[49].execution_status = 'running'
+  const partial = all.slice(2)
+  const delegation = { stage: 'execution', requirement: '核对订单', design_revision: 1, criteria: partial.map(c => c.statement),
+    answers: [], questions: [], risks: [], points: [], acceptance: partial, scenarios: scenes,
+    coverage: [{ criterion: '业务规则 50', checks: [{ case_id: 'c1', step: 1 }] }],
+    strategies: [{ id: 'AC-050', status: 'designed', source: 'local', reason: '已核对' },
+      { id: 'AC-001', status: 'unsupported', source: 'model', reason: '不支持上传文件' }],
+    deferred_criteria: [all[1], all[0]].map(card => ({ card, rule: card.statement })),
+  }
+  const cycle = { status: 'blocked', revision: 2, delegation,
+    cases: [{ case_id: 'c1', number: 'TC-050', content: { steps: [{ action: '点击刷新', expected: '显示订单' }] } }] }
+  const rows = scenarioRows(delegation)
+  assert.equal(rows.length, 50)
+  assert.equal(rows[0].card, all[0])
+  assert.equal(rows[1].strategy, undefined)
+  assert.equal(rows.at(-1).strategy, delegation.strategies[0])
+  assert.deepEqual(rows.filter(r => r.attention).map(r => r.id), ['AC-001', 'AC-002', 'AC-003'])
+  assert(hasCoverageGap(delegation))
+  assert.equal(preparationStatus(cycle), '覆盖不完整')
+  delegation.deferred_questions = [scenes[0].reason]
+  const markup = render(cycle)
+  assert.match(markup, /场景依赖与执行策略 · 共 50 项 · 已隔离 1 项 · 前置受限 1 项 · 执行异常 1 项/)
+  assert.match(markup, /仅看异常和待处理场景 · 3.*AC-001.*不支持上传文件.*AC-002.*前置场景受限.*AC-001.*上传未完成，无法回读.*执行失败/s)
+  assert.equal(markup.match(/不支持上传文件/g).length, 1)
+  assert.match(markup, /AC-050.*执行中.*测试操作与预期 · 1 步.*TC-050.*点击刷新.*显示订单/s)
+  assert.match(markup, /2 项验收条件未纳入本轮执行，存在覆盖缺口，不能准出/)
+  assert.doesNotMatch(markup, /提交并继续|textarea|授权重试|查看未覆盖的场景和原因/)
 })
 
 test('the shared progress panel presents current questions, prior replies and optional continuation separately', async t => {

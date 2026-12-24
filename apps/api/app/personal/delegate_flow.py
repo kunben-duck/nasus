@@ -353,6 +353,11 @@ def _semantic(service, cycle, d, work, brief):
 
 
 def _planning(service, cycle, d, work, brief):
+    if (d.get("p7") and d["criteria"] and not d.get("scenarios") and not d.get("exploration")
+            and not d.get("html_probe") and not work.get("strategy")):
+        design.dependencies(service, cycle)
+        if d["stage"] != "planning" or work.get("design_stop"):
+            return
     if work.get("strategy"):
         return design.advance(service, cycle, d, work, brief)
     batched = (d.get("p7") and len(d["criteria"]) > delegate_planning.BATCH_SIZE
@@ -449,7 +454,22 @@ def _generation(service, cycle, d, work, brief):
         controller_plan.require(cycle, "case-repair")
         context.update(repair_sources=d["criteria"], repair_cards=d["acceptance"],
                        targeted=bool(work.get("repair")), corrections=[])
-    result = batch.call(model.generate, points, context, generator=True)
+    try:
+        result = batch.call(model.generate, points, context, generator=True)
+    except (InvalidResult, provider.OutputTruncated) as exc:
+        # A malformed single-case reply can be attributed only to that exact
+        # point. Multi-case replies, review objections and unknown I/O cannot.
+        if (exc.unknown or isinstance(exc, ReviewObjection) or _can_retry(cycle, work)
+                or len(points) != 1 or len(d["criteria"]) < 2 or not d.get("p7")
+                or work.get("repair_queue") or "case-repair" not in cycle.get("_skills", {})):
+            raise
+        ids = [card["id"] for card, rule in zip(d["acceptance"], d["criteria"], strict=True)
+               if rule == points[0]["source"]]
+        if len(ids) != 1:
+            raise
+        reason = "当前测试点生成纠错后仍未通过 · " + str(exc)[:180]
+        return design.partition(service, cycle, [dict(criteria=ids, code="generation_format", reason=reason,
+                                                       question=ids[0] + " · " + reason)])
     for message in context.get("corrections", []):
         repair.note(d, batch, message)
     rows = repair.merge(work, points, result)
@@ -477,6 +497,8 @@ def _review(service, cycle, d, work, brief):
             controller_plan.invoke(cycle, "case-repair", d, work, issues, node)
         else:
             repair.target(d, work, issues, node)
+        if d["questions"] and not d.get("pending_decisions") and d.get("p7"):
+            design.quality_gaps(service, cycle, issues)
 
     rows = work["rows"]
     if parts := work.get("review_parts"):
@@ -594,16 +616,27 @@ def _compile(service, cycle, d, work, brief):
     except checks.NeedsInput as exc:
         work["requires"] = [node.done("未能编译该用例，核对其余场景是否独立")]
         return design.admission_gap(service, cycle, row, exc)
+    except checks.RequiresNewCycle as exc:
+        if len(d["criteria"]) < 2:
+            raise
+        work["requires"] = [node.done("不扩大本轮授权，单独核对其余只读场景")]
+        return design.admission_gap(service, cycle, row, exc)
     except (InvalidResult, provider.OutputTruncated) as exc:
         if isinstance(exc, provider.OutputTruncated):
             exc.node = node.ref[2]
         node.output(str(exc), "activity.failed")
         work["requires"] = [node.ref[0]]
+        if (not exc.unknown and len(d["criteria"]) > 1 and not _can_retry(cycle, work)
+                and "case-repair" in cycle.get("_skills", {})):
+            return design.admission_gap(service, cycle, row, exc)
         raise
     if "_skills" in cycle:
         try:
             controller_plan.require(cycle, controller_plan.action(plan))
         except Conflict as exc:
+            if len(d["criteria"]) > 1:
+                work["requires"] = [node.done("当前执行能力未启用，核对其余场景")]
+                return design.admission_gap(service, cycle, row, checks.RequiresNewCycle(str(exc)))
             raise checks.RequiresNewCycle(str(exc)) from None
     work["plans"].append(plan)
     label = "浏览器" if plan["auto_ui"] else "接口"

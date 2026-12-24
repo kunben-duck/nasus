@@ -1,13 +1,13 @@
 import { useEffect, useEffectEvent, useRef, useState } from 'react'
 import { pending, type Summary } from './api'
 import type { RoleProps } from './tasks'
-import { matchesChat, preparationStatus, type ChatOrigin } from './delegation'
+import { hasCoverageGap, matchesChat, preparationStatus, type ChatOrigin } from './delegation'
 import { cycleLabels, issueLabels, latestProblem, type Cycle } from './cycles'
 import { DelegateSetup } from './DelegateSetup'
 import { BatchProgress } from './CycleBatches'
 import { DelegateProgress, DelegateSupplement } from './DelegateProgress'
 import { MasterPlan } from './MasterPlan'
-import { CycleOutput } from './CycleOutput'
+import { CycleOutput, type OutputTarget } from './CycleOutput'
 import { CycleLogin } from './LoginPanel'
 import { IssueControls, ReportView, RunControls, RunSummary } from './TestCycles'
 import { useCycle } from './useCycle'
@@ -71,6 +71,7 @@ function LiveTest({ id, projectId, chat, busy, refresh }: Pick<Props, 'projectId
   const reader = useCycle(id, projectId, !busy, true)
   const { cycle, error, warning, refreshing, writing } = reader
   const [supplement, edit] = useState(false)
+  const [target, setTarget] = useState<OutputTarget>()
   const syncStatus = useEffectEvent((status: Cycle['status']) => {
     if (status !== chat.proposal.status || status === 'blocked') void refresh()
   })
@@ -94,13 +95,13 @@ function LiveTest({ id, projectId, chat, busy, refresh }: Pick<Props, 'projectId
     {(error || warning) && <p role="alert" className="cyWarn">{error || warning}</p>}
     {cycle && !matching && <p role="alert" className="cyWarn">周期与本轮需求不符，请核对周期详情。</p>}
     {matching && <>
-      <DelegateProgress cycle={cycle} {...controls} />
+      <DelegateProgress cycle={cycle} inspect={activityId => setTarget({ activityId })} {...controls} />
       <MasterPlan cycle={cycle} run={run} />
       {cycle.stale_reason && <p className="cyWarn">{cycle.stale_reason}</p>}
       {cycle.login_required && <CycleLogin key={cycle.status} cycle={cycle} {...controls} />}
       {!preparing && run && <RunSummary run={run} total={cycle.cases.length} />}
       {problem && <p className="cyWarn">{problem}</p>}
-      {cycle.status === 'awaiting_signoff' && !cycle.delegation.deferred_questions?.length &&
+      {cycle.status === 'awaiting_signoff' && !hasCoverageGap(cycle.delegation) &&
         <p className="cyHint">请在周期详情中审阅报告并人工签署或退回补测。</p>}
       {cycle.status === 'waiting_fix' && <p className="cyHint">{cycle.auto_regress
         ? cycle.watch_message || '正在等待新构建，检测到后自动回归。' : '修复后可在这里发起新构建回归。'}</p>}
@@ -124,7 +125,7 @@ function LiveTest({ id, projectId, chat, busy, refresh }: Pick<Props, 'projectId
         <summary>查看本轮报告 · {run.build}</summary>
         <ReportView cycle={cycle} run={run} path={reader.path} latest readOnly {...controls} />
       </details>}
-      <CycleOutput cycle={cycle} />
+      <CycleOutput cycle={cycle} target={target} />
     </>}
   </>
 }

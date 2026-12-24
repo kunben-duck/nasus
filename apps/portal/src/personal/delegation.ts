@@ -11,9 +11,20 @@ export type Acceptance = {
   evidence: { quote: string; start: number; end: number; source: string }[]
 }
 
+export type StrategyAttempt = {
+  attempt: number; code: string; reason: string; suggestion: string; activity_id?: string
+}
+
 export type DesignStrategy = {
-  id: string; status: 'designed' | 'pending' | 'unsupported'
+  id: string; status: 'designed' | 'pending' | 'unsupported' | 'retrying'
   source: 'local' | 'model'; reason: string; action?: string; expected?: string
+  code?: string; suggestion?: string; attempts?: number; activity_id?: string; history?: StrategyAttempt[]
+}
+
+export type Scenario = {
+  id: string; rule: string; depends_on: string[]; status: 'ready' | 'blocked' | 'dependent'
+  reason: string; code: string; suggestion: string; activity_id?: string
+  execution_status?: 'running' | 'passed' | 'failed' | 'blocked'; execution_reason?: string
 }
 
 export type PlanningBatch = {
@@ -39,6 +50,7 @@ export type Delegation = {
   summary: string; risks: string[]; criteria: string[]; questions: string[]; answers: string[]
   acceptance?: Acceptance[]
   strategies?: DesignStrategy[]
+  scenarios?: Scenario[]
   planning_batches?: PlanningBatch[]
   exploration?: { entry: string; links: { name: string; path: string }[] }
   response_unknown?: boolean
@@ -57,6 +69,26 @@ export type Delegation = {
   p6?: boolean
   repairs?: string[]
   coverage?: { criterion: string; checks: { case_id: string; step: number }[] }[]
+}
+
+export function hasCoverageGap(data?: Delegation) {
+  return !!(data?.deferred_questions?.length || data?.deferred_criteria?.length)
+}
+
+// Strategy retries and isolated criteria can both arrive out of order. Use the
+// frozen AC identifier, never an index or a match on non-unique business text.
+export function scenarioRows(data: Delegation) {
+  const cards = new Map(data.acceptance?.map(card => [card.id, card]))
+  for (const { card } of data.deferred_criteria ?? []) cards.set(card.id, card)
+  const scenarios = new Map(data.scenarios?.map(row => [row.id, row]))
+  const strategies = new Map(data.strategies?.map(row => [row.id, row]))
+  return Array.from(new Set([...scenarios.keys(), ...strategies.keys()]), id => {
+    const scenario = scenarios.get(id)
+    const strategy = strategies.get(id)
+    const attention = !!((strategy && strategy.status !== 'designed') || (scenario && scenario.status !== 'ready')
+      || scenario?.execution_status === 'failed' || scenario?.execution_status === 'blocked')
+    return { id, scenario, strategy, card: cards.get(id), attention }
+  })
 }
 
 // Server offsets count Unicode code points across the brief joined with newlines.
@@ -128,14 +160,14 @@ export function designContinuation({ status, delegation }: Pick<Cycle, 'status' 
 export function preparationStatus({ status, delegation }: Pick<Cycle, 'status' | 'delegation'>) {
   if (!delegation) return
   if (delegation.stage === 'execution') {
-    if (status === 'blocked' && delegation.deferred_questions?.length) return '覆盖不完整'
+    if (status === 'blocked' && hasCoverageGap(delegation)) return '覆盖不完整'
     return
   }
   if (delegation.requires_new_cycle) return '需重新核对范围'
   if (status !== 'blocked') return
   if (canRedesign(delegation)) return '可重新推导测试设计'
   if (delegation.response_unknown) return '模型响应未知'
-  if (delegation.deferred_questions?.length) return delegation.questions.length ? '待核对规则' : '测试设计受限'
+  if (hasCoverageGap(delegation)) return delegation.questions.length ? '待核对规则' : '测试设计受限'
   if (delegation.can_recheck && !delegation.pending_decisions?.length) return '可复核已有回答'
   if (delegation.can_continue) return '可按已有信息继续'
   if (delegation.questions.length) {
@@ -145,17 +177,20 @@ export function preparationStatus({ status, delegation }: Pick<Cycle, 'status' |
   }
 }
 
+export type DesignCheck = { number: string; step: number; action?: string; expected: string }
+
 export function designChecks(data: Delegation, cases: Candidate[]) {
   if (data.stage !== 'execution' || !data.coverage?.length) return
   const byId = new Map(cases.map(item => [item.case_id, item]))
-  const rows = new Map<string, { number: string; step: number; expected: string }[]>()
+  const rows = new Map<string, DesignCheck[]>()
   for (const { criterion, checks } of data.coverage) {
     const links = rows.get(criterion) ?? []
     for (const { case_id, step } of checks) {
       const item = byId.get(case_id)
       // One original case step may expand into several browser operations.
       const original = item?.content.steps[step - 1]
-      if (item && original) links.push({ number: item.number, step, expected: original.expected })
+      if (item && original) links.push({ number: item.number, step, expected: original.expected,
+        ...(original.action && { action: original.action }) })
     }
     rows.set(criterion, links)
   }

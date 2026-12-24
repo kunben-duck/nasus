@@ -10,7 +10,9 @@ import { PlanningBatches } from './PlanningBatches'
 const NodeMonitor = lazy(() => import('./NodeMonitor').then(module => ({ default: module.NodeMonitor })))
 
 type Props = { cycle: Cycle; target?: BrowserTarget }
-type Mode = 'browser' | 'output' | { activityId: string }
+type ActivityTarget = { activityId: string }
+export type OutputTarget = BrowserTarget | ActivityTarget
+type Mode = 'browser' | 'output' | ActivityTarget
 const labels: Record<string, string> = {
   'activity.completed': '已完成', 'activity.started': '进行中', 'activity.failed': '失败',
   'activity.unknown': '待核实', 'activity.blocked': '已阻塞', 'activity.waiting': '等待中',
@@ -69,14 +71,15 @@ function CycleWatch({ cycle, mode, target, onClose }: Props & { mode?: Mode; onC
   </Suspense>
 }
 
-export function CycleOutput({ cycle, target }: Props) {
+export function CycleOutput({ cycle, target }: { cycle: Cycle; target?: OutputTarget }) {
   const [opened, open] = useState<Mode>()
-  const [dismissed, dismiss] = useState<BrowserTarget>()
+  const [dismissed, dismiss] = useState<OutputTarget>()
   const latest = cycle.runs.at(-1)
   const active = cycle.status === 'queued' || cycle.status === 'running'
   const browser = supportsBrowser(cycle)
   const focus = target !== dismissed ? target : undefined
-  const mode = focus ? 'browser' : opened
+  const frame = focus && 'runId' in focus ? focus : undefined
+  const mode = focus && 'activityId' in focus ? focus : frame ? 'browser' : opened
   return <>
     {cycle.delegation?.planning_batches && <PlanningBatches key={'planning-' + cycle.id}
       batches={cycle.delegation.planning_batches} planning={cycle.delegation.stage === 'planning'}
@@ -89,7 +92,7 @@ export function CycleOutput({ cycle, target }: Props) {
         {active ? '查看实时输出' : '查看节点回放'}
       </button>
     </div>
-    {(mode || (active && (browser || cycle.delegation))) && <CycleWatch key={cycle.id} cycle={cycle} mode={mode} target={focus}
+    {(mode || (active && (browser || cycle.delegation))) && <CycleWatch key={cycle.id} cycle={cycle} mode={mode} target={frame}
       onClose={() => { dismiss(target); open(undefined) }} />}
   </>
 }

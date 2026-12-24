@@ -36,7 +36,7 @@ def _validate_input(text):
 
 def _initial():
     return dict(stage="analysis", summary="", risks=[], criteria=[], acceptance=[], strategies=[], response_unknown=False,
-                questions=[], points=[], planning_batches=[],
+                questions=[], points=[], planning_batches=[], scenarios=[],
                 review="", history_count=0, code_summary="", reused=0, generated=0, issue="")
 
 
@@ -167,6 +167,7 @@ def continue_design(cycle, command):
             cycle["_work"]["cache"] = {"rows": rows, "context": old["context"]}
         d.update(_initial())
         d.pop("deferred_criteria", None)
+        d.pop("deferred_questions", None)
         d.pop("html_probe", None)
         d.pop("exploration", None)
         d.pop("exploration_unresolved", None)

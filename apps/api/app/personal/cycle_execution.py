@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 
 from . import (case_output, controller_actions, controller_plan, cycle_events, cycle_frames, cycle_quality,
-               cycle_store as store, cycle_ui, node_output)
+               cycle_store as store, cycle_ui, delegate_runtime, node_output)
 from .storage import Conflict, new_id
 
 
@@ -90,10 +90,11 @@ def _case(service, cycle, case, requires):
     if service.stop.is_set():
         return None
     cid = case["case_id"]
+    blocked = delegate_runtime.blocked(cycle, cid)
     browser = cycle_ui.browser_case(case)
     if browser and not cycle.get("browser_authorized"):
         raise Conflict("缺少浏览器操作授权。")
-    if case.get("auto_ui"):
+    if case.get("auto_ui") and not blocked:
         prepared = _prepare(service, cycle, case, requires)
         if not prepared or service.stop.is_set():
             return None
@@ -103,12 +104,18 @@ def _case(service, cycle, case, requires):
         label += " · " + case["content"]["title"][:60]
     node = ((new_id(), "browser", "浏览器 · " + label) if browser else
             (new_id(), "executor", "执行 · " + label))
+    if blocked:
+        node = (new_id(), "controller", "依赖未满足 · " + label)
     with service.ws.transaction(write=True) as db:
         if db.execute("SELECT status FROM test_cycles WHERE id=?", (cycle["id"],)).fetchone()[0] != "running":
             return None
         # The approved version may have changed while the planner was running.
         changed = store.stale(db, cycle) if case.get("auto_ui") or cycle.get("batch_id") else ""
-        _start(db, cycle, node, requires, case["content"]["title"])
+        _start(db, cycle, node, requires, blocked or case["content"]["title"])
+        if blocked:
+            result = dict(case_id=cid, status="unverified", summary=blocked, steps=[], duration_ms=0)
+            _record_result(db, cycle, node, result, "blocked")
+            return node[0]
         data = dict(**case["content"], id=cid, number=case["number"], point=case["point"],
                     state="confirmed", version=case["revision"])
         event(db, cycle, *node, "case.updated", "按已确认版本执行", data)
@@ -143,16 +150,20 @@ def _case(service, cycle, case, requires):
         raise Conflict("用例执行结果与本轮授权编号不一致。")
     status = {"passed": "completed", "failed": "failed", "unverified": "unknown"}[result["status"]]
     with service.ws.transaction(write=True) as db:
-        current = _current(db, cycle)
-        run = current["runs"][-1]
-        run["results"].append(result)
-        run.setdefault("activities", {})[cid] = node[0]
-        if "_skills" in current:
-            controller_plan.observe(current, result)
-        event(db, current, *node, "execution.result", result["summary"])
-        event(db, current, *node, "activity." + status, result["summary"])
-        store.save(db, current, bump=False)
+        _record_result(db, cycle, node, result, status)
     return node[0]
+
+
+def _record_result(db, cycle, node, result, status):
+    current = _current(db, cycle)
+    run = current["runs"][-1]
+    run["results"].append(result)
+    run.setdefault("activities", {})[result["case_id"]] = node[0]
+    if "_skills" in current:
+        controller_plan.observe(current, result)
+    event(db, current, *node, "execution.result", result["summary"])
+    event(db, current, *node, "activity." + status, result["summary"])
+    store.save(db, current, bump=False)
 
 
 def _writes(case, allow_writes):
@@ -279,7 +290,15 @@ def execute(service, cycle, check_build):
                             break
                         controller_plan.begin_batch(current, batch)
                         store.save(db, current, bump=False)
-                jobs = [pool.submit(_case, service, current, case, requires) for case in batch]
+                # Keep the actual business edges in the live replay even if two
+                # dependency levels are separated by other scheduling waves.
+                parents = delegate_runtime.prerequisites(current)
+                activities = current["runs"][-1].get("activities", {})
+                jobs = []
+                for case in batch:
+                    refs = [activities[c] for c in parents.get(case["case_id"], {}) if c in activities]
+                    deps = list(dict.fromkeys([*requires, *refs]))
+                    jobs.append(pool.submit(_case, service, current, case, deps))
                 done = [job.result() for job in jobs]
                 requires = [node for node in done if node] or requires
                 if None in done:

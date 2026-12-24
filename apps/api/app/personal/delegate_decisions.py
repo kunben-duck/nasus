@@ -4,7 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 import re
 
-from . import cycle_intent, delegate_clarify, delegate_contract, delegate_coverage, delegate_http
+from . import delegate_clarify, delegate_dependencies
 from .storage import Conflict
 
 MAX_ROUNDS = 2
@@ -248,58 +248,5 @@ def apply(d, pending, item, result, node):
 
 
 def independent_subset(cycle, pending, *, derive=False):
-    """Defer only isolated scenarios. No inferred writes, global ambiguity or shared requests."""
-    d = cycle["delegation"]
-    if (cycle["allow_writes"] or not all(p["criteria"] for p in pending)
-            or not d.get("p7") or d.get("exploration") or d.get("html_probe")
-            or any(_CONTROL.search(p["question"]) for p in pending)):
-        return []
-    blocked = {i for p in pending for i in p["criteria"]}
-    brief = "\n".join([d["requirement"], *d["answers"]])
-    original = [line.strip() for line in d["requirement"].splitlines() if line.strip()]
-    if (delegate_contract._DEPENDENT.search(brief) or not set(original) <= set(d["criteria"])
-            or any(re.search("禁止|不应|不得|不要|无需|排除|不允许|不可|取消|跳过|全局|所有场景", a)
-                   for a in d["answers"])
-            or any(re.search("全部|全局|所有|禁止|不可|不得|不要|整体|统一", q["question"]) for q in pending)):
-        return []
-    # Separate requests need distinguishable targets, not just different expected results.
-    kept, deferred, rows = [], [], []
-    for card, rule in zip(d["acceptance"], d["criteria"], strict=True):
-        if card["id"] in blocked or card["status"] not in ("verified", "fallback") or rule not in original:
-            deferred.append(dict(card=card, rule=rule))
-            continue
-        try:
-            if derive:
-                from . import delegate_strategy
-                content = delegate_strategy.local(rule, brief, rule)
-            else:
-                content = delegate_http.explicit_read(rule, brief, rule) or delegate_contract._ui(rule)
-        except ValueError:
-            content = None
-        if not content or len(rule) > 2000:
-            deferred.append(dict(card=card, rule=rule))
-            continue
-        action = content["steps"][0]["action"]
-        # /items/10 and /items/1 have different targets. A repeated identical
-        # request across independent lines cannot be isolated this way.
-        if action.startswith("GET "):
-            unique = len(re.findall(re.escape(action) + r"(?=$|[\s，,。;；])", brief)) == 1
-        else:
-            # Compare the actual targets, not the wording of the action. “查询后”
-            # and “点击查询按钮” can point to the same disputed interaction.
-            try:
-                ops = cycle_intent.plan(content, cycle["entry_path"])[1:]
-            except ValueError:
-                ops = []
-            names = [op["selector"] or op["path"] for op in ops if not op["action"].startswith("expect_")]
-            other = brief.replace(rule, "", 1).casefold()
-            unique = (bool(names) and all(name and name in rule and name.casefold() not in other for name in names))
-        if not unique:
-            deferred.append(dict(card=card, rule=rule))
-            continue
-        kept.append(card)
-        rows.append(dict(point=rule, source=rule, content=content))
-    if not rows or not deferred or not all(delegate_coverage.links([r["source"] for r in rows], rows)):
-        return []
-    d.update(acceptance=kept, criteria=[r["source"] for r in rows], deferred_criteria=deferred)
-    return rows
+    """Keep the same isolation policy for clarification, planning and admission."""
+    return delegate_dependencies.select(cycle, pending, derive=derive)

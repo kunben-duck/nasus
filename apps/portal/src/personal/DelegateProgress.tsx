@@ -2,8 +2,9 @@ import { useState } from 'react'
 import type { Action, Cycle } from './cycles'
 import { ClarificationPanel, DecisionHistory } from './ClarificationPanel'
 import {
-  canRedesign, clarificationHistory, designChecks, designContinuation, position, sourceLines, stages,
-  type Acceptance, type Delegation,
+  canRedesign, clarificationHistory, designChecks, designContinuation, hasCoverageGap, position,
+  scenarioRows, sourceLines, stages,
+  type Acceptance, type Delegation, type DesignCheck,
 } from './delegation'
 import './delegation.css'
 
@@ -37,61 +38,128 @@ function Condition({ item, lines, expanded }: { item: Acceptance; lines: number[
   </div>
 }
 
-const designStatus = { designed: '已补全设计', pending: '待核对', unsupported: '执行能力受限' }
+const designStatus = { designed: '已补全设计', pending: '待核对', unsupported: '执行能力受限', retrying: '自主纠错中' }
+const isolationStatus = { ready: '可推进', blocked: '已隔离', dependent: '前置场景受限' }
+const executionStatus = { running: '执行中', passed: '执行通过', failed: '执行失败', blocked: '执行受阻' }
+type Inspector = { inspect?: (activityId: string) => void }
 
-function Strategies({ data, lines }: { data: Delegation; lines: number[] }) {
+function StrategyRow({ row, lines, inspect, steps }: Inspector & {
+  row: ReturnType<typeof scenarioRows>[number]; lines: number[]; steps?: DesignCheck[]
+}) {
+  const { id, strategy, scenario, card } = row
+  const business = card?.statement || scenario?.rule
+  const execution = scenario?.execution_status
+  const activity = strategy?.activity_id
+  const runtime = scenario?.activity_id
+  const prefix = id + ' · '
+  const cause = scenario?.reason?.startsWith(prefix) ? scenario.reason.slice(prefix.length) : scenario?.reason
+  const reasons = new Set([strategy?.reason, scenario?.code !== 'ready' ? cause : undefined])
+  const advice = strategy?.suggestion || scenario?.suggestion
+  const history = strategy?.history?.filter(h => h.attempt !== strategy.attempts || h.reason !== strategy.reason) ?? []
+  return <section className="dgStrategy" aria-label={id + ' 场景详情'}>
+    <div className="dgVerdict">
+      <strong>{id}</strong>
+      {scenario && !execution && <span data-status={scenario.status}>{isolationStatus[scenario.status]}</span>}
+      {execution && <span data-status={execution}>{executionStatus[execution]}</span>}
+      {strategy && <><span data-status={strategy.status}>{designStatus[strategy.status]}</span>
+        <small>{strategy.source === 'local' ? '本机规则' : '模型推导'}
+          {!!strategy.attempts && strategy.attempts > 1 && ' · 已尝试 ' + strategy.attempts + ' 次'}</small></>}
+      {activity && inspect && <button className="cyLink cyPush" type="button" aria-haspopup="dialog"
+        aria-label={'查看 ' + id + ' 策略节点输出'} onClick={() => inspect(activity)}>策略节点输出</button>}
+      {runtime && inspect && <button className={'cyLink' + (activity ? '' : ' cyPush')} type="button" aria-haspopup="dialog"
+        aria-label={'查看 ' + id + ' 执行节点输出'} onClick={() => inspect(runtime)}>执行节点输出</button>}
+    </div>
+    <dl>
+      {business && <><dt>业务规则</dt><dd>{business}</dd></>}
+      {scenario && <><dt>前置场景</dt><dd>{scenario.depends_on.join('、') || '无'}</dd></>}
+      {strategy?.action && <><dt>测试操作</dt><dd>{strategy.action}</dd></>}
+      {strategy?.expected && <><dt>预期结果</dt><dd>{strategy.expected}</dd></>}
+    </dl>
+    {(execution === 'blocked' || execution === 'failed') && scenario?.execution_reason &&
+      <p className="cyWarn">本轮执行 · {scenario.execution_reason}</p>}
+    {!strategy?.action && !!steps?.length && <details>
+      <summary>测试操作与预期 · {steps.length} 步</summary>
+      {steps.map(({ number, step, action, expected }, i) => <dl key={i}>
+        <dt>{number}</dt><dd>第 {step} 步 · {action}</dd>
+        <dt>预期结果</dt><dd>{expected}</dd>
+      </dl>)}
+    </details>}
+    {[...reasons].map(text => text && <p key={text}>{text}</p>)}
+    {advice && <p className="dgAdvice">建议 · {advice}</p>}
+    {!!history.length && <details>
+      <summary>自主纠错记录 · {history.length} 条</summary>
+      <ol>{history.map(({ attempt, reason, suggestion, activity_id }) => <li key={attempt}>
+        第 {attempt} 次 · {reason}
+        {activity_id && inspect && <button className="cyLink" type="button" aria-haspopup="dialog"
+          aria-label={'查看 ' + id + ' 第 ' + attempt + ' 次推导的节点输出'} onClick={() => inspect(activity_id)}>节点输出</button>}
+        {suggestion && <p>调整方向 · {suggestion}</p>}
+      </li>)}</ol>
+    </details>}
+    {card && <details><summary>查看验收条件和原文证据</summary>
+      <Condition item={card} lines={lines} expanded />
+    </details>}
+  </section>
+}
+
+function Strategies({ data, lines, inspect, checks }: Inspector & {
+  data: Delegation; lines: number[]; checks?: Map<string, DesignCheck[]>
+}) {
+  const [issuesOnly, filter] = useState(false)
+  const scenarios = data.scenarios ?? []
   const strategies = data.strategies ?? []
-  if (!strategies.length) return null
-  // A partial plan keeps the original IDs, so the array index can no longer identify a condition.
-  const deferred = data.deferred_criteria?.map(({ card }) => card) ?? []
-  const byId = new Map([...(data.acceptance ?? []), ...deferred].map(card => [card.id, card]))
+  if (!strategies.length && !scenarios.length) return null
+  const rows = scenarioRows(data)
+  const issues = rows.filter(row => row.attention)
   const designed = strategies.filter(item => item.status === 'designed').length
   const unsupported = strategies.filter(item => item.status === 'unsupported').length
-  const pending = strategies.length - designed - unsupported
-  return <details className="dgHistory">
-    <summary>自主测试设计 · 已补全 {designed} 项
+  const retrying = strategies.filter(item => item.status === 'retrying').length
+  const pending = strategies.length - designed - unsupported - retrying
+  const isolated = scenarios.filter(item => item.status === 'blocked').length
+  const dependent = scenarios.filter(item => item.status === 'dependent').length
+  const failed = scenarios.filter(item => item.execution_status === 'failed' || item.execution_status === 'blocked').length
+  const canFilter = rows.length > 5 && issues.length > 0 && issues.length < rows.length
+  return <details className="dgHistory" open={!!(retrying || isolated || dependent || failed)}>
+    <summary><span role="status">{scenarios.length ? <>场景依赖与执行策略 · 共 {scenarios.length} 项
+      {!!isolated && ' · 已隔离 ' + isolated + ' 项'}
+      {!!dependent && ' · 前置受限 ' + dependent + ' 项'}
+      {!!failed && ' · 执行异常 ' + failed + ' 项'}</> : <>自主测试设计 · 已补全 {designed} 项</>}
       {!!pending && ' · 待核对 ' + pending + ' 项'}
-      {!!unsupported && ' · 受限 ' + unsupported + ' 项'}</summary>
+      {!!retrying && ' · 自主纠错中 ' + retrying + ' 项'}
+      {!!unsupported && !scenarios.length && ' · 受限 ' + unsupported + ' 项'}</span></summary>
     <div className="dgBody">
-      <small>这里展示推导出的操作和预期。实际结果请查看执行证据。</small>
-      {strategies.map(({ id, source, status, reason, action, expected }) => {
-        const item = byId.get(id)
-        return <section key={id} className="dgStrategy" data-status={status}>
-          <div className="dgVerdict">
-            <strong>{id}</strong><span>{designStatus[status]}</span>
-            <small>{source === 'local' ? '本机规则' : '模型推导'}</small>
-          </div>
-          {reason && <p>{reason}</p>}
-          {(action || expected) && <dl>
-            {action && <><dt>操作</dt><dd>{action}</dd></>}
-            {expected && <><dt>预期</dt><dd>{expected}</dd></>}
-          </dl>}
-          {item && <details><summary>查看验收条件和原文证据</summary>
-            <Condition item={item} lines={lines} expanded />
-          </details>}
-        </section>
-      })}
+      <div className="cyLine dgFilter">
+        <small>测试操作与预期来自设计。实际结果请查看执行证据。</small>
+        {canFilter && <label className="cyPush"><input type="checkbox" checked={issuesOnly}
+          onChange={e => filter(e.target.checked)} />仅看异常和待处理场景 · {issues.length}</label>}
+      </div>
+      {(canFilter && issuesOnly ? issues : rows).map(row =>
+        <StrategyRow key={row.id} row={row} lines={lines} inspect={inspect}
+          steps={row.scenario && checks?.get(row.scenario.rule)} />)}
     </div>
   </details>
 }
 
 function CoverageGaps({ data, lines }: { data: Delegation; lines: number[] }) {
-  const reasons = data.deferred_questions ?? []
+  if (!hasCoverageGap(data)) return null
   const gaps = data.deferred_criteria ?? []
-  if (!reasons.length && !gaps.length) return null
+  const shown = new Set(data.scenarios?.map(row => row.id))
+  const covered = new Set(data.scenarios?.flatMap(({ id, reason }) => [reason, id + ' · ' + reason]))
+  const reasons = data.deferred_questions?.filter(reason => !covered.has(reason)) ?? []
+  const missing = gaps.filter(({ card }) => !shown.has(card.id))
   return <section className="dgGap" role="status">
     <strong>{!!gaps.length && gaps.length + ' 项验收条件未纳入本轮执行，'}存在覆盖缺口，不能准出。</strong>
     {data.stage === 'execution' && <p>本轮只检查已纳入的场景。缺口解决后，请重新发起全程测试。</p>}
-    <details><summary>{gaps.length || data.strategies?.length ? '查看未覆盖的场景和原因' : '查看未覆盖的规则'}</summary>
+    {!!(missing.length || reasons.length) && <details>
+      <summary>{gaps.length || data.strategies?.length ? '查看未覆盖的场景和原因' : '查看未覆盖的规则'}</summary>
       <div className="dgBody">
         {!!reasons.length && <ol>{reasons.map((q, i) => <li key={i}>{q}</li>)}</ol>}
-        {gaps.map(({ card }) => <Condition key={card.id} item={card} lines={lines} />)}
+        {missing.map(({ card }) => <Condition key={card.id} item={card} lines={lines} />)}
       </div>
-    </details>
+    </details>}
   </section>
 }
 
-export function DelegateProgress({ cycle, ...controls }: Controls) {
+export function DelegateProgress({ cycle, inspect, ...controls }: Controls & Inspector) {
   const data = cycle.delegation
   if (!data) return null
   const current = position(data.stage, cycle.status, cycle.login_resume)
@@ -143,7 +211,7 @@ export function DelegateProgress({ cycle, ...controls }: Controls) {
         {data.review && <p>交叉复核 · {data.review}</p>}
       </div>
     </details>
-    <Strategies data={data} lines={lines} />
+    <Strategies key={cycle.id} data={data} lines={lines} inspect={inspect} checks={checks} />
     <DecisionHistory data={data} />
     {!!data.answers.length && <details className="dgHistory">
       <summary>已补充 {data.answers.length} 次 · 查看澄清记录</summary>
@@ -199,7 +267,7 @@ function Decision({ cycle, disabled, send, lines }: Controls & { lines: number[]
         </details>
       }} />
   }
-  const limited = !clarify && !canContinue && !unknown && !!data.deferred_questions?.length
+  const limited = !clarify && !canContinue && !unknown && hasCoverageGap(data)
   const recheck = canContinue && data.can_recheck
   return <fieldset className="dgNeed" disabled={disabled}>
     <h3>{limited ? '当前没有可独立执行的场景' : recheck ? '复核已有澄清记录'

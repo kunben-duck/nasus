@@ -85,6 +85,22 @@ def _assertion(text):
     return dict(status=status, field=field[1], expected=_DECODER.decode(field[2]))
 
 
+def read_source(d, rule):
+    """Remove only a positive GET sequencing clause bound to a live prerequisite.
+
+    The condition remains in the case basis and coverage. Without a verified
+    graph the normal parser must reject this prefix, including on old cycles.
+    """
+    match = re.fullmatch(r"(?:仅在|在)?(AC-[0-9]{3,})\s*(?:验证)?通过后[，,]\s*(GET\s+/[^\n]+)", rule)
+    if not match:
+        return rule
+    scenarios = d.get("scenarios", [])
+    if (any(s["rule"] == rule and s["status"] == "ready" and s["depends_on"] == [match[1]] for s in scenarios)
+            and any(s["id"] == match[1] and s["status"] == "ready" for s in scenarios)):
+        return match[2]
+    return rule
+
+
 def explicit_read(source: str, requirement: str, title: str) -> dict | None:
     """Draft a missing, self-contained GET example, never infer parameters or writes."""
     if not re.match(r"^GET\s+/", source, re.I):

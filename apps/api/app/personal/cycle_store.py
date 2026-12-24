@@ -245,6 +245,9 @@ def stale(db, cycle):
 
 def detail(db, project, identifier):
     cycle = get(db, project, identifier)
+    if cycle.get("delegation", {}).get("scenarios") and cycle["cases"]:
+        from . import delegate_runtime
+        delegate_runtime.refresh(cycle)
     reason = stale(db, cycle)
     if reason and cycle["status"] not in ("queued", "running"):
         cycle.update(status="stale", stale_reason=reason, watch_message="")

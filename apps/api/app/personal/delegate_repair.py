@@ -40,7 +40,7 @@ def _retry_key(d, work):
 def _budget(key):
     # Preserve the original shared design budget, with separate bounded
     # allowances for additional batches, the targeted batch and UI compilation.
-    if key.startswith(("review:", "repair:")):
+    if key.startswith(("review:", "repair:", "strategy:")):
         return key
     if key == "repair" or key.startswith("admission:"):
         return key.partition(":")[0]
@@ -149,7 +149,8 @@ def _literal_row(context, title, rule, draft_content):
 
 
 def plan_independent(d, work, drafts):
-    rows = [_literal_row(work["context"], row["point"], row["source"], row["content"]) for row in drafts]
+    rows = [_literal_row(work["context"], row["point"], row["source"], row["content"])
+            if len(row["content"]["steps"]) == 1 else row for row in drafts]
     _prepared(d, work, rows, [])
 
 
@@ -221,7 +222,7 @@ def plan(d, work, brief, plan, node, *, literal=False):
             if len(rule) > 2000:
                 raise checks.NeedsInput("有未覆盖的验收条件，请拆分需求或明确测试范围。")
             title = f"补充验证 · 条件 {i}"
-            read = delegate_http.explicit_read(rule, brief, title)
+            read = delegate_http.explicit_read(delegate_http.read_source(d, rule), brief, title)
             if read:
                 # Still needs evidence, reviewer approval, and the same plan
                 # validation as every model-generated or reused case.

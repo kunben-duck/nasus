@@ -455,7 +455,7 @@ export function NodeMonitor({ events, currentTurn, connection, onClose, canStart
       cycle={cycleRuns && { view: cycleView, show: setCycleView, browser: !!cycleBrowser, target }}
       latest={selected === latest && !picked}
       freeze={() => pick(selected.key)} followLatest={() => pick('')} />
-      : activity ? <div className="nmEmpty">等待该批次的节点记录</div>
+      : activity ? <div className="nmEmpty">正在读取所选节点的记录</div>
       : cycleRuns ? <div className="nmEmpty">等待本周期的运行记录</div>
       : <div className="nmEmpty">当前轮暂无节点记录。{runs.length ? '可以切换查看以往运行。' : '历史任务可能只保留了执行步骤。'}</div>}
   </dialog>, document.body)

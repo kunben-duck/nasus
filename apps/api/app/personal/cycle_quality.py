@@ -245,7 +245,8 @@ def _assertions(cycle, case):
         elif cycle["delegation"].get("html_probe"):
             original = delegate_html.plan(cycle, dict(content=case["content"], source=case["basis"]))
         else:
-            original = delegate_http.plan(case["content"], case["basis"], allow_writes=cycle.get("allow_writes", False))
+            source = delegate_http.read_source(cycle["delegation"], case["basis"])
+            original = delegate_http.plan(case["content"], source, allow_writes=cycle.get("allow_writes", False))
     except (ValueError, KeyError, TypeError, IndexError):
         return {}
     if not cycle_runner._same(plan, original):
@@ -338,9 +339,22 @@ def _delegated_scope(cycle, coverage):
         lines.extend(["", "### 自主测试设计与策略推导", "",
                       "| 条件 | 来源 | 设计状态 | 操作 | 预期 | 说明 |", "| --- | --- | --- | --- | --- | --- |"])
         for item in d["strategies"]:
-            status = dict(designed="已设计", pending="待复核", unsupported="执行受限")
+            status = dict(designed="已设计", pending="待复核", unsupported="执行受限", retrying="纠错中")
             lines.append(_row(item["id"], "本机" if item["source"] == "local" else "模型",
                               status[item["status"]], item.get("action", ""), item.get("expected", ""), item["reason"]))
+        for item in d["strategies"]:
+            for attempt in item.get("history", []):
+                lines.append("- " + _md(f"{item['id']} · 第 {attempt['attempt']} 次策略核验 · "
+                                        + attempt["reason"] + " " + attempt["suggestion"]))
+    if d.get("scenarios"):
+        lines.extend(["", "### 场景依赖与隔离", "",
+                      "| 条件 | 业务规则 | 前置场景 | 结论 | 依据及建议 |", "| --- | --- | --- | --- | --- |"])
+        results = {c["criterion"]: c["status"] for c in coverage or []}
+        for item in d["scenarios"]:
+            label = {"dependent": "受前置影响", "blocked": "未执行"}.get(item["status"])
+            label = label or _STATUS.get(results.get(item["rule"]), "未验证")
+            lines.append(_row(item["id"], item["rule"], "、".join(item["depends_on"]) or "无",
+                              label, item["reason"] + " " + item["suggestion"]))
     if d.get("deferred_questions"):
         lines.extend(["", "### 待核对规则与覆盖缺口", ""])
         lines.extend("- " + _md(question) for question in d["deferred_questions"])

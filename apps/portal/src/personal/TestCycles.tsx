@@ -3,14 +3,14 @@ import { downloadReport } from './api'
 import { useCycle, useReading } from './useCycle'
 import { CycleSetup, SupplementSetup } from './CycleSetup'
 import { AutoCycleSetup } from './AutoCycleSetup'
-import { CycleOutput } from './CycleOutput'
+import { CycleOutput, type OutputTarget } from './CycleOutput'
 import { BatchList, BatchProgress } from './CycleBatches'
 import { initialBatch } from './batchPlan'
 import { DelegateSetup, type DelegateProps } from './DelegateSetup'
 import { DelegateProgress, DelegateSupplement } from './DelegateProgress'
 import { MasterPlan } from './MasterPlan'
 import { CycleLogin } from './LoginPanel'
-import { position, preparationStatus, stages } from './delegation'
+import { hasCoverageGap, position, preparationStatus, stages } from './delegation'
 import type { BrowserTarget } from './browserTracks'
 import {
   cycleLabels, cyclePath, issueLabels, resultLabels, runLabels, supportsBrowser, browserLabels, uiStepText, reportCoverage,
@@ -175,7 +175,7 @@ function CycleDetails({ cycle, path, onAsk, start, supplement, initialTab, ...co
   const [tab, change] = useState<Tab>(initialTab)
   const [selected, select] = useState('')
   const [focus, highlight] = useState('')
-  const [target, setTarget] = useState<BrowserTarget>()
+  const [target, setTarget] = useState<OutputTarget>()
   const latest = cycle.runs.at(-1)
   const run = cycle.runs.find(r => r.id === selected) ?? latest
   const outstanding = cycle.issues.filter(issue => issue.state !== 'closed').length
@@ -193,7 +193,7 @@ function CycleDetails({ cycle, path, onAsk, start, supplement, initialTab, ...co
       <button className="cyLink" onClick={() => onAsk(reference(cycle, run))}>引用到对话</button>
     </header>
     <div className="cyOverview">
-      <DelegateProgress cycle={cycle} {...controls} />
+      <DelegateProgress cycle={cycle} inspect={activityId => setTarget({ activityId })} {...controls} />
       <MasterPlan cycle={cycle} run={run} />
       {!preparing && <div className="cyLine">
         <strong>已纳入 {cycle.cases.length} 条用例</strong>
@@ -215,12 +215,12 @@ function CycleDetails({ cycle, path, onAsk, start, supplement, initialTab, ...co
       </p>}
       <div className="cyLine cyActions">
         {status === 'stale' && <button disabled={controls.disabled} onClick={start}>基于最新版本新建周期</button>}
-        {status === 'blocked' && !preparing && !!cycle.delegation?.deferred_questions?.length &&
+        {status === 'blocked' && !preparing && hasCoverageGap(cycle.delegation) &&
           <button disabled={controls.disabled} onClick={start}>重新发起全程测试</button>}
         {status === 'returned' && <button onClick={supplement} disabled={controls.disabled}>补充测试并重新执行</button>}
         {status === 'awaiting_issue' && <button onClick={() => show('issues')}>核对待提交缺陷</button>}
         {status === 'awaiting_signoff' && <button onClick={() => show('report')}>
-          {cycle.delegation?.deferred_questions?.length ? '查看未覆盖项' : '审阅最新报告并准出'}
+          {hasCoverageGap(cycle.delegation) ? '查看未覆盖项' : '审阅最新报告并准出'}
         </button>}
         {status === 'released' && <button onClick={() => show('report')}>查看签署记录</button>}
         {(!preparing || active(status) || status === 'paused') &&
@@ -288,7 +288,7 @@ export function RunControls({ cycle, send, disabled }: Controls & { cycle: Cycle
       </label>}
       {action === 'regress' && !!build.trim() && !validBuild && <p className="cyWarn">该构建已有运行记录，请使用新构建。</p>}
       <p>目标 {cycle.environment} · {cycle.origin}{cycle.entry_path} · {cycle.cases.length} 条用例。请先核对测试范围。</p>
-      {!!cycle.delegation?.deferred_questions?.length && <p className="cyWarn">本次仅复测已纳入的用例。未覆盖的场景仍会阻止准出。</p>}
+      {hasCoverageGap(cycle.delegation) && <p className="cyWarn">本次仅复测已纳入的用例。未覆盖的场景仍会阻止准出。</p>}
       {cycle.login_required && <p>本次将复用专用窗口的登录，登录失效时暂停并等待你重新登录。</p>}
       {browser && <p>本次将{cycle.login_required ? '使用专用浏览器' : '重新启动隔离浏览器'}，并在本机保存新的操作画面。</p>}
       {cycle.auto_ui && browser && <p>已生成的步骤保持不变，执行时重新识别页面元素。未生成计划的用例将重新解析。</p>}
@@ -490,7 +490,7 @@ export function ReportView({ cycle, run, latest, path, readOnly, ...controls }: 
   if (!report) return <p className="cyEmpty">本次运行尚未生成报告，暂不能准出。</p>
   const signed = signature && signature.run_id === run.id && signature.report_id === report.id && signature.build === run.build
   const decision = cycle.history.findLast(entry => entry.report_id === report.id && entry.run_id === run.id)
-  const deferred = latest && !!cycle.delegation?.deferred_questions?.length
+  const deferred = latest && hasCoverageGap(cycle.delegation)
   const allowed = latest && cycle.status === 'awaiting_signoff' && !cycle.stale_reason && cycle.build === run.build && report.eligible && !signature && !deferred
 
   async function download() {

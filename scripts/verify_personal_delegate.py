@@ -24,7 +24,23 @@ def respond(url, key, body, *, on_delta=None):
     answers = [choices[0] for choices in questions.values()]
     ui_rule = dict(statement="上海查询应显示“可配送”", evidence=ui.split("，页面")[:1] + ["页面显示“可配送”。"])
     query = "查询后页面显示“地址错误”。"
-    if "需求质量评估" in system and user["requirement"] == api + "\n" + query:
+    explicit = "用户点击“查询”按钮，页面显示“地址错误”。"
+    upload = "已有会话仅上传“预算.v2.xlsx”后，原会话标题保持不变。"
+    if "需求质量评估" in system and user["requirement"] == "\n".join([api, explicit, upload]):
+        result = dict(summary="三个独立场景", risks=[], questions=[], criteria=[api, explicit, upload])
+    elif "revisable_ids" in user and upload in user["requirement"]:
+        result = dict(questions=[], points=[dict(title="配送接口", source="AC-001")], reuse=[], revisions=[])
+    elif "strategy_items" in user and upload in user["requirement"]:
+        correcting = "feedback" in user
+        ids = [item["id"] for item in user["strategy_items"]]
+        assert ids == (["AC-002"] if correcting else ["AC-002", "AC-003"])
+        action = "点击“查询”按钮" if correcting else "点击“其他”按钮"
+        strategies = [dict(id="AC-002", verdict="designed", reason="核对查询结果", content=dict(
+            title="查询配送", precondition="", steps=[dict(action=action, expected="页面显示“地址错误”")]))]
+        if not correcting:
+            strategies.append(dict(id="AC-003", verdict="unsupported", reason="当前不支持文件上传。"))
+        result = dict(strategies=strategies)
+    elif "需求质量评估" in system and user["requirement"] == api + "\n" + query:
         result = dict(summary="两个只读场景", risks=[], questions=[], criteria=[api, query])
     elif "revisable_ids" in user and query in user["requirement"]:
         # Omit the query. Only design completion can infer and verify this interaction.

@@ -148,7 +148,8 @@ def compile_case(ws, cycle, row, notify, *, feedback="", output_limit=None):
         if cycle["delegation"].get("html_probe"):
             steps = delegate_html.plan(cycle, row)
         else:
-            steps = delegate_http.plan(content, source, allow_writes=cycle["allow_writes"], requirement=requirement)
+            request = delegate_http.read_source(cycle["delegation"], source)
+            steps = delegate_http.plan(content, request, allow_writes=cycle["allow_writes"], requirement=requirement)
     except delegate_http.WriteDenied:
         raise RequiresNewCycle("本周期未授权接口写入，补充文字无法修改权限。请调整为只读需求，或在新周期核对写入授权。") from None
     except ValueError as exc:
@@ -156,9 +157,10 @@ def compile_case(ws, cycle, row, notify, *, feedback="", output_limit=None):
     if steps is not None:
         return dict(auto_ui=False, steps=steps, plan_source="local")
     from . import delegate_strategy
-    if delegate_strategy.needs_design(source) and not delegate_strategy.grounded(
-            source, requirement, content, allow_writes=cycle["allow_writes"]):
-        raise NeedsInput("无法完整验证原文限定的操作、次数、前提和结果。")
+    if delegate_strategy.needs_design(source):
+        failure = delegate_strategy.diagnose(source, requirement, content, allow_writes=cycle["allow_writes"])
+        if failure:
+            raise NeedsInput(failure["reason"] + " " + failure["suggestion"])
     steps, mode, error = cycle_planning.prepare(ws, cycle, dict(content=content, steps=[]), notify,
                                                 delegated=True, feedback=feedback, output_limit=output_limit)
     if not steps:
