@@ -57,8 +57,11 @@ def authorization(cycle):
     keys = ("id", "project_id", "origin", "entry_path", "build_path", "build_field",
             "authorized", "browser_authorized", "allow_writes", "prepare_sessions",
             "login_required", "model_planning", "parallel_review", "auto_regress", "auto_bug")
-    return dict({k: cycle.get(k) for k in keys}, design_id=d["design_id"],
-                design_revision=d["design_revision"], include_code=d["include_code"])
+    scope = dict({k: cycle.get(k) for k in keys}, design_id=d["design_id"],
+                 design_revision=d["design_revision"], include_code=d["include_code"])
+    if cycle.get("browser_origins"):
+        scope["browser_origins"] = list(cycle["browser_origins"])
+    return scope
 
 
 def start(db, cycle, command):
@@ -210,6 +213,7 @@ def continue_design(cycle, command):
         # Older versions saved only this exact error, without usage or a retry strategy.
         legacy_cut = d["issue"] == "模型输出被截断，请检查模型和网关的输出限制。" and not d.get("response_unknown")
         d["issue"] = ""
+        cycle["runs"][-1].pop("exploration_network", None)
         note = "已确认重试，从未完成的设计节点继续"
         work = cycle["_work"]
         if work.get("design_stop"):

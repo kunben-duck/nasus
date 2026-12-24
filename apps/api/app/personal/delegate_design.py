@@ -53,6 +53,21 @@ def stop(d, work, message):
     work["design_stop"] = message
 
 
+def wait_for_sessions(cycle):
+    """No model call or UI exploration can replace a missing grant."""
+    d = cycle["delegation"]
+    writes = cycle["allow_writes"]
+    reason = ("多个首问需要分别新建会话，当前未授权独立会话准备。" if writes else
+              "当前周期未授权浏览器写入，无法新建会话和发送问题。")
+    d["scenarios"] = [
+        dict(id=card["id"], rule=rule, depends_on=[], status="blocked", access="write",
+             code="shared_target" if writes else "write_denied", reason=reason,
+             suggestion="请核对写入和独立会话准备授权，无需修改需求或重试模型。")
+        for card, rule in zip(d["acceptance"], d["criteria"], strict=True)
+    ]
+    stop(d, cycle["_work"], reason)
+
+
 def _equivalent(cycle, row, draft):
     """Match typed requests or complete ordered UI instructions, never titles or paths alone."""
     if row["source"] != draft["source"] or row["content"]["precondition"].strip():

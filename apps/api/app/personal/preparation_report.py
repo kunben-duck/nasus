@@ -60,7 +60,7 @@ def build(cycle, at):
         f"**本轮未执行用例，不能准出。** 共 {len(scenes)} 项受限，直接受限 {direct} 项，连带影响 {dependent} 项。",
         "", f"- 测试周期 {_md(cycle['id'])} · 运行 {_md(run['id'])}",
         f"- 需求 {_md(d['design_id'])} · v{d['design_revision']} · {_STAGES[d['stage']]} · {_md(at)}",
-        f"- 同源写入{'已授权' if cycle['allow_writes'] else '未授权'} · "
+        f"- {'入口和额外服务' if cycle.get('browser_origins') else '同源'}写入{'已授权' if cycle['allow_writes'] else '未授权'} · "
         f"独立会话准备{'已授权' if cycle.get('prepare_sessions') else '未授权'}",
         "", "## 后续处理", "", next_step,
         "", ("当前依据下可用的修复方案已用尽，已保留验收条件和诊断记录，不会重复请求模型。"

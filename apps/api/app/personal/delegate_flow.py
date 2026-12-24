@@ -260,6 +260,11 @@ def _analysis(service, cycle, d, work, brief):
         if d["answers"]:
             repair.note(d, quality, "已将共用标题规则绑定到各首问。按补充要求核对空标题和回复稳定时的主题，"
                                     "不再强制原指定词，不刷新或重开。无法在本机确认主题关联时保留为未验证。")
+    elif not delta and (rules := delegate_dialogue.pending_rules(cycle)):
+        evidence = collect()
+        work["needs_sessions"] = True
+        assessment = dict(criteria=rules, questions=[], risks=[],
+                          summary=f"已识别 {len(rules)} 个独立首问场景，发送问题前需要核对写入和独立会话授权。")
     elif not delta and (query := delegate_contract.visible_query(cycle)):
         evidence = collect()
         work["independent"] = [query]
@@ -415,6 +420,8 @@ def _semantic(service, cycle, d, work, brief):
         design.stop(d, work, "当前未提取到可核验的原文依据，未执行。可重新分析需求。")
     else:
         d["stage"] = "planning"
+        if work.get("needs_sessions"):
+            design.wait_for_sessions(cycle)
 
 
 def _planning(service, cycle, d, work, brief):
@@ -857,6 +864,10 @@ def _tick(service, snapshot):
         decision = controller_loop.decide(cycle)
         controller_loop.record(cycle, decision.action, decision.reason, decision.target)
         if decision.operation == "recover":
+            if work.get("needs_sessions"):
+                controller_loop.record(cycle, "等待操作授权", work["design_stop"])
+                state.block(db, cycle, work["design_stop"])
+                return None
             if delegate_resume.recover(cycle):
                 store.save(db, cycle, bump=False)
                 return cycle
@@ -958,6 +969,8 @@ def advance(service, snapshot):
             current["stale_reason"] = store.stale(db, current)
             if isinstance(exc, checks.RequiresNewCycle):
                 current["delegation"]["requires_new_cycle"] = True
+            if isinstance(exc, delegate_explore.BlockedServices):
+                current["runs"][-1]["exploration_network"] = exc.network
             state.block(db, current, current["stale_reason"] or message, unknown=unknown,
                         questions=[message] if isinstance(exc, checks.RequiresNewCycle) else [])
         return None

@@ -12,6 +12,8 @@ def validation_message(exc):
         loc = error.get("loc", ())
         if loc[:2] == ("body", "requirements"):
             return "请选择 2 至 20 份不同需求，并核对需求版本、优先级和前置需求。"
+        if "browser_origins" in loc:
+            return "最多可授权 16 个额外服务，请分别填写完整 HTTP(S) 来源，每项不超过 500 个字符。"
         if loc[:2] == ("body", "url"):
             return "请填写完整的 HTTP 或 HTTPS 被测系统地址，最长 2048 个字符。"
         if loc[:2] == ("body", "cases") and len(loc) >= 3 and isinstance(loc[2], int):

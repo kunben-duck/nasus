@@ -68,6 +68,11 @@ class _Traffic(runner._Traffic):
             raise LoginRequired()
         super().check()
 
+    def inactive(self):
+        # A login challenge can arrive while an extra service resolves or
+        # answers its preflight. Do not proceed to the business request.
+        return self.expired or self.page.is_closed() or super().inactive()
+
     async def check_page(self, page):
         self.check()
         if page.url != "about:blank" and await is_login(page, self.origin):
@@ -83,20 +88,20 @@ class _Traffic(runner._Traffic):
 
         req = route.request
         try:
-            if self.expired or self.problem or self.closing or self.stopping():
-                await route.abort()
-                return
             url = httpx.URL(req.url)
             if req.resource_type in self.observe_reads and _login_route(url):
                 raise LoginRequired()
-            if req.resource_type == "document" and not self.permitted(url) and req.frame == self.page.main_frame:
-                raise LoginRequired()
+            if not self.permitted(url):
+                if req.resource_type == "document" and req.frame == self.page.main_frame:
+                    raise LoginRequired()
+                # The browser context owns credentials for this entry only.
+                # Extra origins use separate, anonymous, pinned connections.
+                return await super()._forward(route)
             self.validate(req, url)
-            if req.frame.page != self.page:
-                raise runner._Unavailable("不允许执行其他窗口的请求。")
 
             # Playwright uses this tab's own context. Disallow all automatic
             # retries and redirects; do not extract any session material.
+            self.sent_write |= req.method not in runner._READ
             response = await route.fetch(max_redirects=0, max_retries=0, timeout=self.request_seconds(req) * 1000)
             try:
                 status = response.status
@@ -113,7 +118,7 @@ class _Traffic(runner._Traffic):
                 if (req.resource_type in ("xhr", "fetch") and body[:128].lstrip().startswith(b"<")
                         and _CHALLENGE.search(body, 0, 65536)):
                     raise LoginRequired()
-                if self.expired or self.problem or self.closing or self.stopping():
+                if self.problem or self.inactive():
                     await route.abort()
                 else:
                     await route.fulfill(response=response)
@@ -163,6 +168,7 @@ async def execute(page, origin, case, progress, *, allow_writes, frame, stopping
             evidence = await runner._run_steps(page, scope, origin, steps, progress, frame, case=case)
         finally:
             scope.closing = True
+            await scope.transports.aclose()
             context.remove_listener("page", scope.popup)
             page.remove_listener("websocket", scope.socket)
             # Always return to the parked page, with the owner's deny route
@@ -174,4 +180,4 @@ async def execute(page, origin, case, progress, *, allow_writes, frame, stopping
         raise LoginRequired() from None
     if page.is_closed() or page.url != "about:blank" or scope.expired:
         raise LoginRequired()
-    return runner._result(case, evidence, start)
+    return {**runner._result(case, evidence, start), **scope.diagnostics()}

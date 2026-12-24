@@ -4,8 +4,9 @@ import {
   cyclePath, uiLabels, uiStepText,
   type Binding, type Candidate, type Cycle, type HttpStep, type Start, type UIStep,
 } from './cycles'
-import { blankTarget, buildOptions, checkPath, checkSecrets, type Target } from './cycleConfig'
+import { blankTarget, browserAuthorization, buildOptions, checkPath, checkSecrets, type Target } from './cycleConfig'
 import { BrowserEnvironment } from './BrowserEnvironment'
+import { OriginField, OriginPreview, OriginSummary } from './BrowserOrigins'
 import './cycle-setup.css'
 
 type Draft = { item: Candidate; ui: boolean; steps: InputStep[]; browser: UIStep[] }
@@ -452,12 +453,13 @@ export function EnvironmentFields({ target, set, automatic, delegated, reviewDis
 
 function VerifyPlan({ target, plan, cycle, submit, edit, busy }: {
   target: Target; plan: (Candidate & Binding)[]; cycle?: Cycle
-  submit: (writes: boolean, browser: boolean) => void; edit: () => void; busy: boolean
+  submit: (writes: boolean, browser: boolean, services: string) => void; edit: () => void; busy: boolean
 }) {
   const [authorized, authorize] = useState(false)
   const [allowWrite, allow] = useState(false)
   const steps = plan.flatMap(row => row.steps)
   const [browserConsent, consent] = useState(false)
+  const [services, setServices] = useState('')
   const ui = steps.filter(s => s.method === 'UI').length
   const writes = steps.filter(s => s.method !== 'UI' && s.method !== 'GET').length
   const requireWrites = writes > 0 || (!!ui && !!cycle?.allow_writes)
@@ -486,20 +488,25 @@ function VerifyPlan({ target, plan, cycle, submit, edit, busy }: {
     {!!ui && <BrowserEnvironment />}
     {!!ui && <div className="csPrivacy">
       <strong>浏览器操作与实时画面</strong>
-      <p>仅访问目标同源页面。画面会在本机保存以供回放，可能包含页面上的个人信息。请使用隔离的测试数据。</p>
+      <p>主页面仅限原站。画面会在本机保存以供回放，可能包含页面上的个人信息。请使用隔离的测试数据。</p>
+      {cycle ? <OriginSummary origins={cycle.browser_origins} writes={cycle.allow_writes} /> : <>
+        <OriginField entry={target.origin} value={services} writes={allowWrite}
+          change={text => { setServices(text); authorize(false); consent(false); allow(false) }} />
+        <OriginPreview entry={target.origin} value={services} writes={allowWrite} />
+      </>}
       <p>{cycle?.allow_writes || allowWrite
-        ? '允许浏览器向同源服务发送写入或删除请求。'
-        : '只允许同源 GET、HEAD 和 OPTIONS 请求。页面提交被拦截时，相关步骤会记为未验证。'}</p>
+        ? '允许浏览器向已授权的服务发送写入或删除请求。'
+        : '只允许 GET、HEAD 和 OPTIONS 请求。页面提交被拦截时，相关步骤会记为未验证。'}</p>
       <label className="csCheck"><input type="checkbox" checked={browserConsent} onChange={e => consent(e.target.checked)} />
         我允许 nasus 启动隔离浏览器执行以上操作，在本机保存步骤与截图。</label>
     </div>}
     {permitWrites && <label className="csCheck csWarn"><input type="checkbox" checked={allowWrite} onChange={e => allow(e.target.checked)} />
-      我允许在该测试环境写入或删除数据{!!ui && '，包括浏览器发送的同源写请求'}{target.auto_regress && '，包括自动回归时再次写入'}，并已核对测试数据范围。{!requireWrites && '（可选）'}</label>}
+      我允许在该测试环境写入或删除数据{!!ui && (services.trim() || cycle?.browser_origins?.length ? '，包括浏览器向入口及额外来源发送的写请求' : '，包括浏览器发送的同源写请求')}{target.auto_regress && '，包括自动回归时再次写入'}，并已核对测试数据范围。{!requireWrites && '（可选）'}</label>}
     <label className="csCheck"><input type="checkbox" checked={authorized} onChange={e => authorize(e.target.checked)} />
       我有权测试此目标，授权 nasus 按以上计划发送请求{target.auto_regress ? '、轮询构建并自动回归' : ''}。</label>
     <div className="csTools">
       <button type="button" onClick={edit}>返回修改</button>
-      <button className="primary" type="button" disabled={busy || !ready} onClick={() => submit(permitWrites && allowWrite, !!ui && browserConsent)}>
+      <button className="primary" type="button" disabled={busy || !ready} onClick={() => submit(permitWrites && allowWrite, !!ui && browserConsent, services)}>
         {busy ? '正在提交…' : cycle ? '启动全量补测' : '启动测试周期'}</button>
     </div>
   </section>
@@ -539,7 +546,7 @@ function Setup(props: Create | Supplement) {
       review(cases)
     } catch (err) { warn(errorText(err)) }
   }
-  async function submit(allow_writes: boolean, browser_authorized: boolean) {
+  async function submit(allow_writes: boolean, browser_authorized: boolean, services: string) {
     if (!plan || busy) return
     block(true)
     warn('')
@@ -547,7 +554,7 @@ function Setup(props: Create | Supplement) {
       if ('onSubmit' in props) await props.onSubmit(note.trim(), plan, browser_authorized)
       else {
         const body: Start = { ...target, cases: plan, allow_writes, authorized: true,
-          ...(browser_authorized && { browser_authorized }) }
+          ...(browser_authorized && { browser_authorized, ...browserAuthorization(target.origin, services) }) }
         const input = JSON.stringify(body)
         if (command.current?.input !== input) command.current = { input, key: crypto.randomUUID() }
         const result = await api<{ id: string }>(base, body, command.current.key)

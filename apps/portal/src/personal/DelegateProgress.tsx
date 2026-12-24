@@ -2,6 +2,7 @@ import { lazy, Suspense, useState } from 'react'
 import { browserLabels, type Action, type Cycle, type PreparationReport } from './cycles'
 import { cycleRoles } from './nodeOutput'
 import { ClarificationPanel, DecisionHistory } from './ClarificationPanel'
+import { OriginSummary } from './BrowserOrigins'
 import {
   canRedesign, clarificationHistory, designChecks, designContinuation, diagnosticHistory, hasCoverageGap, position,
   preparationStop, responseUnknown, scenarioRows, sourceLines, stages,
@@ -247,7 +248,7 @@ function canOfferGrant(cycle: Cycle) {
 
 function CurrentGrant({ cycle }: { cycle: Cycle }) {
   return <p className="cyHint">本周期权限 · {cycle.browser_authorized && '浏览器已授权 · '}
-    同源写入{cycle.allow_writes ? '已授权' : '未授权'} · 独立会话准备{cycle.prepare_sessions ? '已授权' : '未授权'}</p>
+    {cycle.browser_origins?.length ? '入口和额外来源写入' : '同源写入'}{cycle.allow_writes ? '已授权' : '未授权'} · 独立会话准备{cycle.prepare_sessions ? '已授权' : '未授权'}</p>
 }
 
 function blockedByGrant(cycle: Cycle, cause?: Stop['cause']) {
@@ -271,6 +272,7 @@ function WriteGrant({ cycle, send, disabled, stop }: Controls & { stop?: Stop })
     <fieldset className="dgBody" disabled={disabled}>
       <strong>需求 v{d.design_revision} · 构建 {cycle.build}</strong>
       <p>{cycle.origin}{cycle.entry_path}</p>
+      {!!cycle.browser_origins?.length && <p className="cyWarn">写入和删除授权也将适用于额外服务来源 · {cycle.browser_origins.join('、')}</p>}
       <p>{d.stage === 'execution' ? '本轮结束后保留通过的独立只读结果，重新核验受限场景。' :
         'nasus 将在当前操作完成后核对新授权，保留已确认的业务决策。'}模型调用可能计费。</p>
       <label className="csCheck"><input type="checkbox" checked={prepare} disabled={cycle.allow_writes}
@@ -279,12 +281,13 @@ function WriteGrant({ cycle, send, disabled, stop }: Controls & { stop?: Stop })
       {prepare && <small>准备已有会话时仅发送一次“nasus 测试会话”。会话和消息可能保留在被测系统中。</small>}
       <label className="csCheck"><input type="checkbox" checked={confirmed}
         onChange={e => confirm(e.target.checked)} />
-        我已核对测试环境，授权本需求及其回归在此同源范围内写入和删除数据</label>
+        我已核对测试环境，授权本需求及其回归在{cycle.browser_origins?.length ? '入口及以上额外来源' : '此同源范围内'}写入和删除数据</label>
       <button type="button" className="primary" disabled={!confirmed} onClick={() => {
         if (!confirmed || !cycle.entry_path) return
         void send({ action: 'grant_writes', write_scope: {
           run_id: run.id, origin: cycle.origin, entry_path: cycle.entry_path, build: cycle.build,
           design_id: d.design_id, design_revision: d.design_revision, confirm: true, prepare_sessions: prepare,
+          ...(cycle.browser_origins?.length && { browser_origins: cycle.browser_origins }),
         } })
       }}>确认补充授权并继续</button>
     </fieldset>
@@ -293,10 +296,12 @@ function WriteGrant({ cycle, send, disabled, stop }: Controls & { stop?: Stop })
 
 function PreparationDiagnostic({ report, summarized }: { report: PreparationReport; summarized: boolean }) {
   const [expanded, expand] = useState(false)
+  const notice = '历史快照，权限和结论以当前运行为准。'
+  const markdown = report.current ? report.markdown : '**' + notice + '**\n\n' + report.markdown
   function download() {
     const link = document.createElement('a')
-    link.href = URL.createObjectURL(new Blob([report.markdown], { type: 'text/markdown;charset=utf-8' }))
-    link.download = 'nasus-测试准备诊断-' + report.run_id.slice(0, 12) + '-' + report.at.replace(/\D/g, '') + '.md'
+    link.href = URL.createObjectURL(new Blob([markdown], { type: 'text/markdown;charset=utf-8' }))
+    link.download = 'nasus-' + (report.current ? '' : '历史快照-') + '测试准备诊断-' + report.run_id.slice(0, 12) + '-' + report.at.replace(/\D/g, '') + '.md'
     link.click()
     window.setTimeout(() => URL.revokeObjectURL(link.href), 30000)
   }
@@ -307,6 +312,7 @@ function PreparationDiagnostic({ report, summarized }: { report: PreparationRepo
       <button type="button" className="cyPush cyLink" onClick={download}>
         <i aria-hidden="true">download</i>下载诊断报告</button>
     </div>
+    {!report.current && <p className="cyWarn">{notice}</p>}
     {report.current && <>
       <p role="status">本轮未执行用例，不能准出。直接受限 {report.direct} 项，连带影响 {report.dependent} 项。</p>
       {!summarized && <p>{report.next_step}</p>}
@@ -314,7 +320,7 @@ function PreparationDiagnostic({ report, summarized }: { report: PreparationRepo
     <details onToggle={e => expand(e.currentTarget.open)}>
       <summary>查看诊断详情与处理建议</summary>
       {expanded && <div className="cyReport taskMarkdown">
-        <Suspense fallback={<pre>{report.markdown}</pre>}><MarkdownRenderer content={report.markdown} /></Suspense>
+        <Suspense fallback={<pre>{markdown}</pre>}><MarkdownRenderer content={markdown} /></Suspense>
       </div>}
     </details>
   </section>
@@ -356,7 +362,7 @@ export function DelegateProgress({ cycle, inspect, ...controls }: Controls & Ins
           <span>{i < current ? <i aria-hidden="true">check</i> : i + 1}</span>{label}
         </li>)}
     </ol>
-    {!stop && cycle.browser_authorized && !cycle.stale_reason && data.stage !== 'execution' && <CurrentGrant cycle={cycle} />}
+    {!stop && cycle.browser_authorized && !cycle.stale_reason && <CurrentGrant cycle={cycle} />}
     <AgentHistory data={data} />
     {cycle.preparation_report && <PreparationDiagnostic key={cycle.preparation_report.at}
       report={cycle.preparation_report} summarized={!!stop?.cause} />}
@@ -418,7 +424,7 @@ export function DelegateProgress({ cycle, inspect, ...controls }: Controls & Ins
     </details>}
     {!canRedesign(data) && !cycle.preparation_report?.current && <CoverageGaps data={data} lines={lines} />}
     <WriteGrant key={JSON.stringify([cycle.id, cycle.runs?.at(-1)?.id, data.design_id, data.design_revision,
-      cycle.origin, cycle.entry_path, cycle.build, cycle.allow_writes])} cycle={cycle} stop={stop} {...controls} />
+      cycle.origin, cycle.entry_path, cycle.build, cycle.allow_writes, cycle.browser_origins])} cycle={cycle} stop={stop} {...controls} />
     {needsInput && <Decision key={cycle.id + '/' + cycle.revision} cycle={cycle} lines={lines}
       stop={stop} inspect={inspect} {...controls} />}
   </section>
@@ -436,7 +442,8 @@ function BlockedReason({ cycle, cause, inspect }: Inspector & { cycle: Cycle; ca
   const activity = strategy?.activity_id
   const prefix = id + ' · '
   const reason = cause?.reason.startsWith(prefix) ? cause.reason.slice(prefix.length) : cause?.reason
-  let advice = cause?.suggestion || cycle.preparation_report?.next_step || '请在上方查看该场景的原文与执行策略。'
+  let advice = cause?.suggestion || (cycle.preparation_report?.current && cycle.preparation_report.next_step)
+    || '请在上方查看该场景的原文与执行策略。'
   if (blockedByGrant(cycle, cause)) {
     advice = canOfferGrant(cycle)
       ? '如测试环境允许，请核对上方“' + (cycle.allow_writes ? '补充独立会话准备授权' : '补充写入授权') + '”并确认继续。'
@@ -545,6 +552,7 @@ export function DelegateSupplement({ cycle, disabled, send, cancel }: Controls &
     <legend>补测原需求</legend>
     <strong>{cycle.title}</strong>
     <p>{cycle.origin}{cycle.entry_path} · 构建 {cycle.build} · 原有 {cycle.cases.length} 条用例</p>
+    <OriginSummary origins={cycle.browser_origins} writes={cycle.allow_writes} />
     <p>按原计划重跑本需求的全部用例，保留历史证据并重新生成报告。
       {cycle.allow_writes && '操作可能再次写入或删除数据。'}
       {(cycle.parallel_review || cycle.model_planning) && '模型调用可能产生费用。'}</p>

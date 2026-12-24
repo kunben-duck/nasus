@@ -94,6 +94,8 @@ def render(batch):
         f"- 未关闭缺陷 {batch['open_issues']} 条 · 已验证关闭 {batch['closed_issues']} 条 · 回归 {batch['regressions']} 轮",
         "", "仅统计各需求最新一轮。复用的用例按需求分别执行、分别计数。签署决定保留在每份需求的测试周期内。",
     ]
+    if batch.get("browser_origins"):
+        lines.extend(["", "批次初始授权的额外浏览器服务 · " + "、".join(map(_md, batch["browser_origins"]))])
     if completed != total:
         lines += ["", f"**还有 {total - completed} 份需求没有当前有效报告，不能据此判定整批通过。**"]
     if batch["mixed_builds"]:

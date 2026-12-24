@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, field_validator
 
-from . import chat_cycle, cycle_events, cycle_login, cycle_quality, cycle_runner, cycle_ui, preparation_report
+from . import browser_scope, chat_cycle, cycle_events, cycle_login, cycle_quality, cycle_runner, cycle_ui, preparation_report
 from .agent_cases import EFFECTIVE_CASES
 from .design import Contract
 from .storage import Conflict, encode, new_id, one
@@ -55,7 +55,12 @@ class Binding(CaseRef):
         return steps
 
 
-class Start(Contract):
+class BrowserOptions(Contract):
+    browser_origins: list[Annotated[str, Field(min_length=1, max_length=500)]] = Field(
+        default_factory=list, max_length=browser_scope.MAX_ORIGINS, exclude_if=lambda values: not values)
+
+
+class Start(BrowserOptions):
     title: str = Field(min_length=1, max_length=120)
     environment: str = Field(min_length=1, max_length=80)
     build: str = Field(min_length=1, max_length=120)
@@ -78,7 +83,7 @@ class Start(Contract):
         return value.strip()
 
 
-class AutoOptions(Contract):
+class AutoOptions(BrowserOptions):
     url: str = Field(min_length=1, max_length=2048)
     login_id: str = Field(default="", max_length=100)
     authorized: bool
@@ -117,7 +122,7 @@ class ClarificationReply(Contract):
     answer: str = Field(min_length=1, max_length=1000)
 
 
-class WriteScope(Contract):
+class WriteScope(BrowserOptions):
     confirm: bool
     run_id: str = Field(min_length=1, max_length=100)
     design_id: str = Field(min_length=1, max_length=100)
@@ -128,10 +133,11 @@ class WriteScope(Contract):
     prepare_sessions: bool = False
 
 
-class Action(Contract):
+class Action(BrowserOptions):
     revision: int = Field(ge=1)
     action: Literal["pause", "resume", "retry", "regress", "file", "assign", "fixed",
-                    "sign", "return", "supplement", "clarify", "continue_design", "reauth", "grant_writes"]
+                    "sign", "return", "supplement", "clarify", "continue_design", "reauth", "grant_writes",
+                    "authorize_origins"]
     write_scope: WriteScope | None = Field(default=None, exclude_if=lambda value: value is None)
     login_id: str = Field(default="", max_length=100)
     confirm_repeat: bool = False
@@ -237,6 +243,10 @@ def candidates(db, project, ids=None):
 def stale(db, cycle):
     if cycle["signature"]:
         return ""
+    try:
+        browser_scope.authorized(cycle)
+    except Conflict as exc:
+        return str(exc)
     if cycle.get("batch_id") and cycle["runs"][-1].get("prerequisite_reports") and not cycle["runs"][-1]["report"]:
         from . import cycle_batches
         if reason := cycle_batches.dependency_issue(db, cycle):
@@ -299,6 +309,8 @@ def detail(db, project, identifier):
                          issue="旧版未能补齐测试步骤，可沿用已有回答重新推导操作与断言。")
             else:
                 d.update(can_recheck=True, issue="检测到旧版澄清记录，可直接复核之前的回答，无需重复填写。")
+    if not reason:
+        cycle.update(browser_scope.options(cycle))
     if diagnostic := cycle.get("_preparation_report"):
         cycle["preparation_report"] = dict(diagnostic, current=preparation_report.stopped(cycle))
     return {k: v for k, v in cycle.items() if not k.startswith("_")}
@@ -346,6 +358,8 @@ def queue(cycle, kind, build, reason):
     run = dict(id=new_id(), kind=kind, build=build, reason=reason, started_at="", finished_at="",
                results=[], error="", notes=[], report=None, priority=sorted(priority),
                case_ids=[case["case_id"] for case in cycle["cases"]])
+    if cycle.get("browser_origins"):
+        run["browser_origins"] = list(cycle["browser_origins"])
     if "_skills" in cycle:
         from . import controller_plan
         # A binding conflict must leave the last report as the most recent run.
@@ -391,6 +405,10 @@ def new(db, project, command, *, logins=None):
             raise Conflict("用例理解或并行复核需要配置分析模型。可关闭模型选项后直接执行。")
     cycle = command.model_dump(exclude={"cases", "origin", "url", "design_id", "design_revision",
                                         "include_code", "remember", "login_id"})
+    if command.browser_origins:
+        if not command.browser_authorized:
+            raise Conflict("额外服务仅可在明确授权浏览器操作时配置。")
+        cycle["browser_origins"] = browser_scope.normalize(command.browser_origins, origin)
     if automatic and command.login_id:
         _require_login(logins, project, origin, command.login_id)
         cycle.update(login_required=True, _login_id=command.login_id, login_resume="", login_message="")
@@ -406,6 +424,8 @@ def new(db, project, command, *, logins=None):
     cycle.update(id=identifier, project_id=project, revision=0, created_at=now(), origin=origin,
                  browser_authorized=False,
                  issues=[], runs=[], cases=[], signature=None, history=[], stale_reason="", _model=model_id)
+    if cycle.get("browser_origins"):
+        record(cycle, "已授权浏览器访问额外服务 · " + "、".join(cycle["browser_origins"]))
     if cycle.get("login_required"):
         record(cycle, "已授权本周期及回归使用本项目同源的专用登录窗口")
     if isinstance(command, Delegate):
@@ -413,6 +433,10 @@ def new(db, project, command, *, logins=None):
         delegate_store.start(db, cycle, command)
         return cycle
     bind(db, cycle, command.cases, browser_authorized=command.browser_authorized)
+    if cycle.get("browser_origins"):
+        if not cycle["browser_authorized"]:
+            raise Conflict("没有浏览器用例，不能授权额外浏览器服务。")
+        browser_scope.bind(cycle, cycle["browser_origins"])
     queue(cycle, "initial", cycle["build"], "已授权自主 UI 测试" if automatic else "已授权初测")
     if cycle["browser_authorized"]:
         record(cycle, "已授权独立浏览器操作与本机画面记录 · " + ("允许同源写入" if cycle["allow_writes"] else "只读请求"))
@@ -447,6 +471,8 @@ def outcome(cycle):
         return "stale"
     if report["eligible"]:
         return "awaiting_signoff"
+    if any(n["severity"] == "blocked" for row in run["results"] for n in row.get("network", [])):
+        return "blocked"
     if cycle.get("delegation", {}).get("deferred_questions") and not report["failed"]:
         return "blocked"
     if any(i["state"] == "pending" for i in cycle["issues"]):
@@ -458,6 +484,8 @@ def outcome(cycle):
 
 def check_action(db, cycle, command):
     state = cycle["status"]
+    if command.browser_origins and command.action != "authorize_origins":
+        raise Conflict("请通过补充服务授权单独确认额外来源。")
     if command.write_scope and command.action != "grant_writes":
         raise Conflict("请通过补充写入授权单独确认授权范围。")
     if command.replies and (command.action != "clarify" or command.note.strip()):
@@ -481,6 +509,9 @@ def act(db, cycle, command, *, logins=None):
     preparation_report.restore(cycle)
     kind, note, state = command.action, command.note.strip(), cycle["status"]
     run = cycle["runs"][-1]
+    if kind == "authorize_origins":
+        browser_scope.grant(db, cycle, command)
+        return
     if kind == "grant_writes":
         from . import delegate_grant
         delegate_grant.request(db, cycle, command)

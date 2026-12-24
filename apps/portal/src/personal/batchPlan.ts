@@ -15,6 +15,7 @@ type CaseCounts = {
 }
 export type BatchSummary = CaseCounts & {
   id: string; title: string; environment: string; origin: string; entry_path: string
+  browser_origins?: string[]
   created_at: string; updated_at: string; status: keyof typeof batchLabels
   total: number; reported: number; blocked: number; passed_requirements: number; mixed_builds: boolean
   allow_writes: boolean; login_required: boolean; auto_regress: boolean

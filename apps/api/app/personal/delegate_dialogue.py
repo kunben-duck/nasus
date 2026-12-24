@@ -128,8 +128,24 @@ def contract(cycle):
     A new session is an explicit grant. An existing session, a multi-turn
     dependency or a missing oracle needs the general planning flow.
     """
+    return _parse(cycle) if delegate_environment.enabled(cycle) else []
+
+
+def pending_rules(cycle):
+    """Recognize independent first turns without granting or publishing any actions."""
+    if (not cycle.get("authorized") or not cycle.get("browser_authorized")
+            or "ui-automation" not in cycle.get("_skills", {}) or cycle.get("prepare_sessions")
+            or cycle["delegation"].get("answers")):
+        return []
+    rows = _parse(cycle)
+    # A single interaction may intentionally use the current page. Only a
+    # complete set of independent first turns requires separate sessions.
+    return [r["source"] for r in rows] if len(rows) > 1 else []
+
+
+def _parse(cycle):
     d = cycle["delegation"]
-    if (not delegate_environment.enabled(cycle) or not d.get("p6") or d.get("pending_decisions")
+    if (not d.get("p6") or d.get("pending_decisions")
             or (d.get("decisions") and not d.get("answers"))):
         return []
     brief = d["requirement"]

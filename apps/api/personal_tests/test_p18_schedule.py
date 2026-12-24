@@ -132,6 +132,33 @@ class InstanceSchedule(unittest.TestCase):
         self.assertEqual(done["runs"][0]["report"]["passed"], 4)
         self.assertFalse(self.f.service._paused_instances)
 
+    def test_service_grant_keeps_verified_predecessor_without_replaying_its_write(self):
+        self.start(linked=True)
+        origin = "https://chat.test"
+
+        def interrupted(*args, **kwargs):
+            case = args[1]
+            if case["environment"]["mode"] != "continue" or case.get("_browser_origins") == [origin]:
+                return self.browser(*args, **kwargs)
+            result = self.browser(*args, **kwargs)
+            result["steps"][-1]["status"] = "unverified"
+            return dict(result, status="unverified", summary="接口访问受阻", network_replay_safe=False,
+                        network=[dict(severity="blocked", grantable=True, phase="action", origin=origin,
+                                      method="POST", resource_type="fetch", step=len(result["steps"]))])
+
+        with patch.object(cycle_ui_runner, "execute", side_effect=interrupted):
+            blocked = self.f.run_once("blocked")
+            self.assertEqual(blocked["pending_origins"], [origin])
+            self.assertNotIn("ephemeral-", str(blocked))
+            self.f.action("authorize_origins", browser_origins=[origin], confirm_repeat=True)
+            done = self.f.run_once("awaiting_signoff")
+        self.assertEqual(done["runs"][-1]["report"]["passed"], 4)
+        self.assertEqual(len(done["runs"][-1]["retained_case_ids"]), 3)
+        self.assertEqual(self.visits.count(("AC-004", "fresh")), 1)
+        self.assertEqual(self.visits.count(("AC-004", "continue")), 2)
+        self.assertNotIn("ephemeral-", str(done))
+        self.assertFalse(self.f.service._paused_instances)
+
     def test_a_changed_login_cannot_recover_a_paused_instance(self):
         self.start(linked=True)
         self.pause = True

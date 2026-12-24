@@ -9,6 +9,7 @@ import { DelegateProgress, DelegateSupplement } from './DelegateProgress'
 import { MasterPlan } from './MasterPlan'
 import { CycleOutput, type OutputTarget } from './CycleOutput'
 import { CycleLogin } from './LoginPanel'
+import { BrowserOrigins } from './BrowserOrigins'
 import { IssueControls, ReportView, RunControls, RunSummary } from './TestCycles'
 import { useCycle } from './useCycle'
 import './chat-test.css'
@@ -95,6 +96,7 @@ function LiveTest({ id, projectId, chat, busy, refresh }: Pick<Props, 'projectId
     {(error || warning) && <p role="alert" className="cyWarn">{error || warning}</p>}
     {cycle && !matching && <p role="alert" className="cyWarn">周期与本轮需求不符，请核对周期详情。</p>}
     {matching && <>
+      <BrowserOrigins cycle={cycle} {...controls} />
       <DelegateProgress cycle={cycle} inspect={activityId => setTarget({ activityId })} {...controls} />
       <MasterPlan cycle={cycle} run={run} />
       {cycle.stale_reason && <p className="cyWarn">{cycle.stale_reason}</p>}

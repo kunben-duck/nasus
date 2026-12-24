@@ -7,6 +7,7 @@ import { changeAddress, fromDefaults, requestFor, withProjectSkills, type ChatOr
 import { useProjectSkills } from './useProjectSkills'
 import { EnvironmentFields } from './CycleSetup'
 import { LoginOption } from './LoginPanel'
+import { OriginField, OriginPreview } from './BrowserOrigins'
 import { loginReady, type LoginChoice } from './cycleLogin'
 import './cycle-setup.css'
 
@@ -71,7 +72,7 @@ function DelegateForm({ projectId, project, initialId, batch, chat, reconcile, d
   const noExecutor = off.has('ui-automation') && off.has('api-testing')
   const ready = !catalog.loading && !catalog.error && !noExecutor && selected && url.trim() && config && analyst && generator && authenticated
   const changeLogin = useCallback((login: LoginChoice) => {
-    set(previous => ({ ...previous, login, allow_writes: false }))
+    set(previous => ({ ...previous, login, allow_writes: false, browserServices: '' }))
     warn('')
   }, [])
   const usingDefaults = defaults.url && defaults.url === url
@@ -105,13 +106,13 @@ function DelegateForm({ projectId, project, initialId, batch, chat, reconcile, d
     </div>
     <section className="csBlock">
       {rows && members ? <BatchFields rows={rows} members={members} choices={chat ? undefined : designs}
-        update={next => { plan(next); set({ ...data, allow_writes: false }); warn('') }} />
+        update={next => { plan(next); set({ ...data, allow_writes: false, browserServices: '' }); warn('') }} />
       : chat ? <strong>本轮需求 · {design?.title} · v{chat.proposal.design_revision}</strong> : <div className="csLine">
         <label className="csGrow">测试需求<select aria-label="测试需求" value={design?.id ?? ''}
           onChange={e => {
             const id = e.target.value
             select({ id, revision: designs.find(d => d.id === id)?.revision })
-            set({ ...data, allow_writes: false })
+            set({ ...data, allow_writes: false, browserServices: '' })
             warn('')
           }}>
           <option value="">请选择已保存的需求</option>
@@ -134,12 +135,14 @@ function DelegateForm({ projectId, project, initialId, batch, chat, reconcile, d
       <label>被测系统地址<input type="url" value={url} autoComplete="off" maxLength={2048}
         placeholder="https://qa.example.com/app#/orders" aria-required="true"
         onChange={e => { set(changeAddress(data, e.target.value)); warn('') }} /></label>
-      <small>{usingDefaults && '已带入项目默认设置。'}请使用同源测试环境的最终入口，勿包含账号、密码或令牌。</small>
+      <small>{usingDefaults && '已带入项目默认设置。'}请使用测试环境的最终入口，勿包含账号、密码或令牌。</small>
       <LoginOption projectId={projectId} url={url} value={data.login} onChange={changeLogin} />
+      {!off.has('ui-automation') && <OriginField entry={url} value={data.browserServices ?? ''} writes={allow_writes}
+        change={browserServices => { set({ ...data, browserServices }); warn('') }} />}
       <label className="csCheck"><input type="checkbox" checked={allow_writes} disabled={!authenticated}
         onChange={e => set({ ...data, allow_writes: e.target.checked,
           prepare_sessions: e.target.checked && !off.has('ui-automation') })} />
-        允许同源写入和删除，仅{rows ? '本批次全部需求' : '本次任务'}及其回归有效</label>
+        {data.browserServices?.trim() ? '允许在入口及额外服务来源写入和删除' : '允许同源写入和删除'}，仅{rows ? '本批次全部需求' : '本次任务'}及其回归有效</label>
       {allow_writes && !off.has('ui-automation') && <>
         <label className="csCheck"><input type="checkbox" checked={!!data.prepare_sessions}
           onChange={e => set({ ...data, prepare_sessions: e.target.checked })} />
@@ -165,7 +168,7 @@ function DelegateForm({ projectId, project, initialId, batch, chat, reconcile, d
       </details>
       <label className="csCheck"><input type="checkbox" checked={remember}
         onChange={e => set({ ...data, remember: e.target.checked })} />
-        保存为项目默认设置，下次预填环境与测试选项，写入权限需重新选择</label>
+        保存为项目默认设置，下次预填环境与测试选项，写入权限和额外服务来源需重新选择</label>
       {!remember && defaults.url && <p className="cyHint">启动本次任务时将清除此项目的默认设置。</p>}
       <div className="csPrivacy">
         <div className="cyLine">
@@ -194,10 +197,11 @@ function DelegateForm({ projectId, project, initialId, batch, chat, reconcile, d
             {!allow_writes && !off.has('history-search') && '遇到相同场景，可复用本批已复核的用例设计，各需求分别执行并留存证据。'}</p>
         </>}
         <p>nasus 会按验收条件分批设计测试，合并测试点后纳入复核通过的用例。测试按本轮授权使用隔离浏览器或需求中明确的接口，在本机保存证据和截图。最终准出由你签署。</p>
+        <OriginPreview entry={url} value={data.browserServices ?? ''} writes={allow_writes} />
         {!off.has('ui-automation') && !allow_writes && data.login === 'off' &&
           <p>仅指定注册、帮助、文档或关于入口的导航目标时，nasus 可逐条检查可见同源链接的跳转。</p>}
         {data.login !== 'off' && <p>{authenticated
-          ? '授权后，nasus 会使用已确认的登录执行同源页面操作、接口用例和构建检查。'
+          ? '授权后，nasus 会在原站复用已确认的登录执行页面操作、接口用例和构建检查。'
           : '请先在上方完成统一认证。'}</p>}
         <p className={allow_writes ? 'csWarn' : ''}>{allow_writes
           ? '已允许修改和删除数据。其他场景受限时，独立且通过复核的写入仍会执行。补测或回归可能再次写入，请使用隔离数据。'

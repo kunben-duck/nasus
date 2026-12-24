@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, errorText } from './api'
 import { cyclePath, type Candidate, type CaseRef, type Cycle } from './cycles'
-import { blankTarget, buildOptions, initialScope, maxCases, selectedCases, startAddress } from './cycleConfig'
+import { blankTarget, browserAuthorization, buildOptions, initialScope, maxCases, selectedCases, startAddress } from './cycleConfig'
 import { EnvironmentFields } from './CycleSetup'
 import { LoginOption } from './LoginPanel'
 import { BrowserEnvironment } from './BrowserEnvironment'
+import { OriginField, OriginPreview, OriginSummary } from './BrowserOrigins'
 import { loginBinding, loginReady, type LoginChoice } from './cycleLogin'
 import './cycle-setup.css'
 
@@ -66,6 +67,7 @@ export function AutoCycleSetup(props: Props) {
   const [selected, select] = useState(new Set<string>())
   const [target, set] = useState(blankTarget)
   const [url, enter] = useState('')
+  const [services, setServices] = useState('')
   const [writes, allow] = useState(cycle?.allow_writes ?? false)
   const [planning, plan] = useState(cycle?.model_planning ?? false)
   const [note, explain] = useState('')
@@ -74,6 +76,7 @@ export function AutoCycleSetup(props: Props) {
   const changeLogin = useCallback((value: LoginChoice) => {
     choice(value)
     allow(false)
+    setServices('')
     warn('')
   }, [])
   const [busy, block] = useState(false)
@@ -108,6 +111,7 @@ export function AutoCycleSetup(props: Props) {
         const { build_path, build_field } = buildOptions(target)
         const body = {
           url: startAddress(url), cases, authorized: true, browser_authorized: true,
+          ...browserAuthorization(url, services),
           ...loginBinding(login, props.projectId, url),
           allow_writes: writes, auto_bug: target.auto_bug, model_planning: planning,
           parallel_review: target.parallel_review, auto_regress: target.auto_regress,
@@ -153,6 +157,7 @@ export function AutoCycleSetup(props: Props) {
           }} /></label>
         <small>可带页面路径或 #/ 路由。请勿包含账号、密码或令牌。</small>
         <LoginOption projectId={props.projectId} url={url} value={login} onChange={changeLogin} />
+        <OriginField entry={url} value={services} writes={writes} change={value => { setServices(value); warn('') }} />
       </>}
       {failure ? <p className="csWarn" role="alert">{failure}
         <button type="button" onClick={() => { failed(''); retry(reload + 1) }}>重新读取用例</button></p>
@@ -162,7 +167,7 @@ export function AutoCycleSetup(props: Props) {
         <label className="csCheck"><input type="checkbox" checked={target.auto_bug}
           onChange={e => set({ ...target, auto_bug: e.target.checked })} />断言失败时自动创建本地缺陷单</label>
         <label className="csCheck"><input type="checkbox" checked={writes} disabled={!authenticated} onChange={e => allow(e.target.checked)} />
-          允许浏览器向当前测试环境发送同源写入或删除请求</label>
+          {services.trim() ? '允许浏览器向入口及额外服务来源发送写入或删除请求' : '允许浏览器向当前测试环境发送同源写入或删除请求'}</label>
         <details>
           <summary>更多设置</summary>
           <EnvironmentFields target={target} set={set} automatic />
@@ -172,7 +177,9 @@ export function AutoCycleSetup(props: Props) {
       </>}
       <div className="csPrivacy">
         <strong>授权范围 · {total} 条用例</strong>
-        <p>请确认有权测试该系统。开始后，nasus 将{cycle?.login_required || login !== 'off' ? '复用专用浏览器中的登录' : '启动隔离浏览器'}，仅访问同源页面，并在本机保存操作和截图。请使用隔离的测试数据。</p>
+        <p>请确认有权测试该系统。开始后，nasus 将{cycle?.login_required || login !== 'off' ? '复用专用浏览器中的登录' : '启动隔离浏览器'}，主页面仅限原站，并在本机保存操作和截图。请使用隔离的测试数据。</p>
+        {cycle ? <OriginSummary origins={cycle.browser_origins} writes={writes} />
+          : <OriginPreview entry={url} value={services} writes={writes} />}
         {writes ? <p className="csWarn">已允许写入或删除测试数据。{(cycle ?? target).auto_regress && '自动回归时可能再次写入。'}</p>
           : <p>仅允许 GET、HEAD 和 OPTIONS 请求。被拦截或无法确定结果的用例会标为未验证。</p>}
         {(cycle ?? target).auto_regress && <p>将轮询构建版本，并在发现新版本时自动回归。</p>}

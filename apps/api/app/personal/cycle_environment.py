@@ -40,6 +40,17 @@ class Instances:
             self._assigned[origin, instance] = marker
             self._used.add((origin, marker))
 
+    def retain(self, labels):
+        """Keep only confirmed business markers for a scoped continuation in this process."""
+        resumed = Instances()
+        with self._lock:
+            for (origin, instance), marker in self._assigned.items():
+                if instance in labels:
+                    resumed.bind(origin, instance, marker)
+            # Even a failed setup may have consumed its new conversation.
+            resumed._used.update(self._used)
+        return resumed
+
     def lookup(self, origin, instance):
         with self._lock:
             marker = self._assigned.get((origin, instance))

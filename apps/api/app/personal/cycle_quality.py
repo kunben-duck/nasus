@@ -5,7 +5,7 @@ import html
 import re
 from collections import Counter
 
-from . import (case_quality, cycle_intent, cycle_runner, cycle_ui, delegate_acceptance, delegate_assertions, delegate_coverage,
+from . import (browser_scope, case_quality, cycle_intent, cycle_runner, cycle_ui, delegate_acceptance, delegate_assertions, delegate_coverage,
                delegate_explore, delegate_html, delegate_http)
 from .storage import Conflict
 
@@ -68,6 +68,10 @@ def _evaluate(cycle, run):
             blockers.append("收到授权范围外的用例结果")
         results[cid] = None if cid in results else row
     assessed = []
+    if run.get("network_source_run") and not browser_scope.matches_evidence(cycle, run):
+        blockers.append("服务补授权前的执行证据与原运行不一致")
+    if run.get("browser_origins", []) != cycle.get("browser_origins", []):
+        blockers.append("本轮浏览器服务范围与当前授权不一致")
     if run.get("read_source_run"):
         from . import delegate_grant
         if not delegate_grant.matches_evidence(cycle, run):
@@ -83,6 +87,8 @@ def _evaluate(cycle, run):
             status, summary, row = "unverified", "用例或执行结果重复，无法确定唯一证据", None
         else:
             status, summary = _result(case, row)
+            if row and any(n["severity"] == "blocked" for n in row.get("network", [])):
+                status = "unverified"
             if case.get("auto_ui") and status != "unverified":
                 try:
                     cycle_ui.check_coverage(case["steps"], case["content"], cycle["entry_path"])
@@ -117,6 +123,8 @@ def reconcile(cycle, run, at: str):
     index = {(issue["case_id"], issue["step"]): issue for issue in issues}
     for case, row, status, summary in rows:
         cid = case["case_id"]
+        if cid in run.get("retained_case_ids", []):
+            continue
         steps = row["steps"] if row and status != "unverified" else []
         for step in range(1, len(case["steps"]) + 1):
             evidence = steps[step - 1] if step <= len(steps) else None
@@ -180,6 +188,29 @@ def _md(value):
 
 def _row(*fields):
     return "| " + " | ".join(_md(field) for field in fields) + " |"
+
+
+def _network(run, assessed):
+    lines = []
+    if run.get("browser_origins"):
+        lines.extend(["", "已授权的额外浏览器服务 · " + "、".join(map(_md, run["browser_origins"]))])
+    if run.get("network_source_run"):
+        retained = [case["number"] for case, *_ in assessed if case["case_id"] in run["retained_case_ids"]]
+        lines.extend(["", "补充服务授权后沿用原测试设计。上次运行 " + _md(run["network_source_run"]) + "。"])
+        if retained:
+            lines.append("以下用例沿用同一构建标识下的原始证据，未重复执行。 " + _md("、".join(retained)))
+    rows = [(case["number"], item) for case, result, *_ in assessed if result
+            for item in result.get("network", [])]
+    if rows:
+        lines.extend(["", "## 浏览器服务访问诊断", "",
+                      "以下请求均未放行。非关键资源仅记录告警，业务结果仍须通过全部断言。", "",
+                      "| 用例 | 浏览器步骤 | 阶段 | 请求 | 来源 | 处理 |", "| --- | --- | --- | --- | --- | --- |"])
+        for number, item in rows:
+            reason = ("非关键资源告警" if item["severity"] == "warning" else
+                      "受阻，需核对服务授权" if item["grantable"] else "受阻，不可扩展授权")
+            lines.append(_row(number, item["step"], browser_scope.PHASES[item["phase"]],
+                              item["method"] + " · " + item["resource_type"], item["origin"] or "不可用", reason))
+    return lines
 
 
 def _history(cycle, run):
@@ -494,6 +525,7 @@ def make_report(cycle, run):
             lines.append("- " + _md(reason))
     if run.get("reason"):
         lines.extend(["", "本轮原因 " + _md(run["reason"])])
+    lines.extend(_network(run, assessed))
     if cycle.get("delegation"):
         lines.extend(_delegated_scope(cycle, coverage, assessed))
     if run.get("plan"):

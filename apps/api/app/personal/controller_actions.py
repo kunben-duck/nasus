@@ -36,9 +36,12 @@ def partial_access(cycle, source, steps):
 
 
 def run_ui(service, cycle, case, progress, frame):
-    from . import browser_environment, cycle_ui_runner
+    from . import browser_environment, browser_scope, cycle_ui_runner
     if not cycle.get("browser_authorized"):
         raise Conflict("缺少浏览器操作授权。")
+    origins = browser_scope.authorized(cycle)
+    if origins or "_browser_origins" in case:
+        case = {**case, "_browser_origins": list(origins)}
     if case.get("auto_ui"):
         case = {**case, "entry_path": cycle["entry_path"]}
     writes = partial_access(cycle, case.get("basis"), case.get("steps"))

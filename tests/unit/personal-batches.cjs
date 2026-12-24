@@ -27,6 +27,9 @@ test('batch submission issues a single authorization for distinct current projec
   assert.deepEqual(body, { ...shared, requirements: plan })
   assert.equal(body.allow_writes, false)
   assert.equal(body.authorized && body.browser_authorized, true)
+  const scoped = batchRequest('p', designs, plan, { ...settings, browserServices: 'https://api.example.org' })
+  assert.deepEqual(scoped.browser_origins, ['https://api.example.org'])
+  assert(!scoped.requirements.some(item => item.browser_origins))
   for (const change of [{ id: 'unknown' }, { revision: 9 }, { project_id: 'other' }, { mode: 'imported' }, { mode: 'delegated' }]) {
     assert.throws(() => batchRequest('p', [...designs.slice(0, 2), { ...designs[2], ...change }], rows, settings))
   }
@@ -80,6 +83,7 @@ test('the batch view separates blocked work from reports, verified coverage, re-
   const ready = { status: 'awaiting_signoff', stage: 'execution', report_id: 'r', case_total: 1, passed: 1 }
   const batch = {
     id: 'group', title: '登录页回归', status: 'attention', total: 3, reported: 2, blocked: 1, passed_requirements: 2,
+    browser_origins: ['https://api.example.org'],
     mixed_builds: true, criteria_checked: 2, criteria_total: 3, criteria_passed: 2, reused: 1,
     items: rows.map((row, i) => ({
       ...row, title: row.design_id, cycle_id: 'c' + i, reason: '', waiting_on: [], run_count: 1,
@@ -89,6 +93,7 @@ test('the batch view separates blocked work from reports, verified coverage, re-
   }
   const html = renderToStaticMarkup(createElement(BatchReport, { project: 'P A', batch, path: 'batches/group' }))
   assert.match(html, /请确认入口地址/)
+  assert.match(html, /批次初始授权的额外服务来源 · 只读 · https:\/\/api.example.org/)
   assert.match(html, /已出报告 2 \/ 3 份/)
   assert.match(html, /暂无本轮有效报告/)
   assert.match(html, /已验证 2 项（66.7%）/)

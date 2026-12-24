@@ -1,6 +1,6 @@
 import type { Summary } from './api'
 import type { Action, Candidate, Cycle, CycleStatus, UIStep } from './cycles'
-import { blankTarget, buildOptions, startAddress, type Target } from './cycleConfig.ts'
+import { blankTarget, browserAuthorization, buildOptions, startAddress, type Target } from './cycleConfig.ts'
 import { loginBinding, type LoginChoice } from './cycleLogin.ts'
 import type { OutputEvent } from './nodeOutput'
 import type { TestProposal } from './tasks'
@@ -273,7 +273,7 @@ export type ProjectDefaults = Partial<Pick<Target, 'environment' | 'build_path' 
 
 export type Settings = {
   target: Target; url: string; allow_writes: boolean
-  prepare_sessions?: boolean
+  prepare_sessions?: boolean; browserServices?: string
   login: LoginChoice
   include_code: boolean; model_planning: boolean; remember: boolean
 }
@@ -283,6 +283,7 @@ export function withProjectSkills(settings: Settings, skills: ProjectSkill[] = [
   const off = new Set(disabled.map(skill => skill.id))
   const data = {
     ...settings,
+    ...(off.has('ui-automation') && { browserServices: '' }),
     ...(settings.prepare_sessions && { prepare_sessions: settings.allow_writes && !off.has('ui-automation') }),
     include_code: settings.include_code && !off.has('code-analysis'),
     target: { ...settings.target, parallel_review: settings.target.parallel_review && !off.has('parallel-review') },
@@ -306,7 +307,7 @@ export function fromDefaults(defaults: ProjectDefaults): Settings {
 
 export function changeAddress(data: Settings, url: string): Settings {
   return {
-    ...data, url, allow_writes: false, prepare_sessions: false,
+    ...data, url, allow_writes: false, prepare_sessions: false, browserServices: '',
     login: data.login === 'off' ? 'off' : 'required',
     target: { ...data.target, build: '', environment: '', build_path: '', build_field: 'build', auto_regress: false },
   }
@@ -343,6 +344,7 @@ export function authorization(projectId: string, settings: Settings, chat?: Chat
   const { build_path, build_field } = buildOptions(target)
   return {
     url: startAddress(url),
+    ...browserAuthorization(url, settings.browserServices),
     ...(chat && { chat: { task_id: chat.task_id, turn_id: chat.turn_id } }),
     ...loginBinding(settings.login, projectId, url),
     authorized: true, browser_authorized: true, allow_writes, include_code, remember, model_planning,

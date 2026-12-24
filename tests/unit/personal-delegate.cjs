@@ -1,11 +1,11 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const {
-  fromDefaults, changeAddress, requestFor, position, latestActivities, stages, designChecks,
+  fromDefaults, changeAddress, requestFor, position, latestActivities, stages, designChecks, withProjectSkills,
   clarificationHistory, collectReplies, selectReply, designContinuation, preparationStatus, sourceLines,
   scenarioRows, hasCoverageGap, diagnosticHistory,
 } = require('../../apps/portal/src/personal/delegation.ts')
-const { supportsBrowser, reportCoverage } = require('../../apps/portal/src/personal/cycles.ts')
+const { supportsBrowser, reportCoverage, evidenceRun } = require('../../apps/portal/src/personal/cycles.ts')
 const { fieldNotice } = require('../../apps/portal/src/personal/nodeOutput.ts')
 
 const design = { id: 'd1', project_id: 'p1', revision: 2, mode: 'auto', status: 'draft' }
@@ -56,6 +56,34 @@ test('changing the target drops write permission and requires a new build probe'
   assert(!body.build && !body.build_path && !body.build_field && !body.environment)
   updated.target.auto_regress = true
   assert.throws(() => requestFor('p1', design, updated), /构建检查路径/)
+})
+
+test('P23 additional services require explicit exact origins and never come from a previous template', () => {
+  const settings = fromDefaults({ url, browser_origins: ['https://old.example.org'] })
+  const request = data => requestFor('p1', design, data)
+  assert(!('browser_origins' in request(settings)))
+  const configured = { ...settings, browserServices: '  https://API.example.org:443/\r\n\nhttps://api.example.org:8080 ' }
+  assert.deepEqual(request(configured).browser_origins, ['https://api.example.org', 'https://api.example.org:8080'])
+  assert(!request(configured).allow_writes)
+  assert(!('browser_origins' in request(changeAddress(configured, 'https://new.example.org'))))
+  assert(!('browser_origins' in request(withProjectSkills(configured, [{ id: 'ui-automation', enabled: false }]).data)))
+  for (const browserServices of [
+    'https://qa.example.org:443', 'https://api.example.org/new', 'https://*.example.org',
+    'https://account@test.example.org', 'ftp://files.example.org', 'https://api.example.org#/',
+    'https://api.example.org?lang=zh', 'https://api.example.org\nhttps://API.example.org/',
+    Array.from({ length: 17 }, (_, i) => 'https://api' + i + '.example.org').join('\n'),
+  ]) assert.throws(() => request({ ...settings, browserServices }))
+})
+
+test('P23 retained browser evidence follows the original activity after successive origin grants', () => {
+  const runs = [
+    { id: 'initial' },
+    { id: 'retry1', network_source_run: 'initial', retained_case_ids: ['a'] },
+    { id: 'retry2', network_source_run: 'retry1', retained_case_ids: ['a', 'b'] },
+  ]
+  assert.equal(evidenceRun(runs, runs[2], 'a'), 'initial')
+  assert.equal(evidenceRun(runs, runs[2], 'b'), 'retry1')
+  assert.equal(evidenceRun(runs, runs[2], 'c'), 'retry2')
 })
 
 test('workflow retains the blocked stage and reserves completion for an actual release', () => {
@@ -126,6 +154,35 @@ async function progressRenderer(t) {
   const render = await componentRenderer(t, 'DelegateProgress')
   return cycle => render({ cycle, disabled: false })
 }
+
+test('P23 scope diagnostics distinguish optional resources, blocked phases and replay consent', async t => {
+  const render = await componentRenderer(t, 'BrowserOrigins')
+  const origin = 'https://api.example.org'
+  const denied = { step: 1, origin, resource_type: 'fetch', method: 'POST', severity: 'blocked', phase: 'prepare', grantable: true }
+  const image = { ...denied, origin: 'https://images.example.org', method: 'GET', resource_type: 'image', severity: 'warning', phase: 'open' }
+  const cases = [{ case_id: 'a', number: 'TC-01' }, { case_id: 'b', number: 'TC-02' }]
+  const cycle = {
+    status: 'blocked', revision: 3, cases, allow_writes: true, origin: 'https://app.example.org',
+    runs: [{ id: 'run1', results: cases.map(item => ({ ...item, status: 'unverified', network: [denied, image] })) }],
+    pending_origins: [origin], origin_confirm_repeat: true, can_authorize_origins: true,
+    browser_origins: ['https://static.example.org'],
+  }
+  const html = render({ cycle })
+  assert.match(html, /允许写入和删除 · https:\/\/static.example.org/)
+  assert.match(html, /第 1 步 · 准备会话 · POST · 接口 · Fetch · TC-01、TC-02/)
+  assert.match(html, /已跳过非关键资源 · 1 项.*第 1 步 · 打开页面 · GET · 图片/s)
+  assert.match(html, /补充浏览器访问授权.*允许重跑受阻场景.*disabled=""[^>]*>授权所选来源并继续测试/s)
+  assert.equal(html.match(/type="checkbox"/g).length, 2)
+  assert.doesNotMatch(html, /checked=|<textarea|href=/)
+  const readOnly = render({ cycle: { ...cycle, origin_confirm_repeat: false, allow_writes: false } })
+  assert.match(readOnly, /仅限只读请求/)
+  assert.doesNotMatch(readOnly, /允许重跑|允许写入和删除/)
+  for (const change of [{ status: 'released' }, { stale_reason: '需求已变更' }, { can_authorize_origins: false }]) {
+    assert.doesNotMatch(render({ cycle: { ...cycle, ...change } }), /补充浏览器访问授权|<textarea/)
+  }
+  const legacy = render({ cycle: { ...cycle, pending_origins: [], runs: [{ id: 'legacy', results: [] }] } })
+  assert.match(legacy, /旧版记录未保存.*<textarea.*允许重跑受阻场景/s)
+})
 
 test('P14 shows independent design batches and retries, retaining every batch and its original condition IDs', async t => {
   const render = await componentRenderer(t, 'PlanningBatches')
@@ -438,6 +495,9 @@ test('P18 confirmation is scoped to a current cycle, disabled by default, and co
   const panel = render(shown)
   assert.match(panel, /补充写入授权.*需求 v4.*构建 qa-v6.*qa\.example\/chat.*合成测试消息.*同源范围内写入和删除数据/s)
   assert.match(panel, /disabled="">确认补充授权并继续/)
+  const extended = render({ ...shown, browser_origins: ['https://api.example.org'] })
+  assert.match(extended, /写入和删除授权也将适用于额外服务来源 · https:\/\/api.example.org.*入口及以上额外来源写入和删除数据/s)
+  assert.doesNotMatch(extended, /此同源范围内/)
   assert.doesNotMatch(render({ ...shown, stale_reason: '已变化' }), /确认补充授权并继续/)
   assert.doesNotMatch(render({ ...shown, signature: {} }), /确认补充授权并继续/)
   const waiting = render({ ...shown, write_grant_pending: true })
@@ -663,7 +723,14 @@ test('P19 preparation diagnostics stay separate from execution and preserve retr
   assert.doesNotMatch(page, /签署准出|已执行用例|本次运行满足客观检查条件/)
   const queued = render({ ...cycle, status: 'queued', preparation_report: { ...preparation_report, current: false } })
   assert.match(queued, /上次准备受阻时的诊断报告.*下载诊断报告/s)
+  assert.match(queued, /历史快照，权限和结论以当前运行为准/)
+  assert.doesNotMatch(page, /历史快照/)
   assert.doesNotMatch(queued, /本轮未执行用例|先处理直接原因|从断点继续设计|继续测试准备/)
+  const running = render({ ...cycle, status: 'running', browser_authorized: true, prepare_sessions: true,
+    delegation: { ...cycle.delegation, stage: 'execution' },
+    preparation_report: { ...preparation_report, current: false, markdown: '只读授权' } })
+  assert.match(running, /同源写入已授权 · 独立会话准备已授权.*历史快照/s)
+  assert.doesNotMatch(running, /只读授权/)
 })
 
 test('a preparation stop names the rejected expectations beside retry without suggesting more grants', async t => {

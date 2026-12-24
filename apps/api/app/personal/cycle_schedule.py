@@ -9,16 +9,28 @@ def enabled(cycle):
     return cycle.get("prepare_sessions") is True and any(c.get("environment") for c in cycle["cases"])
 
 
-def _scope(cycle):
-    return (cycle["project_id"], cycle["runs"][-1]["id"], cycle["origin"], cycle["entry_path"],
+def _scope(cycle, run_id=None):
+    return (cycle["project_id"], run_id or cycle["runs"][-1]["id"], cycle["origin"], cycle["entry_path"],
             cycle["build"], cycle.get("_login_id"))
 
 
 def acquire(service, cycle):
-    """Pop once. A new run or login never inherits a previous window's markers."""
+    """Pop once. Only a pause or exact service-grant continuation can keep a marker."""
     from .cycle_environment import Instances
     prior = service._paused_instances.pop(cycle["id"], None)
-    return prior[1] if prior and prior[0] == _scope(cycle) else Instances()
+    if not prior:
+        return Instances()
+    if prior[0] == _scope(cycle):
+        return prior[1]
+    run = cycle["runs"][-1]
+    if run.get("network_source_run") and prior[0] == _scope(cycle, run["network_source_run"]):
+        from . import browser_scope
+        if browser_scope.matches_evidence(cycle, run):
+            passed = {r["case_id"] for r in run["results"] if r["status"] == "passed"}
+            labels = {env["instance"] for c in cycle["cases"]
+                      if c["case_id"] in passed and (env := c.get("environment")) and env["mode"] != "continue"}
+            return prior[1].retain(labels)
+    return Instances()
 
 
 def suspend(service, cycle, instances):

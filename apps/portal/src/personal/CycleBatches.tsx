@@ -4,6 +4,7 @@ import { batchLabels, priorities, sameBatch, type Batch, type BatchSummary, type
 import { cycleLabels, cyclePath } from './cycles'
 import { position, stages } from './delegation'
 import { useReading } from './useCycle'
+import { OriginSummary } from './BrowserOrigins'
 import './cycle-batches.css'
 
 const MarkdownRenderer = lazy(() => import('../shared/ui/MarkdownRenderer'))
@@ -83,6 +84,7 @@ export function BatchReport({ project, batch, path }: { project: string; batch: 
     {error && <p role="alert" className="cyWarn">{error}</p>}
     <p className="cyHint">{batch.environment} · {batch.origin}{batch.entry_path} · {batch.allow_writes ? '允许写入' : '只读'}
       {batch.login_required ? ' · 统一登录' : ' · 匿名访问'} · {batch.auto_regress ? '自动回归' : '手动回归'}</p>
+    <OriginSummary batch origins={batch.browser_origins} writes={batch.allow_writes} />
     <div className="cyOverview">
       <div className="cyLine" role="status">
         <strong>已出报告 {batch.reported} / {batch.total} 份</strong>

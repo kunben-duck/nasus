@@ -95,7 +95,13 @@ def _snapshot(cycle):
             parts.append(f"已收到 {len(d['answers'])} 次补充")
         parts.append(f"请在原消息中补充 {len(d['questions'])} 项信息")
     elif status == "blocked":
-        parts.append("请在原消息中核对原因后再继续")
+        from . import browser_scope
+        if info := browser_scope.options(cycle):
+            count = len(info["pending_origins"])
+            parts.append((f"发现 {count} 个待授权的浏览器服务" if count else "浏览器服务访问受阻")
+                         + "，请在周期详情核对授权后从受阻用例继续，已完成的用例会保留")
+        else:
+            parts.append("请在原消息中核对原因后再继续")
     return dict(cycle_id=cycle["id"], run_id=run["id"], status=status, stage=stage,
                 report=result, summary="。".join(parts) + "。")
 

@@ -21,6 +21,18 @@ TITLE_SECONDS = 15.0
 LIVE_INTERVAL = 0.35
 _MAX_RESOURCE = 8 * 1024 * 1024
 _READ = {"GET", "HEAD", "OPTIONS"}
+_WRITE = {"POST", "PUT", "PATCH", "DELETE"}
+_OPTIONAL = {"image", "font"}
+_RESOURCES = _OPTIONAL | {"script", "stylesheet", "xhr", "fetch", "eventsource", "media", "manifest", "texttrack"}
+_SCOPE_ERROR = "页面请求超出授权的测试环境，已阻止访问。"
+_MAX_DIAGNOSTICS = 32
+_DISCOVERY_SECONDS = 1.2
+# A dependency grant is not a grant to share the login tab's identity. In
+# particular, never copy application-specific headers or a Referer URL.
+_DEPENDENCY_HEADERS = {"accept", "accept-language", "content-type", "origin",
+                       "access-control-request-method", "access-control-request-headers"}
+_SIMPLE_TYPES = {"application/x-www-form-urlencoded", "multipart/form-data", "text/plain"}
+_CORS_ERROR = "额外服务未通过跨源访问检查，请核对服务的 CORS 配置。"
 _MASK = "input,textarea,select,[contenteditable],[data-nasus-mask],iframe"
 # Inspect the exact element to be acted on, including controls wrapped by a label.
 # Neither selectors nor values are interpolated into script.
@@ -45,7 +57,7 @@ class _AnchorMismatch(_AssertionMismatch):
 
 
 class _Traffic:
-    """Forward each permitted request exactly once to the pinned test server.
+    """Forward each permitted request exactly once to its pinned test server.
 
     Chromium never follows a server redirect unobserved. Playwright does not
     re-dispatch a route handler on all redirects, so never fulfill a redirect.
@@ -55,7 +67,16 @@ class _Traffic:
 
     def __init__(self, origin, writes, stopping):
         self.url = httpx.URL(origin)
-        self.methods = _READ | {"POST", "PUT", "PATCH", "DELETE"} if writes else _READ
+        self.methods = _READ | _WRITE if writes else _READ
+        self.page = None
+        self.origins = frozenset()
+        self.transports = AsyncExitStack()
+        self._servers = {}
+        self._connecting = asyncio.Lock()
+        self.network = []
+        self.step = 1
+        self.phase = "open"
+        self.sent_write = False
         self.pending = 0
         self.write_count = 0
         self.stopping = stopping
@@ -66,26 +87,86 @@ class _Traffic:
         self.environment = None
 
     async def start(self, stack):
-        secure = self.url.scheme == "https"
-        host = self.url.raw_host.decode("ascii")
-        self.ip = cycle_runner._resolve(host, self.url.port or (443 if secure else 80),
-                                        monotonic() + ACTION_SECONDS)
-        verify = True
-        if secure:
-            import truststore
-            verify = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        self.transport = await stack.enter_async_context(httpx.AsyncHTTPTransport(
-            verify=verify, trust_env=False, retries=0))
+        stack.push_async_callback(self.transports.aclose)
+        await self._server(self.url)
+
+    async def _server(self, url):
+        # Separate pools even when distinct hosts resolve to the same IP. The
+        # destination, HTTP Host and TLS SNI must stay bound to one grant.
+        key = url.scheme, url.raw_host, url.port
+        if key in self._servers:
+            return self._servers[key]
+        async with self._connecting:
+            if key not in self._servers:
+                secure = url.scheme == "https"
+                ip = await asyncio.to_thread(cycle_runner._resolve, url.raw_host.decode("ascii"),
+                                             url.port or (443 if secure else 80), monotonic() + ACTION_SECONDS)
+                if self.problem or self.inactive():
+                    raise _Unavailable("浏览器任务已中止。")
+                verify = True
+                if secure:
+                    import truststore
+                    verify = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                transport = await self.transports.enter_async_context(httpx.AsyncHTTPTransport(
+                    verify=verify, trust_env=False, retries=0))
+                self._servers[key] = ip, transport
+            return self._servers[key]
 
     def permitted(self, url):
+        """Page navigation, actions, captures and downloads stay on the entry origin."""
         return (not url.userinfo and (url.scheme, url.raw_host, url.port)
                 == (self.url.scheme, self.url.raw_host, self.url.port))
+
+    def _resource(self, req, url):
+        """Check scope before resolution. Never retain paths, request bodies or credentials."""
+        if self.permitted(url):
+            return True
+        from . import browser_scope
+        origin = browser_scope.candidate(url)
+        kind = req.resource_type
+        method = req.method
+        grantable = bool(origin and kind in _RESOURCES and method in self.methods)
+        if grantable:
+            # A grant can never legalize an unsafe path. Do not offer a
+            # futile authorization prompt for a request that would still fail.
+            try:
+                cycle_runner.validate_path(url.raw_path.decode("ascii"))
+            except ValueError:
+                grantable = False
+        if grantable and origin in self.origins:
+            return True
+        optional = kind in _OPTIONAL and method in {"GET", "HEAD"}
+        item = dict(origin=origin, resource_type=kind if kind in _RESOURCES or kind == "document" else "other",
+                    method=method if method in _READ or method in _WRITE else "OTHER", phase=self.phase,
+                    severity="warning" if optional else "blocked", step=self.step, grantable=grantable)
+        if item not in self.network:
+            if len(self.network) == _MAX_DIAGNOSTICS and not optional:
+                for old in reversed(self.network):
+                    if old["severity"] == "warning":
+                        self.network.remove(old)
+                        break
+            if len(self.network) < _MAX_DIAGNOSTICS:
+                self.network.append(item)
+        if optional:
+            return False
+        raise _Unavailable(_SCOPE_ERROR)
+
+    def diagnostics(self):
+        if not self.network:
+            return {}
+        # Only an interrupted initial load before interaction can be replayed
+        # without risking a duplicate click, message, setup mutation or upload.
+        safe = self.problem == _SCOPE_ERROR and self.phase == "open" and self.step == 1 and not self.sent_write
+        return dict(network=self.network, network_replay_safe=safe)
 
     def check(self):
         if self.stopping():
             raise InterruptedError("cycle stopped")
         if self.problem:
             raise _Unavailable(self.problem)
+
+    def inactive(self):
+        return self.closing or self.stopping()
 
     async def check_page(self, page):
         """Dedicated login windows additionally validate the current page."""
@@ -105,9 +186,25 @@ class _Traffic:
         from playwright.async_api import Error
         write = route.request.method not in _READ
         self.write_count += int(write)
-        observed = write or route.request.resource_type in self.observe_reads
+        kind = route.request.resource_type
+        observed = write or kind in self.observe_reads or (self.phase == "open" and kind in {"xhr", "fetch"})
         self.pending += int(observed)
         try:
+            if self.inactive():
+                await route.abort()
+                return
+            if self.problem:
+                # Chromium may already have dispatched several dependencies.
+                # Gather their origins together, but never send another request.
+                if self.problem == _SCOPE_ERROR:
+                    with suppress(_Unavailable, ValueError, httpx.InvalidURL):
+                        self._resource(route.request, httpx.URL(route.request.url))
+                await route.abort()
+                return
+            if self.page and route.request.frame.page != self.page:
+                self.problem = "不允许执行其他窗口的请求。"
+                await route.abort()
+                return
             await self._forward(route)
         except Error:
             # The browser can cancel route delivery when a page is replaced.
@@ -131,33 +228,80 @@ class _Traffic:
 
     def validate(self, req, url):
         if not self.permitted(url):
-            raise _Unavailable("页面请求超出授权的测试环境，已阻止访问。")
+            return self._resource(req, url)
         if req.method not in self.methods:
             raise _Unavailable("页面尝试发送未授权的请求，已阻止写入。")
         cycle_runner.validate_path(url.raw_path.decode("ascii"))
+        return True
+
+    @staticmethod
+    async def _preflight(request, ip, transport):
+        """Routing can consume Chromium's OPTIONS. Check non-simple requests before sending them."""
+        media = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        content_header = bool(media and media not in _SIMPLE_TYPES)
+        non_simple = request.method not in {"GET", "POST", "HEAD", "OPTIONS"}
+        if not non_simple and not content_header:
+            return
+        origin = request.headers["origin"]
+        headers = {"Origin": origin, "Access-Control-Request-Method": request.method, "Accept-Encoding": "identity"}
+        if content_header:
+            headers["Access-Control-Request-Headers"] = "content-type"
+        options = httpx.Request("OPTIONS", request.url, headers=headers, extensions=request.extensions.copy())
+        options.url = request.url.copy_with(host=ip)
+        response = await transport.handle_async_request(options)
+        try:
+            methods = {m.strip() for m in response.headers.get("access-control-allow-methods", "").split(",")}
+            allowed = {k.strip().lower() for k in response.headers.get("access-control-allow-headers", "").split(",")}
+            if (not 200 <= response.status_code < 300
+                    or response.headers.get("access-control-allow-origin") not in {origin, "*"}
+                    or non_simple and not methods.intersection({request.method, "*"})
+                    or content_header and not allowed.intersection({"content-type", "*"})):
+                raise _Unavailable(_CORS_ERROR)
+        finally:
+            await response.aclose()
 
     async def _forward(self, route):
         req = route.request
         try:
-            if self.problem or self.closing or self.stopping():
+            url = httpx.URL(req.url)
+            if not self.validate(req, url):
                 await route.abort()
                 return
-            url = httpx.URL(req.url)
-            self.validate(req, url)
             # No browser profile, saved identities, cookies or ambient HTTP credentials.
-            headers = {k: v for k, v in req.headers.items() if k not in {
-                "host", "cookie", "authorization", "proxy-authorization", "connection",
-                "content-length", "transfer-encoding", "accept-encoding"}}
+            dependency = not self.permitted(url)
+            if not dependency:
+                headers = {k: v for k, v in req.headers.items() if k not in {
+                    "host", "cookie", "authorization", "proxy-authorization", "connection",
+                    "content-length", "transfer-encoding", "accept-encoding"}}
+            else:
+                headers = {k: v for k, v in req.headers.items() if k in _DEPENDENCY_HEADERS}
+                if req.resource_type in {"xhr", "fetch", "eventsource"} or "origin" in headers:
+                    if headers.get("origin") != str(self.url):
+                        raise _Unavailable(_CORS_ERROR)
             headers["accept-encoding"] = "identity"
             request = httpx.Request(req.method, url, headers=headers, content=req.post_data_buffer,
                                     extensions={"sni_hostname": url.raw_host.decode("ascii")})
-            request.url = url.copy_with(host=self.ip)
             async with asyncio.timeout(self.request_seconds(req)):
-                response = await self.transport.handle_async_request(request)
+                ip, transport = await self._server(url)
+                if dependency and "origin" in headers and not (self.problem or self.inactive()):
+                    await self._preflight(request, ip, transport)
+                if self.problem or self.inactive():
+                    await route.abort()
+                    return
+                request.url = url.copy_with(host=ip)
+                self.sent_write |= req.method not in _READ
+                response = await transport.handle_async_request(request)
                 try:
                     status = response.status_code
+                    if dependency and status in (401, 403, 419, 440):
+                        raise _Unavailable("额外来源要求身份验证。未转发登录凭据，请使用同源业务入口。")
                     if 300 <= status < 400:
                         raise _Unavailable("测试页面发生重定向，请直接配置最终页面路径。")
+                    # route.fulfill may inject permissive CORS headers. Require
+                    # the upstream response to allow the real app origin first.
+                    if (dependency and "origin" in headers
+                            and response.headers.get("access-control-allow-origin") not in {headers["origin"], "*"}):
+                        raise _Unavailable(_CORS_ERROR)
                     if (req.resource_type == "document" and not 200 <= status < 300
                             or req.resource_type in ("xhr", "fetch", "script") and cycle_runner._indeterminate(status)):
                         raise _Unavailable(f"测试环境返回 HTTP {status}，无法确认页面结果。")
@@ -171,11 +315,14 @@ class _Traffic:
                         "set-cookie", "set-cookie2", "alt-svc", "refresh"}}
                 finally:
                     await response.aclose()
-            await route.fulfill(status=status, headers=reply, body=bytes(body))
+            if self.problem or self.inactive():
+                await route.abort()
+            else:
+                await route.fulfill(status=status, headers=reply, body=bytes(body))
             return
         except _Unavailable as error:
             self.problem = self.problem or str(error)
-        except (TimeoutError, OSError, ValueError, httpx.HTTPError, httpx.InvalidURL):
+        except (TimeoutError, OSError, ValueError, httpx.HTTPError, httpx.InvalidURL, cycle_runner._Unverified):
             self.problem = self.problem or "浏览器请求无法完成，请检查测试环境、网络和请求路径。"
         await route.abort()
 
@@ -403,6 +550,7 @@ async def isolated_page(origin, allow_writes, stopping, browser_path):
             await scope.start(stack)
             pw = await browser_runtime.driver(stack)
             page = await _launch(pw, browser_path, stack=stack, configure=configure)
+            scope.page = page
             page.set_default_timeout(ACTION_SECONDS * 1000)
             page.context.on("page", scope.popup)
         except browser_runtime.Failure as exc:
@@ -415,12 +563,14 @@ async def isolated_page(origin, allow_writes, stopping, browser_path):
 async def _run(origin, steps, allow_writes, progress, frame, stopping, browser_path, case):
     async with isolated_page(origin, allow_writes, stopping, browser_path) as (page, scope):
         scope.explored_path = case.get("explored_path", "")
-        return await _run_steps(page, scope, origin, steps, progress, frame, case=case)
+        evidence = await _run_steps(page, scope, origin, steps, progress, frame, case=case)
+        return evidence, scope.diagnostics()
 
 
 async def _run_steps(page, scope, origin, steps, progress, frame, *, case=None):
     """One plan, one set of evidence rules for both browser modes."""
     from . import cycle_business, cycle_dynamic
+    scope.origins = frozenset((case or {}).get("_browser_origins", ()))
     scope.dynamic = cycle_dynamic.State() if cycle_business.dynamic(steps) else None
     if not any(step.action == "upload" for step in steps):
         return await _execute_steps(page, scope, origin, steps, progress, frame, case)
@@ -467,11 +617,19 @@ async def _prepare(page, scope, steps, case, snapshot):
 
 
 async def _execute_steps(page, scope, origin, steps, progress, frame, case=None):
+    from playwright.async_api import Error, TimeoutError as BrowserTimeout
+
     evidence = []
+    announce = (case or {}).get("_prepare_event")
     for index, step in enumerate(steps, 1):
         begin = monotonic()
         if scope.stopping():
             raise InterruptedError("cycle stopped")
+        scope.step = index
+        scope.phase = "open" if index == 1 else "action"
+        if announce and index in (1, 2):
+            announce("入口加载 · 打开业务页面并检查请求来源。" if index == 1 else
+                     "业务操作 · 已核对会话，开始执行测试步骤。")
         target = None
         if scope.dynamic:
             scope.dynamic.begin(step, steps, case)
@@ -491,6 +649,18 @@ async def _execute_steps(page, scope, origin, steps, progress, frame, case=None)
                 raise _Unavailable("探索入口已变化，未在其他页面执行点击。")
             status, actual = await _drive(page, origin, step, target, scope, lambda: snapshot("live"))
             if index == 1 and status == "passed" and case and "environment" in case:
+                # Give initial subrequests a chance to arrive before a setup
+                # click. A page that keeps loading need not reach network idle.
+                try:
+                    await page.wait_for_load_state("load", timeout=LIVE_INTERVAL * 1000)
+                except BrowserTimeout:
+                    pass
+                except Error:
+                    raise _Unavailable("页面加载中断，未开始准备会话。") from None
+                await scope.settle(lambda: snapshot("live"))
+                scope.phase = "prepare"
+                if announce:
+                    announce("会话准备 · 入口已打开，开始核对会话。")
                 actual = await _prepare(page, scope, steps, case, snapshot)
             image = await _capture(page, target, scope)
             if scope.pending:
@@ -498,6 +668,12 @@ async def _execute_steps(page, scope, origin, steps, progress, frame, case=None)
                 image = await _capture(page, target, scope)
             scope.check()
         except _Unavailable as exc:
+            if scope.problem == _SCOPE_ERROR:
+                # An abort can finish the action before other requests from the
+                # same render arrive. Drain that burst under the deny-only
+                # handler. Never require network idle for normal execution.
+                with suppress(Error):
+                    await page.wait_for_load_state("networkidle", timeout=_DISCOVERY_SECONDS * 1000)
             status, actual = "unverified", str(exc)
             image = None if scope.problem else await _capture(page, target, scope)
         frame(_meta(step, index, "after", status, actual), image)
@@ -538,12 +714,12 @@ def execute(origin: str, case: dict, progress: Callable[[dict], None], *, allow_
     if stopping():
         raise InterruptedError("cycle stopped")
     try:
-        evidence = asyncio.run(_run(origin, steps, allow_writes, progress, frame, stopping, browser_path,
-                                    case))
+        evidence, diagnostics = asyncio.run(_run(origin, steps, allow_writes, progress, frame, stopping,
+                                                 browser_path, case))
     except (ImportError, _Unavailable) as error:
         message = str(error) if isinstance(error, _Unavailable) else "请在个人版环境中安装 Playwright 浏览器依赖。"
         evidence = [_evidence(steps[0], 1, "unverified", message, start)]
         frame(_meta(steps[0], 1, "after", "unverified", message), None)
         progress(evidence[0].copy())
         return {**_result(case, evidence, start), "runtime_unavailable": True}
-    return _result(case, evidence, start)
+    return {**_result(case, evidence, start), **diagnostics}

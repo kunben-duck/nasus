@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import re
 
-from . import browser_environment, cycle_ui_runner, delegate_coverage
+from . import browser_environment, browser_scope, cycle_ui_runner, delegate_coverage
 from .storage import Conflict
 
 # Public destinations only. A label must denote the requested feature AND
@@ -60,11 +60,19 @@ def select(topic, candidates, entry):
     return result if len(result) <= 8 else []
 
 
+class BlockedServices(Conflict):
+    def __init__(self, network):
+        super().__init__("只读探索的入口依赖其他服务，请核对本轮请求来源。")
+        self.network = network
+
+
 async def _inspect(cycle, stopping, browser_path):
     from playwright.async_api import Error
     origin = cycle["origin"]
+    scope = None
     try:
         async with cycle_ui_runner.isolated_page(origin, False, stopping, browser_path) as (page, scope):
+            scope.origins = frozenset(browser_scope.authorized(cycle))
             await page.goto(origin + cycle["entry_path"], wait_until="domcontentloaded")
             anchors = page.locator("a[href]").filter(visible=True)
             # Let a client-rendered page attach its links. Never click during discovery.
@@ -93,6 +101,8 @@ async def _inspect(cycle, stopping, browser_path):
                 await asyncio.sleep(.12)
             return []
     except (Error, TimeoutError, cycle_ui_runner._Unavailable, OSError):
+        if scope and any(n["severity"] == "blocked" for n in scope.network):
+            raise BlockedServices(scope.network) from None
         raise Conflict("只读探索未能加载已授权的入口，请核对环境后重试。") from None
 
 

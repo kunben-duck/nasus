@@ -85,6 +85,8 @@ def create(db, project, command, key, digest, logins):
                     allow_writes=cycle["allow_writes"], prepare_sessions=cycle["prepare_sessions"],
                     login_required=bool(command.login_id),
                     auto_regress=cycle["auto_regress"])
+    if cycle.get("browser_origins"):
+        manifest["browser_origins"] = cycle["browser_origins"]
     if command.chat:
         manifest["_chat"] = command.chat.model_dump()
     db.execute("INSERT INTO cycle_batches VALUES(?,?,?,?,?)", (identifier, project, key, digest, encode(manifest)))

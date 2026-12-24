@@ -7,7 +7,7 @@ from time import monotonic
 
 import httpx
 
-from . import (browser_environment, controller_plan, cycle_execution, cycle_login, cycle_login_ui,
+from . import (browser_environment, browser_scope, controller_plan, cycle_execution, cycle_login, cycle_login_ui,
                cycle_runner, cycle_targets, cycle_ui_runner as runner)
 from .storage import Conflict
 
@@ -102,6 +102,7 @@ async def _scan(page, scope, entry, rules):
 
 async def _anonymous(cycle, stopping, path, rules):
     async with runner.isolated_page(cycle["origin"], False, stopping, path) as (page, scope):
+        scope.origins = frozenset(browser_scope.authorized(cycle))
         async with asyncio.timeout(runner.ACTION_SECONDS + 4):
             return await _scan(page, scope, cycle["origin"] + cycle["entry_path"], rules)
 
@@ -114,6 +115,7 @@ async def _confirmed(page, cycle, stopping, rules):
                             url.port or (443 if url.scheme == "https" else 80),
                             monotonic() + runner.ACTION_SECONDS)
     scope = cycle_login_ui._Traffic(page, cycle["origin"], False, stopping)
+    scope.origins = frozenset(browser_scope.authorized(cycle))
     context, handler = page.context, scope.handle
     await context.route("**/*", handler)
     context.on("page", scope.popup)
@@ -123,6 +125,7 @@ async def _confirmed(page, cycle, stopping, rules):
             return await _scan(page, scope, cycle["origin"] + cycle["entry_path"], rules)
     finally:
         scope.closing = True
+        await scope.transports.aclose()
         context.remove_listener("page", scope.popup)
         page.remove_listener("websocket", scope.socket)
         try:

@@ -59,14 +59,17 @@ export function uiStepText(step: UIStep) {
 export type Start = {
   title: string; environment: string; build: string; origin: string
   build_path?: string; build_field?: string; auto_regress: boolean; auto_bug: boolean
+  browser_origins?: string[]
   allow_writes: boolean; browser_authorized?: boolean; parallel_review: boolean; authorized: true; cases: Binding[]
 }
 
 export type Action = {
   revision: number; action: 'pause' | 'resume' | 'retry' | 'regress' | 'file' | 'assign'
     | 'fixed' | 'sign' | 'return' | 'supplement' | 'clarify' | 'continue_design' | 'reauth' | 'grant_writes'
+    | 'authorize_origins'
+  browser_origins?: string[]
   write_scope?: { run_id: string; origin: string; entry_path: string; design_id: string; design_revision: number
-    build: string; confirm: true; prepare_sessions: boolean }
+    build: string; confirm: true; prepare_sessions: boolean; browser_origins?: string[] }
   login_id?: string; confirm_repeat?: boolean
   issue_id?: string; owner?: string; note?: string; build?: string; name?: string
   replies?: { id: string; answer: string }[]
@@ -77,8 +80,13 @@ export type Evidence = {
   index: number; method: string; action?: UIStep['action']; source_step?: number; path: string; expected: string; actual: string
   status: 'passed' | 'failed' | 'unverified'; duration_ms: number
 }
+export type NetworkEvent = {
+  origin: string; resource_type: string; method: string; phase: 'open' | 'prepare' | 'action'
+  severity: 'blocked' | 'warning'; step: number; grantable: boolean
+}
 export type Result = {
   case_id: string; status: Evidence['status']; summary: string; steps: Evidence[]; duration_ms: number
+  network?: NetworkEvent[]; network_replay_safe?: boolean
 }
 export type Report = {
   id: string; passed: number; failed: number; unverified: number; total: number; eligible: boolean
@@ -104,9 +112,21 @@ export function reportCoverage(report: Report, cases: Candidate[]) {
 }
 export type Run = {
   id: string; build: string; kind: 'initial' | 'regression' | 'retry' | 'supplement'
+  browser_origins?: string[]; network_source_run?: string; retained_case_ids?: string[]
+  exploration_network?: NetworkEvent[]
   plan?: ControllerPlan
   started_at: string; finished_at: string; case_ids?: string[]; results: Result[]; report: Report | null
   error: string; notes: string[]; priority: string[]; reason: string
+}
+
+export function evidenceRun(runs: Run[], run: Run, caseId: string) {
+  // Retained results can span more than one partial authorization. Only the
+  // original activity owns screenshots and browser events.
+  let index = runs.indexOf(run)
+  while (index > 0 && run.retained_case_ids?.includes(caseId) && run.network_source_run === runs[index - 1].id) {
+    run = runs[--index]
+  }
+  return run.id
 }
 export type ControllerPlan = {
   revision: number; goal: string; strategy: string; source: 'local' | 'model'
@@ -128,6 +148,8 @@ export type PreparationReport = {
 }
 export type Cycle = CycleSummary & {
   preparation_report?: PreparationReport
+  browser_origins?: string[]; pending_origins?: string[]
+  can_authorize_origins?: boolean; origin_confirm_repeat?: boolean
   can_grant_writes?: boolean; write_grant_pending?: boolean
   chat?: { task_id: string; turn_id: string }
   delegation?: Delegation
