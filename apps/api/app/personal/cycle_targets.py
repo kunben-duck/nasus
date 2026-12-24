@@ -379,6 +379,11 @@ async def perform(page, origin: str, step: dict, target, *, explored_path="", di
                     (!el.target || el.target === '_self') && !el.closest('[data-nasus-mask]')
                 """, [origin + explored_path, step["selector"]]):
                     raise runner._Unavailable("入口链接已变化，未点击未核对的目标。")
+                if dialogue:
+                    from . import cycle_chat_controls, cycle_dynamic
+                    kind = cycle_dynamic.click_action(dialogue, step["selector"])
+                    if kind != "click":
+                        await cycle_chat_controls.verify_click(control, kind, step["selector"])
                 destination = await click(control, writes=writes)
                 if dialogue and step["selector"] == dialogue.agent_trigger:
                     dialogue.agent_button = control

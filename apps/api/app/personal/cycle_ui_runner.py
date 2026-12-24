@@ -163,7 +163,15 @@ class _Traffic:
 
 
 async def _launch(playwright, manual="", *, stack=None):
-    opened = await browser_runtime.launch(playwright, manual=manual, stack=stack, headless=True)
+    try:
+        opened = await browser_runtime.launch(playwright, manual=manual, stack=stack, headless=True)
+    except browser_runtime.Failure as exc:
+        # A headless process may exit during concurrent startup. No page has
+        # opened yet. Never retry navigation, a login window or a user action.
+        if (exc.stage, exc.code) != ("launch", "closed"):
+            raise
+        await asyncio.sleep(.4)
+        opened = await browser_runtime.launch(playwright, manual=manual, stack=stack, headless=True)
     return opened.page if stack is not None else opened.browser
 
 
@@ -261,7 +269,13 @@ async def _drive(page, origin, step, target, scope, live):
     assertion = step.action.startswith("expect_")
 
     async def action():
+        nonlocal target
         writes = scope.allow_writes
+        if automatic and scope.dynamic and step.action == "click":
+            intent = cycle_dynamic.click_action(scope.dynamic, step.selector)
+            if intent != "click":
+                # The menu can be replaced during preview. Only retry observation.
+                target = await cycle_dynamic.resolve(page, intent, step.selector, scope.dynamic)
         if scope.environment:
             await cycle_environment.verify(page, scope)
         if automatic and scope.dynamic and assertion:
@@ -349,9 +363,9 @@ async def _discover(page, step, scope, snapshot):
     if cycle_business.requires_write([step]) and not scope.allow_writes:
         raise _Unavailable("此操作需要写入授权，未操作页面。")
     action = scope.dynamic.action if scope.dynamic else step.action
-    if scope.dynamic and action == "click" and scope.dynamic.agent_name == step.selector:
-        action = "agent_choice"
-    if action in cycle_dynamic.ACTIONS or action == "agent_choice":
+    if scope.dynamic and action == "click":
+        action = cycle_dynamic.click_action(scope.dynamic, step.selector)
+    if action in cycle_dynamic.ACTIONS or action in {"agent_choice", "agent_trigger"}:
         task = asyncio.create_task(cycle_dynamic.resolve(page, action, step.selector, scope.dynamic))
     else:
         task = asyncio.create_task(cycle_targets.resolve(page, step.model_dump()))
@@ -396,6 +410,9 @@ async def _run_steps(page, scope, origin, steps, progress, frame, *, case=None):
     """One plan, one set of evidence rules for both browser modes."""
     from . import cycle_business, cycle_dynamic
     scope.dynamic = cycle_dynamic.State() if cycle_business.dynamic(steps) else None
+    if scope.dynamic and case and case.get("_ui_experience") is not None:
+        scope.dynamic.experience = case["_ui_experience"]
+        scope.dynamic.notify = case.get("_ui_event")
     if not any(step.action == "upload" for step in steps):
         return await _execute_steps(page, scope, origin, steps, progress, frame, case)
     async with scope.dynamic.observe_uploads(page):
@@ -426,6 +443,8 @@ async def _prepare(page, scope, steps, case, snapshot):
                 if not task.done():
                     await snapshot("live")
             await task
+        if env.first_turn:
+            return "已核对独立空白页，首次发送后再核验会话标识。"
         return "已核实本轮前置会话。" if env.mode == "continue" else "已准备并核验独立会话。"
     except (TimeoutError, Error, httpx.InvalidURL):
         raise _Unavailable("准备会话时页面变化或操作超时，未重复创建或发送消息。") from None

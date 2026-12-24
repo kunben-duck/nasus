@@ -4,8 +4,8 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 
-from . import (case_output, controller_actions, controller_loop, controller_plan, cycle_events, cycle_frames, cycle_quality, cycle_schedule,
-               cycle_store as store, cycle_ui, delegate_runtime, node_output)
+from . import (case_output, controller_actions, controller_loop, controller_plan, cycle_events, cycle_experience,
+               cycle_frames, cycle_quality, cycle_schedule, cycle_store as store, cycle_ui, delegate_runtime, node_output)
 from .storage import Conflict, new_id
 
 
@@ -147,6 +147,10 @@ def _case(service, cycle, case, requires, instances=None):
             # Do not send later steps (particularly writes) after desktop exit.
             raise InterruptedError("cycle stopped")
 
+    def ui_event(text):
+        with service.ws.transaction(write=True) as db:
+            event(db, cycle, *node, "progress", f"页面恢复 · {text}")
+
     def prepare_event(text):
         # Never include a browser marker, route, title or the test data in an event.
         with service.ws.transaction(write=True) as db:
@@ -154,6 +158,7 @@ def _case(service, cycle, case, requires, instances=None):
 
     if service.stop.is_set():
         raise InterruptedError("cycle stopped")
+    experience = None
     if changed or (case.get("auto_ui") and not case["steps"]):
         result = dict(case_id=cid, status="unverified", summary=changed or case["plan_error"], steps=[], duration_ms=0)
     else:
@@ -162,12 +167,17 @@ def _case(service, cycle, case, requires, instances=None):
         if instance:
             # Runtime-only callbacks and mappings cannot enter a stored snapshot.
             case = {**case, "_instances": instances, "_prepare_event": prepare_event}
+        if browser and case.get("auto_ui"):
+            experience = cycle_experience.Experience.load(service.ws, cycle)
+            case = {**case, "_ui_experience": experience, "_ui_event": ui_event}
         result = _invoke(cycle, skill, action, service, cycle, case, progress, frame)
     if result["case_id"] != cid:
         raise Conflict("用例执行结果与本轮授权编号不一致。")
     status = {"passed": "completed", "failed": "failed", "unverified": "unknown"}[result["status"]]
     with service.ws.transaction(write=True) as db:
         _record_result(db, cycle, node, result, status)
+    if experience is not None and cycle_quality._result(case, result)[0] == "passed":
+        experience.save(service.ws)
     return node[0]
 
 

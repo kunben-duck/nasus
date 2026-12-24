@@ -146,7 +146,7 @@ function DelegateForm({ projectId, project, initialId, batch, chat, reconcile, d
           onChange={e => set({ ...data, prepare_sessions: e.target.checked })} />
           自动创建独立测试会话并准备前置数据</label>
         <p className="cyHint">{data.prepare_sessions
-          ? '已有会话场景会先在新会话中发送一次“nasus 测试会话”。这些会话和消息可能保留在被测系统中，可能产生费用。'
+          ? '首问场景会核对独立空白页或新建会话。已有会话场景会先在新会话中发送一次“nasus 测试会话”。这些会话和消息可能保留在被测系统中，可能产生费用。'
           : '不新建测试会话，操作可能使用被测系统当前打开的会话。'}</p>
       </>}
       {!off.has('ui-automation') && <p className="cyHint">上传和发送消息需要写入授权。nasus 会按需求中的文件名生成测试文件，不读取你的本地文件。下载时会核对文件名和大小。</p>}
@@ -167,6 +167,9 @@ function DelegateForm({ projectId, project, initialId, batch, chat, reconcile, d
       <label className="csCheck"><input type="checkbox" checked={remember}
         onChange={e => set({ ...data, remember: e.target.checked })} />
         保存为项目默认设置，下次预填环境与测试选项，写入权限需重新选择</label>
+      {!off.has('ui-automation') && <p className="cyHint">{remember
+        ? '通过验证后，记住本项目在该环境定位对话控件的方法。下次会重新核对页面，定位经验不含对话内容和会话标识。'
+        : '本次任务不读取或更新项目的控件定位经验。'}</p>}
       {!remember && defaults.url && <p className="cyHint">启动本次任务时将清除此项目的默认设置。</p>}
       <div className="csPrivacy">
         <div className="cyLine">

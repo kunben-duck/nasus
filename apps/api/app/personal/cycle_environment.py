@@ -8,11 +8,9 @@ from time import monotonic
 
 import httpx
 
-from . import cycle_dynamic, cycle_targets, cycle_ui_runner as runner
+from . import cycle_chat_controls, cycle_dynamic, cycle_targets, cycle_ui_runner as runner
 
 SEED = "nasus 测试会话"
-_NEW = re.compile(r"^(?:[+＋]\s*)?(?:(?:新建|开启|创建|发起|开始)(?:一个)?新?(?:会话|对话|聊天)|"
-                  r"新(?:会话|对话|聊天)|new (?:conversation|chat))$", re.I)
 _DEFAULT = re.compile(r"^(?:新(?:建的?)?(?:会话|对话|聊天)|未命名(?:会话|对话)?|new (?:conversation|chat))?$", re.I)
 _MESSAGES = (cycle_dynamic._REPLIES + ",[data-message-author-role],[data-message-role=user],"
              "[data-role=user],[data-author=user],.user-message")
@@ -33,9 +31,11 @@ class Instances:
         self._assigned = {}
         self._used = set()
 
-    def bind(self, origin, instance, marker):
+    def bind(self, origin, instance, marker, *, submitted=False):
         with self._lock:
             if (origin, instance) in self._assigned or (origin, marker) in self._used:
+                if submitted:
+                    raise runner._Unavailable("首问已发送，但会话与本轮其他实例重复，未重复发送。")
                 raise runner._Unavailable("新会话与本轮已分配的实例重复，未在该会话中准备数据。")
             self._assigned[origin, instance] = marker
             self._used.add((origin, marker))
@@ -63,7 +63,7 @@ def placeholder(value):
     return bool(_DEFAULT.fullmatch(value.strip()))
 
 
-async def _active(page):
+async def _active(page, *, strict=False):
     # Only read application-declared conversation IDs, never URL parameters,
     # storage, cookies or arbitrary item text. Several markers must agree.
     markers = set(await page.locator(_ACTIVE).filter(visible=True).evaluate_all(
@@ -77,7 +77,11 @@ async def _active(page):
             const path = /^#!?\//.test(location.hash) ? location.hash.split('?')[0] : location.pathname;
             return path.match(/\/(?:chats?|conversations?|c)\/([A-Za-z0-9_-]{1,128})\/?$/i)?.[1] || '';
         }""")
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", marker) or marker.lower() in {"new", "draft", "null", "undefined"}:
+    if not marker or marker.lower() in {"new", "draft", "null", "undefined"}:
+        return ""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", marker):
+        if strict:
+            raise runner._Unavailable("页面已有无法核对的会话标识，未将其当作空白会话。")
         return ""
     return marker
 
@@ -99,6 +103,8 @@ async def _check_page(page, scope):
 async def verify(page, scope):
     if env := scope.environment:
         await _check_page(page, scope)
+        if env.first_turn:
+            return await env.first_turn.verify(page, scope)
         if not env.marker or await _active(page) != env.marker:
             raise runner._Unavailable(_CHANGED)
 
@@ -107,11 +113,11 @@ async def verify_before_send(page, scope):
     env, state = scope.environment, scope.dynamic
     if env.mode == "fresh" and not state.turns:
         baseline = env.initial_title
-        if baseline is None and state.agent_name:
+        if baseline is None:
             baseline = state.before.get("会话标题", state.before.get("对话标题"))
         if baseline is not None and await _title(page) != baseline:
             raise runner._Unavailable("首问前的会话标题与约定的初始标题不符，未发送消息。")
-        if (state.agent_name or state.immediate_topic) and await page.locator(_MESSAGES).filter(visible=True).count():
+        if await page.locator(_MESSAGES).filter(visible=True).count():
             raise runner._Unavailable("会话已出现消息，无法确认首问前提，未发送消息。")
     await verify(page, scope)
 
@@ -127,6 +133,23 @@ async def _click(page, scope, handle):
     }"""):
         raise runner._Unavailable("会话入口不是可安全操作的同页控件，未点击。")
     await cycle_targets.click(handle, writes=scope.allow_writes)
+
+
+def _first_question(steps):
+    """Only a first send and its explicit Agent selection can use an unbound page."""
+    if (not steps or steps[0].action != "open" or sum(step.action == "send" for step in steps) != 1
+            or any(s.action == "upload" for s in steps)):
+        return False
+    clicks = []
+    for step in steps[1:]:
+        if step.action == "send":
+            return (not clicks or clicks == ["知识问答"] or
+                    len(clicks) == 2 and bool(cycle_chat_controls.AGENT.fullmatch(clicks[0])) and bool(clicks[1]))
+        if step.action == "click":
+            clicks.append(step.selector)
+        elif step.action != "capture" or step.selector not in {"会话标题", "对话标题"}:
+            return False
+    return False
 
 
 class Environment:
@@ -148,25 +171,48 @@ class Environment:
             raise runner._Unavailable("初始标题与新会话准备计划不一致，未操作页面。")
         self.marker = ""
 
-    async def _create(self, page, scope):
-        from playwright.async_api import TimeoutError as BrowserTimeout
+        # Only a fresh dialogue may enter a provisional state. Uploads and
+        # dependencies require a business ID before touching the page.
+        self.first_turn = None
+        self.can_defer = self.mode == "fresh" and _first_question(steps)
 
-        self.emit("正在识别唯一的新建会话入口，核对当前会话状态。")
-        entry = page.get_by_role("button", name=_NEW).or_(page.get_by_role("link", name=_NEW)).filter(visible=True)
-        try:
-            await entry.first.wait_for(timeout=cycle_targets.RESOLVE_SECONDS * 1000)
-        except BrowserTimeout:
-            raise runner._Unavailable("未识别到新建会话入口，不使用当前会话代替。") from None
-        handle = await cycle_targets._control(entry)
-        prior = set(await page.locator(_HISTORY).evaluate_all("nodes => nodes.map(" + _ID + ")"))
-        prior.add(await _active(page))
+    def bind(self, scope, marker):
+        self.instances.bind(scope.url, self.instance, marker, submitted=self.first_turn is not None)
+        self.marker = marker
+        self.emit("已核对首问后的独立会话标识。" if self.first_turn else "已核对独立的新会话标记，未沿用已有消息。")
+
+    async def _create(self, page, scope):
+        from . import cycle_entry, cycle_first_turn
+
+        probe = cycle_first_turn.FirstTurn(self) if self.can_defer else None
+        experience = scope.dynamic.experience
+        self.emit("正在判断会话是否为空白首问页，探查可用的新建入口。")
+
+        async def blank():
+            return await probe.pin(page, scope)
+
+        handle, strategy = await cycle_entry.discover(
+            page, scope, self.emit, experience, blank=blank if probe else None)
+        if handle is None:
+            experience.remember("new", strategy)
+            return
+        prior = await cycle_first_turn.history(page)
+        previous = await _active(page)
+        if previous:
+            prior.add(previous)
+        if probe:
+            probe.prior.update(prior)
+            probe.transition = bool(previous)
         self.emit("仅点击一次新建会话，核对新实例、消息区和标题。")
-        await _click(page, scope, handle)
+        await cycle_entry.activate(page, scope, handle)
         end = monotonic() + runner.ASSERT_SECONDS
         seen, since, title = "", monotonic(), None
         while monotonic() < end:
             await _check_page(page, scope)
             marker = await _active(page)
+            if not marker and probe and await probe.pin(page, scope):
+                experience.remember("new", strategy)
+                return
             # The old heading can collapse while the new chat is being created.
             # Inspect the title only after the new instance has settled.
             clean = (marker and marker not in prior and not scope.pending
@@ -177,9 +223,8 @@ class Environment:
             if not clean or seen != marker:
                 seen, since = marker if clean else "", monotonic()
             elif monotonic() - since >= 0.3:
-                self.instances.bind(scope.url, self.instance, marker)
-                self.marker = marker
-                self.emit("已核对独立的新会话标记，未沿用已有消息。")
+                self.bind(scope, marker)
+                experience.remember("new", strategy)
                 return
             await asyncio.sleep(0.1)
         if self.initial_title is not None and title != self.initial_title:
@@ -212,7 +257,7 @@ class Environment:
         target = await cycle_dynamic.resolve(page, "send", selector)
         control = await cycle_targets._control(target)
         await verify(page, scope)
-        await cycle_dynamic._send(page, control, scope, SEED)
+        await cycle_dynamic._send(page, control, scope, SEED, selector)
         # Preparation is never evidence that an actual case turn has passed.
         scope.dynamic.turns = 0
         scope.dynamic.reply = ""

@@ -211,6 +211,10 @@ class Workspace:
             db.execute("""CREATE TABLE IF NOT EXISTS disabled_skills (
                 project_id TEXT NOT NULL REFERENCES projects, skill_id TEXT NOT NULL,
                 PRIMARY KEY(project_id,skill_id))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS ui_experience (
+                project_id TEXT NOT NULL REFERENCES projects ON DELETE CASCADE,
+                target TEXT NOT NULL, kind TEXT NOT NULL, strategy TEXT NOT NULL,
+                PRIMARY KEY(project_id,target,kind))""")
         finally:
             db.close()
 

@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import asyncio
 from base64 import b64decode
+from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 import re
 from time import monotonic
 
-from . import cycle_files, cycle_intent, cycle_targets as targets, cycle_ui_runner as runner
+from . import cycle_chat_controls as chat, cycle_experience, cycle_files, cycle_intent
+from . import cycle_targets as targets, cycle_ui_runner as runner
 
 _TITLES = {"capture", "expect_title", "expect_changed", "expect_unchanged", "expect_length", "title_contains",
            "expect_topic"}
@@ -16,11 +18,10 @@ _AT_REPLY = {"expect_changed", "expect_topic"}
 ACTIONS = _TITLES | {"send", "expect_reply", "press", "drag", "upload", "download", "expect_download"}
 _MAX_DOWNLOAD_BYTES = 8 * 1024 * 1024
 _TITLE = ('[data-testid="conversation-title"],[data-testid="chat-title"],[data-nasus-title],'
-          '[data-conversation-title],[data-chat-title],#conversation-title,#chat-title,.conversation-title,.chat-title')
-_REPLIES = ('[data-message-author-role=assistant],[data-role=assistant],[data-nasus-reply],'
-            '[data-author=assistant],.message.assistant,[aria-label=assistant i],'
-            '[data-testid=assistant-message],[data-testid=reply],.assistant-message,.reply,'
-            '[aria-label="回复"],[aria-label="助手回复"],[data-message-role=assistant],#reply,#response')
+          '[data-conversation-title],[data-chat-title],#conversation-title,#chat-title,.conversation-title,.chat-title,'
+          '[data-testid=active-chat-title],[data-testid=active-conversation-title],[data-testid=session-title],'
+          '[data-role=chat-title],[data-role=conversation-title],[data-session-title],.session-title,#session-title')
+_REPLIES = chat.REPLIES
 _PLACEHOLDER = re.compile(r"^(?:(?:正在)?(?:生成|思考|回答|加载|回复|输入|处理中|连接)(?:中)?(?:回复|答案)?|"
                           r"(?:thinking|loading|typing|generating|processing)(?: response)?)?[\s.。…·]*$", re.I)
 _TITLE_LOADING = re.compile(r"^(?:正在)?(?:生成|总结|加载)(?:会话|对话)?标题(?:中)?[\s.。…·]*$")
@@ -28,14 +29,11 @@ MASK = (_TITLE + ',' + _REPLIES + ',[role=log],[aria-live],[data-message-author-
         '[data-role=user],[data-message-role=user],[data-author=user],.user-message,#title,[data-testid=title],'
         '[aria-label$="标题"],[aria-label$="title" i],'
         'aside,nav,[role=navigation],[data-testid=conversation-list]')
-_SEND = re.compile(r"^(?:发送(?:消息|问题)?|send(?: message)?)(?:\s*[(（](?:回车|enter)[)）])?$", re.I)
 _UPLOAD = re.compile(r"^(?:(?:点击)?上传(?:文件|附件)?|文件上传|(?:添加)?附件|选择文件|"
                      r"upload(?: file| attachment)?|choose file)$", re.I)
 _TITLE_LABEL = re.compile(r"^(?:(?:当前)?(?:会话|对话|聊天|页面)?标题|(?:conversation |chat )?title)$", re.I)
 _CHAT_TITLE = re.compile(r"^(?:(?:当前)?(?:会话|对话|聊天)标题|(?:conversation |chat )title)$", re.I)
-_AGENT = re.compile(r"^(?:选择|切换)?\s*(?:Agent|智能体)$", re.I)
-_AGENT_OPTION = '[role=option],[role=menuitemradio],[role=radio],[role=menuitemcheckbox]'
-_CURRENT_AGENT = '[data-current-agent],[data-selected-agent],[data-testid=current-agent]'
+_CURRENT_AGENT = '[data-current-agent],[data-selected-agent],[data-active-agent],[data-testid=current-agent]'
 _BUSY = '[aria-busy=true],[data-streaming=true],[data-status=streaming],[data-generating=true]'
 _STOP = re.compile(r'^(?:停止(?:生成|回答|输出)|stop (?:generating|responding))$', re.I)
 _UPLOADED = re.compile(r"上传(?:已)?(?:成功|完成)|(?:成功|完成)上传|uploaded|upload (?:successful|complete)", re.I)
@@ -62,6 +60,7 @@ def _contains_title(step, case):
 
 @dataclass
 class State:
+    experience: cycle_experience.Experience = field(default_factory=cycle_experience.Experience, repr=False)
     before: dict[str, str] = field(default_factory=dict, repr=False)
     reply: str = field(default="", repr=False)
     turns: int = 0
@@ -83,7 +82,17 @@ class State:
     query: str = field(default="", repr=False)
     title_at_reply: str | None = field(default=None, repr=False)
 
+    notify: Callable[[str], None] | None = field(default=None, repr=False)
+    notices: set[str] = field(default_factory=set, repr=False)
+
+    def recover(self, message):
+        self.status = message
+        if self.notify and message not in self.notices:
+            self.notices.add(message)
+            self.notify(message)
+
     def begin(self, step, steps, case):
+        self.notices.clear()
         if step.action == "open":
             self.immediate_topic = any(s.action == "expect_topic" for s in steps)
         if self.source != step.source_step:
@@ -94,7 +103,7 @@ class State:
         self.action = "title_contains" if _contains_title(step, case) else step.action
         self.mask_target = self.action in _TITLES
         if step.action == "click" and any(s.action == "send" for s in steps):
-            if _AGENT.fullmatch(step.selector):
+            if chat.AGENT.fullmatch(step.selector):
                 self.agent_trigger = step.selector
                 self.agent_name = ""
                 self.agent_button = None
@@ -209,33 +218,43 @@ async def _rendered_empty(locator):
         el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible'""")
 
 
-async def _title(page, name, capture):
+async def _title(page, name, capture, state=None):
     label = targets._name(name)
     match = page.get_by_label(label).or_(page.get_by_test_id(name)).or_(page.get_by_title(label))
-    visible = match.filter(visible=True)
-    if await visible.count() or not _TITLE_LABEL.fullmatch(name):
-        return visible
-    # An empty h1 collapses to zero height. Require a unique, explicitly
-    # labelled, rendered placeholder rather than treating absence as empty.
-    if capture and await _rendered_empty(match):
-        return match
-    titles = page.locator(_TITLE).or_(page.get_by_label(_CHAT_TITLE))
-    if capture and await _rendered_empty(titles):
-        return titles
-    semantic = titles.filter(visible=True)
-    if await semantic.count() or name.casefold() not in {"标题", "title", "页面标题"}:
-        return semantic
-    return page.locator("h1,[role=heading][aria-level='1'],#title,[data-testid=title]").filter(visible=True)
+    if not _TITLE_LABEL.fullmatch(name):
+        return match.filter(visible=True)
+    # A historical item's heading cannot establish the active conversation title.
+    active = page.locator(':not(:is(aside,nav,[role=navigation],[data-testid=conversation-list]) *)')
+    # An explicitly current row with a conversation ID is an active surface.
+    current = ':is([aria-current=true],[aria-current=page]):is([data-chat-id],[data-conversation-id])'
+    active = active.or_(page.locator(f'{current},{current} *'))
+    labelled = match.or_(page.get_by_label(_CHAT_TITLE)).and_(active)
+    marked = page.locator(_TITLE).and_(active)
+    target = await chat.choose(state, "title", labelled, marked)
+    if await target.count():
+        return target
+    # An empty h1 may collapse to zero height. Require a rendered placeholder,
+    # never infer an empty title just because a locator failed.
+    if capture and await _rendered_empty(labelled.or_(marked)):
+        return labelled.or_(marked)
+    if name.casefold() in {"标题", "title", "页面标题"}:
+        return page.locator("h1,[role=heading][aria-level='1'],#title,[data-testid=title]").filter(visible=True)
+    return target
 
 
-async def _candidate(page, action, name):
+def click_action(state, name):
+    if name and state.agent_name == name:
+        return "agent_choice"
+    if name and state.agent_trigger == name:
+        return "agent_trigger"
+    return "click"
+
+
+async def _candidate(page, action, name, state=None):
     if action in _TITLES:
-        return await _title(page, name, action == "capture")
-    if action == "agent_choice":
-        label = targets._name(name)
-        items = page.locator(_AGENT_OPTION).filter(visible=True)
-        return targets._controls(page, "click", name).or_(items.filter(has_text=label)).or_(
-            items.and_(page.get_by_label(label)))
+        return await _title(page, name, action == "capture", state)
+    if action in {"agent_choice", "agent_trigger", "submit"}:
+        return await chat.clickable(page, state, action, name)
     if action == "upload":
         files = page.locator('input[type=file]:not([webkitdirectory])')
         if not name:
@@ -253,14 +272,7 @@ async def _candidate(page, action, name):
         # click handler. Accept only a chooser emitted by that explicit click.
         return page.get_by_role("button", name=label).filter(visible=True)
     if action == "send":
-        if not name:
-            chat = page.locator('textarea,[contenteditable=true],[role=textbox]').filter(visible=True)
-            if await chat.count():
-                return chat.and_(page.locator(targets._EDIT))
-        return targets._controls(page, "fill", name)
-    if action == "submit":
-        return page.get_by_role("button", name=_SEND).or_(page.locator(
-            'button[data-testid=send],button[data-testid=send-button]')).filter(visible=True)
+        return await chat.composer(page, state, name)
     if action == "download":
         return targets._controls(page, "click", name)
     if action == "press":
@@ -278,15 +290,19 @@ async def resolve(page, action, name, state=None):
     if state and state.immediate_topic and action in _AT_REPLY:
         # Never wait for a late title or sample a replacement as proof.
         return None
-    end = monotonic() + targets.RESOLVE_SECONDS
+    adaptive = action in {"agent_choice", "agent_trigger", "send", "submit"} or action in _TITLES
+    limit = targets.RESOLVE_SECONDS * (2 if adaptive else 1)
+    end = monotonic() + min(limit, runner.ACTION_SECONDS * .85)
     while True:
-        locator = await _candidate(page, action, name)
+        locator = await _candidate(page, action, name, state)
         if await targets._count(locator):
-            return locator
+            if action not in {"agent_choice", "agent_trigger", "send", "submit"} or await locator.is_enabled():
+                return locator
         if state:
             state.status = "正在重新识别当前页面的控件和可见标签，尚未执行操作。"
         if monotonic() >= end:
             detail = {"upload": "未找到可见文件控件或与标签关联的文件控件。",
+                      "agent_trigger": "未找到可操作的 Agent 选择入口，未发送消息。",
                       "agent_choice": "未找到唯一可见的 Agent 选项，未发送消息。",
                       "download": "未识别到指定的导出按钮或链接。",
                       "send": "未识别到可用的消息输入框。",
@@ -348,7 +364,7 @@ async def _compare(page, scope, step):
     previous, since = None, monotonic()
     while True:
         scope.check()
-        current = await _value(await resolve(page, action, name))
+        current = await _value(await resolve(page, action, name, state))
         pending = (state.chat_started and _CHAT_TITLE.fullmatch(name) and action != "capture"
                    and (_PLACEHOLDER.fullmatch(current.strip()) or _TITLE_LOADING.fullmatch(current.strip())))
         if current != previous or scope.pending or pending:
@@ -395,32 +411,43 @@ async def _compare(page, scope, step):
         await asyncio.sleep(0.12)
 
 
-async def _latest(page, *, require_complete=False):
+async def _latest(page, *, require_complete=False, state=None):
     # Generic live regions and the tail of a chat log can be a user's own
     # bubble, a transient notification or a typing indicator.
-    replies = page.locator(_REPLIES).filter(visible=True)
+    # Always preserve document order across both sources. A prior strategy
+    # cannot make an older message count as the newest reply.
+    strategies = {"semantic": chat.REPLY_ROLES, "attribute": chat.REPLY_ELEMENTS}
+    first = state.experience.preferred("reply") if state else ""
+    if first not in strategies:
+        first = "semantic"
+    other = "attribute" if first == "semantic" else "semantic"
+    replies = page.locator(strategies[first] + "," + strategies[other]).filter(visible=True)
     count = await replies.count()
     if not count or await replies.last.evaluate("""el => !!el.closest(
-        '[data-role=user],[data-message-author-role=user],[data-message-role=user],.user-message,[data-author=user]')"""):
+        '[data-role=user],[data-message-author-role=user],[data-message-role=user],.user-message,[data-author=user],' +
+        '[aria-hidden=true],[inert],aside,nav,[role=navigation],[data-testid=conversation-list]')"""):
         return 0, ""
     if require_complete and await replies.last.evaluate("""(el, busy) =>
         !!(el.closest(busy) || el.querySelector(busy))""", _BUSY):
         return 0, ""
     text = (await _value(replies.last)).strip()
+    if state and text and not _PLACEHOLDER.fullmatch(text):
+        match = await replies.last.evaluate("(el, selector) => el.matches(selector)", strategies[first])
+        state.experience.remember("reply", first if match else other)
     return count, "" if _PLACEHOLDER.fullmatch(text) else text
 
 
 async def _agent_selected(page, state):
     """Use only visible, explicit selection signals. A click or a matching reply cannot prove the mode."""
     options = await _candidate(page, "agent_choice", state.agent_name)
-    markers = page.locator(_CURRENT_AGENT)
+    markers = page.locator(_CURRENT_AGENT).and_(page.locator(chat._SURFACE))
     if state.agent_trigger:
-        markers = markers.or_(targets._controls(page, "click", state.agent_trigger))
+        markers = markers.or_(await _candidate(page, "agent_trigger", state.agent_trigger))
     signals = await options.or_(markers).filter(visible=True).evaluate_all(r"""(nodes, name) => {
         const result = [];
         for (const el of nodes) {
             if (el.closest('[data-nasus-mask],[aria-hidden=true],[hidden],[inert]')) continue;
-            const current = el.dataset.currentAgent || el.dataset.selectedAgent;
+            const current = el.dataset.currentAgent || el.dataset.selectedAgent || el.dataset.activeAgent;
             const text = el.innerText.trim();
             if (current) result.push(current === name);
             if (el.dataset.testid === 'current-agent') result.push(text === name);
@@ -464,12 +491,13 @@ async def _verify_agent(page, scope):
         await asyncio.sleep(0.1)
 
 
-async def _compose(page, control, scope, message):
+async def _compose(page, control, scope, message, selector):
     from . import cycle_environment
     state = scope.dynamic
     await _verify_agent(page, scope)
     if not await control.evaluate("""(el, multiline) =>
-        !el.closest('[data-nasus-mask]') && (!multiline || el.matches('textarea,[contenteditable=true]'))
+        el.isConnected && !el.closest('[data-nasus-mask],[inert],[aria-hidden=true]') &&
+        (!multiline || el.matches('textarea') || el.isContentEditable)
     """, "\n" in message or "\r" in message):
         raise runner._Unavailable("消息控件受保护或不支持多行输入，未发送。")
     if scope.environment:
@@ -477,7 +505,15 @@ async def _compose(page, control, scope, message):
         if not state.turns and await control.evaluate("""el =>
             !!(el.matches('input,textarea') ? el.value : el.innerText.trim())"""):
             raise runner._Unavailable("会话输入框中仍有草稿，未覆盖输入或发送消息。")
+    await targets.check_origin(control, scope.url)
     await control.fill(message)
+    await _verify_agent(page, scope)
+    # The application may replace a controlled editor during input. Read
+    # back the exact message in its replacement without replaying fill.
+    if not await control.evaluate("el => el.isConnected"):
+        state.recover("输入框已重绘，正在核对新控件中的原始问题，未重复填写。")
+        control = await targets._control(await resolve(page, "send", selector, state))
+        await targets.check_origin(control, scope.url)
     # Use only an explicit send button or a field advertising Enter-to-send.
     # Never try both routes when no reply appears.
     send_by_key = await control.evaluate(r"""el =>
@@ -485,13 +521,10 @@ async def _compose(page, control, scope, message):
         /(?:enter|回车)\s*(?:键)?\s*(?:发送|提交|to send)/i.test(
           [el.placeholder, el.title, el.getAttribute('aria-description')].join(' '))
     """)
-    buttons = await _candidate(page, "submit", "")
-    if await targets._count(buttons):
-        button = await targets._control(buttons)
-    elif send_by_key:
+    if send_by_key and not await targets._count(await _candidate(page, "submit", "", state)):
         button = None
     else:
-        button = await targets._control(await resolve(page, "submit", ""))
+        button = await targets._control(await resolve(page, "submit", "", state))
     await _verify_agent(page, scope)
     current = await control.evaluate("""el =>
         el.isConnected && !el.closest('[data-nasus-mask]') &&
@@ -503,15 +536,26 @@ async def _compose(page, control, scope, message):
     scope.check()
     if scope.environment:
         await cycle_environment.verify_before_send(page, scope)
+    if button:
+        if not await button.evaluate("el => el.isConnected"):
+            state.recover("发送按钮已重绘，正在复核当前唯一入口，未重复填写。")
+            button = await targets._control(await resolve(page, "submit", "", state))
+            await _verify_agent(page, scope)
+            if scope.environment:
+                await cycle_environment.verify_before_send(page, scope)
+            if not await control.evaluate("""(el, value) => el.isConnected &&
+                    (el.matches('input,textarea') ? el.value : el.innerText) === value""", current):
+                raise runner._Unavailable("发送入口重绘后输入内容已变化，未重复填写或发送。")
+        await chat.verify_click(button, "submit", "")
     if state.immediate_topic:
         await _same_document(state)
         state.query = message
     await targets.check_origin(button or control, scope.url)
     await targets.activation(button or control, writes=True, action="click" if button else "enter")
-    return button, prior
+    return button, prior, control
 
 
-async def _send(page, control, scope, message):
+async def _send(page, control, scope, message, selector=""):
     if not scope.allow_writes:
         raise runner._Unavailable("发送消息需要写入授权，未操作页面。")
     state = scope.dynamic
@@ -526,7 +570,7 @@ async def _send(page, control, scope, message):
     scope.composing = message
     before = scope.write_count
     try:
-        button, prior = await _compose(page, control, scope, message)
+        button, prior, control = await _compose(page, control, scope, message, selector)
     finally:
         scope.composing = ""
     scope.check()
@@ -549,14 +593,17 @@ async def _await_reply(page, scope, state, button, control, prior, message):
         await control.press("Enter")
     state.turns += 1
     state.status = f"第 {state.turns} 轮已发送，等待新的独立回复。"
+    pending = scope.environment.first_turn if scope.environment else None
     end = monotonic() + runner.REPLY_SECONDS
     seen, since = None, monotonic()
     while monotonic() < end:
         scope.check()
+        if pending:
+            await pending.observe(page, scope)
         # A streaming response can pause between tokens even when the
         # application exposes no busy indicator. Only a request carrying
         # this question should delay a stable reply, never a background poll.
-        latest = await _latest(page, require_complete=state.immediate_topic)
+        latest = await _latest(page, require_complete=state.immediate_topic, state=state)
         busy = (scope.reply_requests or (not state.immediate_topic and
                 await page.locator(_BUSY).filter(visible=True).count())
                 or await page.get_by_role("button", name=_STOP).count())
@@ -567,8 +614,11 @@ async def _await_reply(page, scope, state, button, control, prior, message):
             if state.immediate_topic:
                 state.title_at_reply = await cycle_environment._title(page)
                 await _same_document(state)
+            if pending:
+                await pending.confirm(page, scope)
+            if state.immediate_topic or pending:
                 await cycle_environment.verify(page, scope)
-                if await _latest(page, require_complete=True) != latest:
+                if await _latest(page, require_complete=state.immediate_topic, state=state) != latest:
                     raise runner._Unavailable("采集标题时首轮回复已变化，无法确认同时更新。")
             state.reply = latest[1]
             return ("已核对 Agent 选中状态。" if state.agent_name else "") + f"第 {state.turns} 轮已收到新的稳定回复。"
@@ -657,7 +707,7 @@ async def perform(page, scope, step):
     control = await targets._control(target)
     await targets.check_origin(control, scope.url)
     if action == "send":
-        return await _send(page, control, scope, step.value)
+        return await _send(page, control, scope, step.value, step.selector)
     if action == "download":
         state.download = None
         await targets.activation(control, writes=scope.allow_writes, action="download")

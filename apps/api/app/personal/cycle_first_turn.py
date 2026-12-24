@@ -1,0 +1,160 @@
+"""Positive evidence for a new chat whose business ID is assigned on first send.
+
+A provisional page cannot satisfy a dependency or authorize another operation.
+Keep its document and pre-existing IDs only for this browser invocation.
+"""
+from __future__ import annotations
+
+import asyncio
+from time import monotonic
+
+from . import cycle_dynamic, cycle_environment as sessions, cycle_ui_runner as runner
+
+
+# A generic home URL, a blank text area or a placeholder alone proves nothing.
+# Read application vocabulary only from the chat surface, never history rows.
+_STATE = r"""() => {
+    const visible = el => !el.closest('aside,nav,[role=navigation],[data-nasus-mask],[hidden],[inert],[aria-hidden=true]')
+        && el.checkVisibility({opacityProperty:true,visibilityProperty:true}) && el.getClientRects().length;
+    const any = css => Array.from(document.querySelectorAll(css)).some(visible);
+    if (document.readyState === 'loading' ||
+        any('input[type=password],input[autocomplete=one-time-code],[aria-busy=true],[data-streaming=true],'+
+            '[data-generating=true],[data-status=streaming],[role=progressbar]')) return '';
+    const states = Array.from(document.querySelectorAll('[data-chat-state],[data-conversation-state]'))
+        .filter(visible).flatMap(el => [el.dataset.chatState,el.dataset.conversationState].filter(Boolean));
+    if (states.some(value => !/^(new|empty|fresh)$/i.test(value))) return '';
+    if (states.length || any('[data-testid="new-chat-page"],[data-testid="new-conversation-page"],'+
+        '[data-testid="empty-chat"],[data-testid="empty-conversation"],[data-new-conversation=true]')) return 'explicit';
+    const path = /^#!?\//.test(location.hash) ? location.hash.split('?')[0] : location.pathname;
+    if (/\/(?:chats?\/new|conversations?\/new|new-chat|new-conversation)\/?$/i.test(path)) return 'route';
+    if (any('.chat-welcome,.conversation-welcome,[data-testid=chat-welcome],[data-testid=conversation-welcome],'+
+            '.chat-empty,.conversation-empty,[data-testid=chat-empty-state]')) return 'welcome';
+    return 'unknown';
+}"""
+_LOST = "首问前空白会话已变化，未继续填写或发送消息。"
+_UNBOUND = "首问已发送，未确认对应的新会话标识，未重复发送。"
+
+
+async def history(page):
+    # Observe even non-clickable rows. The stricter resume selector stays unchanged.
+    items = page.locator(":is(aside,nav,[role=navigation],[data-testid=conversation-list]) "
+                         ":is([data-chat-id],[data-conversation-id],a[href])")
+    keys = await items.evaluate_all(r"""nodes => nodes.flatMap(el => {
+        const ids = [el.dataset.chatId, el.dataset.conversationId];
+        if (el.matches('a[href]') && el.origin === location.origin) {
+            const path = /^#!?\//.test(el.hash) ? el.hash.split('?')[0] : el.pathname;
+            ids.push(path.match(/\/(?:chats?|conversations?|c)\/([A-Za-z0-9_-]{1,128})\/?$/i)?.[1]);
+        }
+        return ids.filter(Boolean);
+    })""")
+    return set(keys)
+
+
+async def _editor(page, composing):
+    target = await cycle_dynamic._candidate(page, "send", "")
+    if await target.count() != 1:
+        return False
+    return await target.evaluate("""(el, message) => {
+        const sensitive = """ + runner._SENSITIVE + """;
+        if (sensitive(el) || el.matches(':disabled,[readonly]') ||
+            el.closest('[inert],[aria-disabled=true],[aria-hidden=true],[aria-readonly=true]')) return false;
+        const value = el.matches('input,textarea') ? el.value : el.innerText;
+        return value === '' || (message && value === message);
+    }""", composing)
+
+
+class FirstTurn:
+    """Observe, pin the fresh document, then require a unique server-side identity."""
+
+    def __init__(self, env):
+        self.env = env
+        self.prior = set()
+        self.document = None
+        self.before = None
+        self.observed = ""
+        self.transition = False
+
+    async def _blank(self, page, scope):
+        signal = await page.evaluate(_STATE)
+        if not signal or scope.pending or await page.locator(sessions._MESSAGES).filter(visible=True).count():
+            return None
+        # A confirmed new-chat click may clear a known old conversation
+        # before the client assigns an ID. Blank, unlabelled home pages cannot.
+        if signal == "unknown" and not self.transition:
+            return None
+        marker = await sessions._active(page, strict=True)
+        if marker and (marker in self.prior or signal != "explicit"):
+            return None
+        title = await sessions._title(page)
+        if title is None or not sessions.placeholder(title):
+            return None
+        if self.env.initial_title is not None and title != self.env.initial_title:
+            return None
+        if not await _editor(page, scope.composing):
+            return None
+        return (signal, marker, title)
+
+    async def pin(self, page, scope):
+        await sessions._check_page(page, scope)
+        before = await self._blank(page, scope)
+        if before is None:
+            return False
+        self.prior.update(await history(page))
+        doc = await page.evaluate_handle("document")
+        await asyncio.sleep(.35)
+        await sessions._check_page(page, scope)
+        if not await doc.evaluate("d => d === document") or before != await self._blank(page, scope):
+            await doc.dispose()
+            return False
+        self.document, self.before = doc, before
+        if marker := before[1]:
+            self.env.bind(scope, marker)
+        else:
+            self.env.first_turn = self
+            self.env.emit("已确认独立空白页和唯一空输入框，发送一次首问后核验新会话标识。")
+        return True
+
+    async def verify(self, page, scope):
+        if not await self.document.evaluate("d => d === document") or scope.dynamic.turns:
+            raise runner._Unavailable(_LOST)
+        # A mode change can briefly hide the composer or send a native POST.
+        # Wait only for the page, never repeat the click, fill or submission.
+        end = monotonic() + runner.ASSERT_SECONDS
+        waiting = False
+        while True:
+            await sessions._check_page(page, scope)
+            if await sessions._active(page, strict=True) or await page.locator(
+                    sessions._MESSAGES).filter(visible=True).count():
+                raise runner._Unavailable(_LOST)
+            if self.before == await self._blank(page, scope):
+                self.prior.update(await history(page))
+                return
+            if monotonic() >= end:
+                raise runner._Unavailable(_LOST)
+            if not waiting:
+                self.env.emit("会话页面正在更新，仅重查当前空白页和输入框，不重复操作。")
+                waiting = True
+            await asyncio.sleep(.12)
+
+    async def observe(self, page, scope):
+        await sessions._check_page(page, scope)
+        if not await self.document.evaluate("d => d === document"):
+            raise runner._Unavailable(_UNBOUND)
+        marker = await sessions._active(page)
+        if marker in self.prior or (self.observed and marker != self.observed):
+            raise runner._Unavailable("首问已发送，但会话标识属于历史记录或已发生变化，未重复发送。")
+        self.observed = marker
+        return marker
+
+    async def confirm(self, page, scope):
+        end = monotonic() + runner.ASSERT_SECONDS
+        while monotonic() < end:
+            marker = await self.observe(page, scope)
+            if marker:
+                await asyncio.sleep(.25)
+                if marker == await self.observe(page, scope):
+                    self.env.bind(scope, marker)
+                    self.env.first_turn = None
+                    return
+            await asyncio.sleep(.1)
+        raise runner._Unavailable(_UNBOUND)

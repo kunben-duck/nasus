@@ -75,6 +75,9 @@ class ExWeb(original.ChatPage):
 
 @unittest.skipUnless(os.environ.get("NASUS_PERSONAL_CHROMIUM"), "Requires local Chromium.")
 class MultiOriginExWeb(unittest.TestCase):
+    handler = ExWeb
+    title = "Ex-Web 普通对话与知识问答 · P24"
+
     def setUp(self):
         self.f = test_delegate_flow.DelegationTests()
         self.addCleanup(self.f.doCleanups)
@@ -90,7 +93,7 @@ class MultiOriginExWeb(unittest.TestCase):
         self.url = self.ui.origin + PATH
 
     def server(self):
-        server = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), ExWeb))
+        server = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), self.handler))
         server.origin = f"http://127.0.0.1:{server.server_port}"
         server.chats = self.chats
         server.calls = []
@@ -122,7 +125,7 @@ class MultiOriginExWeb(unittest.TestCase):
             proposal = agent_store.detail(db, chat["id"])["messages"][1]["test_proposal"]
         link = dict(task_id=chat["id"], turn_id=chat["turn_id"])
         command = cycle_store.Delegate(**proposal, chat=link, url=self.url, login_id=identifier,
-                                       title="Ex-Web 普通对话与知识问答 · P24", environment=ENVIRONMENT,
+                                       title=self.title, environment=ENVIRONMENT,
                                        authorized=True, browser_authorized=True, allow_writes=True,
                                        prepare_sessions=True)
         f.id = f.service.dispatch(f.pid, command, new_id())["id"]
