@@ -1,5 +1,5 @@
-import { useState } from 'react'
-import type { Action, Cycle } from './cycles'
+import { lazy, Suspense, useState } from 'react'
+import type { Action, Cycle, PreparationReport } from './cycles'
 import { cycleRoles } from './nodeOutput'
 import { ClarificationPanel, DecisionHistory } from './ClarificationPanel'
 import {
@@ -8,6 +8,8 @@ import {
   type Acceptance, type Delegation, type DesignCheck, type FieldDiagnostic,
 } from './delegation'
 import './delegation.css'
+
+const MarkdownRenderer = lazy(() => import('../shared/ui/MarkdownRenderer'))
 
 type Controls = {
   cycle: Cycle; disabled: boolean
@@ -239,6 +241,35 @@ function WriteGrant({ cycle, send, disabled }: Controls) {
   </details>
 }
 
+function PreparationDiagnostic({ report }: { report: PreparationReport }) {
+  const [expanded, expand] = useState(false)
+  function download() {
+    const link = document.createElement('a')
+    link.href = URL.createObjectURL(new Blob([report.markdown], { type: 'text/markdown;charset=utf-8' }))
+    link.download = 'nasus-测试准备诊断-' + report.run_id.slice(0, 12) + '-' + report.at.replace(/\D/g, '') + '.md'
+    link.click()
+    window.setTimeout(() => URL.revokeObjectURL(link.href), 30000)
+  }
+  return <section className={report.current ? 'dgGap' : 'dgHistory'} aria-label="测试准备诊断">
+    <div className="cyLine">
+      <strong>{report.current ? '测试准备诊断报告' : '上次准备受阻时的诊断报告'}</strong>
+      <small>{new Date(report.at).toLocaleString()}</small>
+      <button type="button" className="cyPush cyLink" onClick={download}>
+        <i aria-hidden="true">download</i>下载诊断报告</button>
+    </div>
+    {report.current && <>
+      <p role="status">本轮未执行用例，不能准出。直接受限 {report.direct} 项，连带影响 {report.dependent} 项。</p>
+      <p>{report.next_step}</p>
+    </>}
+    <details onToggle={e => expand(e.currentTarget.open)}>
+      <summary>查看诊断详情与处理建议</summary>
+      {expanded && <div className="cyReport taskMarkdown">
+        <Suspense fallback={<pre>{report.markdown}</pre>}><MarkdownRenderer content={report.markdown} /></Suspense>
+      </div>}
+    </details>
+  </section>
+}
+
 function CoverageGaps({ data, lines }: { data: Delegation; lines: number[] }) {
   if (!hasCoverageGap(data)) return null
   const gaps = data.deferred_criteria ?? []
@@ -274,6 +305,7 @@ export function DelegateProgress({ cycle, inspect, ...controls }: Controls & Ins
           <span>{i < current ? <i aria-hidden="true">check</i> : i + 1}</span>{label}
         </li>)}
     </ol>
+    {cycle.preparation_report && <PreparationDiagnostic key={cycle.preparation_report.at} report={cycle.preparation_report} />}
     <details className="dgAssessment">
       <summary>需求分析与测试设计 · v{data.design_revision} · {data.criteria.length + (data.deferred_criteria?.length ?? 0)} 项验收条件 · {data.risks.length} 项风险
         {!!restored && <> · {restored} 项采用原文</>}
@@ -330,7 +362,7 @@ export function DelegateProgress({ cycle, inspect, ...controls }: Controls & Ins
         </section>)}
       </div>
     </details>}
-    {!canRedesign(data) && <CoverageGaps data={data} lines={lines} />}
+    {!canRedesign(data) && !cycle.preparation_report?.current && <CoverageGaps data={data} lines={lines} />}
     <WriteGrant key={JSON.stringify([cycle.id, cycle.runs?.at(-1)?.id, data.design_id, data.design_revision,
       cycle.origin, cycle.entry_path, cycle.build, cycle.allow_writes])} cycle={cycle} {...controls} />
     {needsInput && <Decision key={cycle.id + '/' + cycle.revision} cycle={cycle} lines={lines} {...controls} />}
@@ -393,7 +425,7 @@ function Decision({ cycle, disabled, send, lines }: Controls & { lines: number[]
     </>}
     {continuation?.action === 'retry' && <p>{unknown
       ? '重试可能重复计费，请先核对上次调用记录。' : limited
-      ? '请先核对上方各场景的受限原因。普通重试沿用原授权，不会自动增加写入权限。' : '请核对错误后再重试，nasus 会从未完成的节点继续。'}</p>}
+      ? '请先核对上方各场景的受限原因。普通重试会重新评估需求，沿用原授权。' : '请核对错误后再重试，nasus 会从未完成的节点继续。'}</p>}
     <p>{!canContinue && '校验通过后将按原授权自动执行。'}模型调用可能计费。{cycle.allow_writes && '本次任务允许写入或删除数据。'}</p>
     <div className="cyLine">
       {continuation && <button type="button" className="primary" disabled={!!note}

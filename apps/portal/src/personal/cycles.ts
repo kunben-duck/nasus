@@ -121,7 +121,12 @@ export type Issue = {
   state: 'pending' | 'open' | 'working' | 'fixed' | 'reopened' | 'closed'; owner: string
   history: { at: string; build: string; text: string; run_id: string; kind?: string }[]
 }
+export type PreparationReport = {
+  current: boolean; run_id: string; at: string; stage: Exclude<Delegation['stage'], 'execution'>
+  direct: number; dependent: number; next_step: string; markdown: string
+}
 export type Cycle = CycleSummary & {
+  preparation_report?: PreparationReport
   can_grant_writes?: boolean; write_grant_pending?: boolean
   chat?: { task_id: string; turn_id: string }
   delegation?: Delegation

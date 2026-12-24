@@ -48,6 +48,25 @@ def _mode(rule, steps):
     return "fresh"
 
 
+def _independent(d, identity, rule, steps):
+    env = dict(instance=identity, mode=_mode(rule, steps))
+    if env["mode"] == "fresh" and d.get("dialogue_contract") and not d.get("answers"):
+        from . import cycle_environment, delegate_dialogue
+        if title := delegate_dialogue.initial_title(d["requirement"]):
+            if not cycle_environment.placeholder(title):
+                raise Conflict("初始标题不是可核对的新会话默认标题。")
+            env["initial_title"] = title
+    return env
+
+
+def submission(rule, steps):
+    """Compare the submitted data and preceding operations, never the proposed assertion text."""
+    if steps and steps[0]["method"] == "UI" and conversation(rule, steps):
+        actions = tuple((s["action"], s["selector"], s["value"]) for s in steps
+                        if s["action"] not in {"open", "capture"} and not s["action"].startswith("expect_"))
+        return _mode(rule, steps), actions
+
+
 def _reject(scene, code, reason):
     if scene["status"] == "ready":
         scene.update(status="blocked", code=code, reason=reason,
@@ -98,7 +117,7 @@ def layout(cycle, scenes):
                 _reject(scene, "ambiguous_session", "前置场景指向多个会话，无法唯一确定应续用的实例。")
                 continue
             env = (dict(instance=next(iter(parents)), mode="continue") if parents else
-                   dict(instance=identity, mode=_mode(rule, steps)))
+                   _independent(d, identity, rule, steps))
             scene.update(environment=env, access="write")
         order.done(*wave)
 
@@ -126,9 +145,9 @@ def expected(cycle, case):
     if env["mode"] == "continue":
         parents = {s["environment"]["instance"] for s in d["scenarios"]
                    if s["id"] in scene["depends_on"] and s.get("environment") and s["status"] == "ready"}
-        if parents != {env["instance"]} or env["instance"] == scene["id"]:
+        if set(env) != {"instance", "mode"} or parents != {env["instance"]} or env["instance"] == scene["id"]:
             raise Conflict("待续用的会话与前置场景不一致。")
-    elif env != dict(instance=scene["id"], mode=_mode(source, steps)):
+    elif env != _independent(d, scene["id"], source, steps):
         raise Conflict("独立测试会话与验收条件不一致。")
     return dict(env)
 

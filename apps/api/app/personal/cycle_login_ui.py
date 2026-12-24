@@ -97,7 +97,7 @@ class _Traffic(runner._Traffic):
 
             # Playwright uses this tab's own context. Disallow all automatic
             # retries and redirects; do not extract any session material.
-            response = await route.fetch(max_redirects=0, max_retries=0, timeout=runner.ACTION_SECONDS * 1000)
+            response = await route.fetch(max_redirects=0, max_retries=0, timeout=self.request_seconds(req) * 1000)
             try:
                 status = response.status
                 if status in (401, 403, 419, 440) or 300 <= status < 400 and req.resource_type in self.observe_reads:

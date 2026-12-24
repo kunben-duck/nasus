@@ -7,7 +7,8 @@ from . import (agent_service, controller_actions, controller_plan, cycle_executi
                cycle_store as store,
                delegate_acceptance as acceptance, delegate_batch, delegate_checks as checks, delegate_clarify,
                delegate_contract, delegate_coverage, delegate_decision_review, delegate_decisions as decisions, delegate_grant,
-               delegate_dependencies, delegate_design as design, delegate_environment, delegate_explore, delegate_html, delegate_strategy,
+               delegate_dependencies, delegate_design as design, delegate_dialogue, delegate_environment,
+               delegate_explore, delegate_html, delegate_strategy,
                delegate_model as model, delegate_planning,
                delegate_recovery, delegate_repair as repair, delegate_scope as scope,
                delegate_store as state, model_diagnostics, node_output, planning, provider)
@@ -72,6 +73,8 @@ class Node:
                     kwargs["output_limit"] = limit
                 if function is delegate_strategy.design:
                     kwargs["allow_writes"] = self.cycle["allow_writes"]
+                if function is model.review and self.cycle["delegation"].get("dialogue_contract"):
+                    kwargs["fresh_dialogues"] = True
                 if function is model.review and (work.get("review_parts")
                                                   or self.cycle["delegation"].get("deferred_criteria")):
                     kwargs["partitioned"] = True
@@ -236,6 +239,14 @@ def _analysis(service, cycle, d, work, brief):
         assessment = dict(criteria=[probe["source"]], questions=[], risks=[],
                           summary="已识别单次匿名 GET。检查 HTTP 200、text/html 媒体类型和正文中的 HTML 标记。")
         repair.note(d, quality, "本机按原文核对可用性。超时 5 秒，不跟随重定向，不重试。仅保留脱敏的开头片段。")
+    elif not delta and (dialogues := delegate_dialogue.contract(cycle)):
+        controller_plan.require(cycle, "ui-automation")
+        evidence = collect()
+        work["independent"] = dialogues
+        d["dialogue_contract"] = True
+        assessment = dict(criteria=[row["source"] for row in dialogues], questions=[], risks=[],
+                          summary=f"已按首问合并 {len(dialogues)} 个独立对话场景，每个场景只发送一次。")
+        quality.output("按授权分别准备空白会话。记录发送前的标题，核对本轮新回复和同一会话的标题变化。")
     elif not delta and (query := delegate_contract.visible_query(cycle)):
         evidence = collect()
         work["independent"] = [query]

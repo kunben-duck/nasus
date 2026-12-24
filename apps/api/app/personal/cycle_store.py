@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, field_validator
 
-from . import chat_cycle, cycle_events, cycle_login, cycle_quality, cycle_runner, cycle_ui
+from . import chat_cycle, cycle_events, cycle_login, cycle_quality, cycle_runner, cycle_ui, preparation_report
 from .agent_cases import EFFECTIVE_CASES
 from .design import Contract
 from .storage import Conflict, encode, new_id, one
@@ -262,6 +262,7 @@ def stale(db, cycle):
 
 def detail(db, project, identifier):
     cycle = get(db, project, identifier)
+    preparation_report.restore(cycle)
     if cycle.get("delegation"):
         from . import delegate_grant, model_diagnostics
         if cycle.get("_pending_write_grant"):
@@ -298,6 +299,8 @@ def detail(db, project, identifier):
                          issue="旧版未能补齐测试步骤，可沿用已有回答重新推导操作与断言。")
             else:
                 d.update(can_recheck=True, issue="检测到旧版澄清记录，可直接复核之前的回答，无需重复填写。")
+    if diagnostic := cycle.get("_preparation_report"):
+        cycle["preparation_report"] = dict(diagnostic, current=preparation_report.stopped(cycle))
     return {k: v for k, v in cycle.items() if not k.startswith("_")}
 
 
@@ -475,6 +478,7 @@ def check_action(db, cycle, command):
 
 def act(db, cycle, command, *, logins=None):
     check_action(db, cycle, command)
+    preparation_report.restore(cycle)
     kind, note, state = command.action, command.note.strip(), cycle["status"]
     run = cycle["runs"][-1]
     if kind == "grant_writes":

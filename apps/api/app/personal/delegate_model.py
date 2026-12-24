@@ -49,6 +49,8 @@ _QUALITY = (
     'evidence 从 requirement 逐段逐字提取完整依据，允许跨段、跨用户补充。相关操作、数据和预期必须齐全，'
     '禁止拼造新句。单句完整时只引一段。相互冲突的原文一并列出，写清缺少或冲突的具体事实。'
     '引用排版或表述差异、标点、技术配置及模型输出格式由本机处理，不能据此要求用户澄清。'
+    '同一次提交的模式切换、发送、回复与标题检查合成一条，保留完整触发语句。'
+    '步骤与断言要逐字引用，勿将环境说明拆成独立验收条件。保留明确的业务前置约束与依赖。'
     '没有独立预期的点击、填值等动作与最终结果合为一条。仅解释步骤、说明范围的补充不得单列为验收条件。'
     '可选改进和不影响本轮执行的风险只写入 risks。questions 最多 5 个，无阻塞项时返回 []。'
     '不得将猜测、示例或风险当作预期。不要输出工具调用、执行指令或准出结论。'
@@ -243,11 +245,16 @@ REVIEW_SIZE = 16
 
 def review(config: ModelConfig, key: str, requirement: str, rows: list,
            meter=None, *, feedback: str = "", clarifications: list[dict] | None = None, output_limit=None, memory=None,
-           partitioned=False) -> dict:
+           partitioned=False, fresh_dialogues=False) -> dict:
     if not rows:
         raise ModelError("复核范围不能为空。")
     cases = [{field: row[field] for field in ("point", "source", "content")} for row in rows]
     instruction = _REVIEW
+    if fresh_dialogues:
+        instruction += ("各条用例已获授权使用各自独立的新会话，执行器核对会话标识、无历史消息及默认标题，"
+                        "记录操作前标题，切换智能体后核对选中状态和同一会话，首问只发送一次。"
+                        "无法定位标题、无法确认会话或未等到独立新回复均会记为未验证。"
+                        "上述运行时核验不必重复写入用例。仍须逐项核对原文中的业务限制和预期。")
     if partitioned:
         instruction += ("只核对所给 cases 对应的验收范围，其他场景由其他批次或本机全局覆盖检查负责。"
                         "勿因未提供其他批次用例而要求澄清，跨场景的明确冲突仍需指出。")

@@ -6,7 +6,7 @@ import re
 
 from . import (controller_plan, cycle_events, cycle_runner, cycle_store as store,
                delegate_contract, delegate_coverage, delegate_decisions as decisions, delegate_explore, delegate_html,
-               delegate_scope, skill_registry)
+               delegate_scope, preparation_report, skill_registry)
 from .storage import Conflict, one
 
 _TEMPLATE = ("environment", "build_path", "build_field", "auto_regress", "auto_bug",
@@ -38,6 +38,11 @@ def _initial():
     return dict(stage="analysis", summary="", risks=[], criteria=[], acceptance=[], strategies=[], response_unknown=False,
                 questions=[], points=[], planning_batches=[], scenarios=[],
                 review="", history_count=0, code_summary="", reused=0, generated=0, issue="")
+
+
+def _reset(d):
+    d.update(_initial())
+    d.pop("dialogue_contract", None)
 
 
 def start(db, cycle, command):
@@ -136,13 +141,13 @@ def continue_design(cycle, command):
     previous = cycle["_work"]
     if command.action == "continue_design" and not command.note.strip() and can_continue(cycle):
         cycle["_work"] = {}
-        d.update(_initial())
+        _reset(d)
         note = "沿用原需求和全部补充，本机重新核对操作和断言"
     elif command.action == "continue_design" and not command.note.strip() and can_recheck(cycle):
         redesign = design_gap(d)
         decisions.hydrate(d)
         cycle["_work"] = dict(requires=previous.get("requires", []))
-        d.update(_initial())
+        _reset(d)
         for field in ("html_probe", "exploration", "exploration_unresolved", "pending_decisions",
                       "deferred_questions", "deferred_criteria"):
             d.pop(field, None)
@@ -169,7 +174,7 @@ def continue_design(cycle, command):
             rows = [r for r in old["rows"] if (r["point"], r["source"]) not in rejected
                     and not any(rule in r["source"] or r["source"] in rule for rule in changed)]
             cycle["_work"]["cache"] = {"rows": rows, "context": old["context"]}
-        d.update(_initial())
+        _reset(d)
         d.pop("deferred_criteria", None)
         d.pop("deferred_questions", None)
         d.pop("html_probe", None)
@@ -185,7 +190,7 @@ def continue_design(cycle, command):
         work = cycle["_work"]
         if work.pop("design_stop", None):
             cycle["_work"] = dict(requires=work.get("requires", []))
-            d.update(_initial())
+            _reset(d)
             d.pop("deferred_questions", None)
             d.pop("deferred_criteria", None)
             note = "重新评估执行能力和可验证范围"
@@ -241,5 +246,9 @@ def block(db, cycle, message, *, questions=(), unknown=False):
     rid = cycle["runs"][-1]["id"]
     kind = "activity.unknown" if unknown else "activity.blocked"
     cycle_events.finish_open(db, cycle["id"], rid, kind, message)
+    if preparation_report.stopped(cycle):
+        # Freeze before a retry or grant clears the rejected strategies. No run.report or release decision.
+        cycle["_preparation_report"] = preparation_report.build(cycle, store.now())
+        store.record(cycle, "已生成测试准备诊断报告 · 本轮未执行用例", run_id=rid)
     store.record(cycle, message, run_id=rid)
     store.save(db, cycle)

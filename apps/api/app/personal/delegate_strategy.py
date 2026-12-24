@@ -246,6 +246,27 @@ def grounded(rule, brief, content, *, allow_writes=False):
     return issue is None
 
 
+def recover_literal(rule, brief, identity, code, *, allow_writes):
+    """Switch from a rejected generated expectation to a source-only UI plan.
+
+    Discard the proposed case entirely. This is limited to implementation
+    errors; never replace an objection, a permission error or a wrong target.
+    """
+    if code not in {"expected_evidence", "unverified_setup", "assertion_format", "assertion_mismatch"}:
+        return None
+    if _rule_gap(rule, allow_writes) or delegate_http._SIGNAL.search(rule):
+        return None
+    title = "原文核验 · " + identity
+    content = cycle_business.plan(rule, title)
+    if not content:
+        step = _grounded_step(rule)
+        if not step or not case_quality.quoted(step["action"], rule):
+            return None
+        content = dict(title=title, precondition="", steps=[step])
+    if not diagnose(rule, brief, content, allow_writes=allow_writes):
+        return content
+
+
 def _normalize(rule, content):
     """Repair only presentation in a new draft, then re-check the entire executable plan."""
     if re.fullmatch(r"无(?:前置条件)?[。.]?|无须设置前置条件|从授权入口开始", content["precondition"].strip()):

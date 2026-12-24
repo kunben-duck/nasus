@@ -16,6 +16,8 @@ from .storage import Conflict
 
 ASSERT_SECONDS = 5.0
 ACTION_SECONDS = 8.0
+REPLY_SECONDS = 30.0
+TITLE_SECONDS = 15.0
 LIVE_INTERVAL = 0.35
 _MAX_RESOURCE = 8 * 1024 * 1024
 _READ = {"GET", "HEAD", "OPTIONS"}
@@ -92,6 +94,13 @@ class _Traffic:
         self.problem = "浏览器用例不支持 WebSocket，已阻止连接。"
         await route.close()
 
+    def request_seconds(self, req):
+        # Bound model-backed requests separately from ordinary navigation. A
+        # longer assertion wait alone cannot save a request aborted by routing.
+        if self.dynamic and self.dynamic.chat_started and req.resource_type in {"xhr", "fetch", "eventsource"}:
+            return REPLY_SECONDS
+        return ACTION_SECONDS
+
     async def handle(self, route):
         from playwright.async_api import Error
         write = route.request.method not in _READ
@@ -143,7 +152,7 @@ class _Traffic:
             request = httpx.Request(req.method, url, headers=headers, content=req.post_data_buffer,
                                     extensions={"sni_hostname": url.raw_host.decode("ascii")})
             request.url = url.copy_with(host=self.ip)
-            async with asyncio.timeout(ACTION_SECONDS):
+            async with asyncio.timeout(self.request_seconds(req)):
                 response = await self.transport.handle_async_request(request)
                 try:
                     status = response.status_code
@@ -269,6 +278,7 @@ async def _drive(page, origin, step, target, scope, live):
     scope.check()
     await scope.check_page(page)
     automatic = isinstance(step, cycle_ui.Intent)
+    dynamic = automatic and scope.dynamic and scope.dynamic.action in cycle_dynamic.ACTIONS
     unclear = ("无法确认唯一的页面目标，请核对用例描述和页面状态。" if automatic else
                "无法确认唯一的断言目标，请核对选择器。")
     assertion = step.action.startswith("expect_")
@@ -278,7 +288,7 @@ async def _drive(page, origin, step, target, scope, live):
             await cycle_environment.verify(page, scope)
         if automatic and scope.dynamic and assertion:
             await scope.dynamic.check_upload(scope)
-        if automatic and step.action in cycle_dynamic.ACTIONS:
+        if dynamic:
             scope.anchor = None
             return await cycle_dynamic.perform(page, scope, step)
         if scope.anchor and step.action == "expect_text":
@@ -286,7 +296,7 @@ async def _drive(page, origin, step, target, scope, live):
         if automatic and scope.explored_path and step.action == "click":
             result = await cycle_targets.perform(page, origin, step.model_dump(), target, explored_path=scope.explored_path)
         elif automatic:
-            result = await cycle_targets.perform(page, origin, step.model_dump(), target)
+            result = await cycle_targets.perform(page, origin, step.model_dump(), target, dialogue=scope.dynamic)
         else:
             result = await _perform(page, origin, step, target)
         if not assertion:
@@ -296,7 +306,8 @@ async def _drive(page, origin, step, target, scope, live):
 
     job = asyncio.create_task(action())
     try:
-        async with asyncio.timeout(ACTION_SECONDS + 1):
+        extra = scope.dynamic.wait_seconds() if dynamic else 0
+        async with asyncio.timeout(ACTION_SECONDS + extra + 1):
             while not job.done():
                 await asyncio.wait([job], timeout=LIVE_INTERVAL)
                 scope.check()
@@ -307,7 +318,7 @@ async def _drive(page, origin, step, target, scope, live):
             await cycle_environment.verify(page, scope)
         if not scope.permitted(httpx.URL(page.url)):
             raise _Unavailable("测试已离开授权页面，未继续执行。")
-        if automatic and step.action in cycle_dynamic.ACTIONS:
+        if dynamic:
             return "passed", message
         if assertion and scope.anchor:
             if step.action == "expect_text":
@@ -327,7 +338,7 @@ async def _drive(page, origin, step, target, scope, live):
                 raise _Unavailable("断言目标已失效。") from None
         return "failed", "页面结果与预期不符。"
     except (Error, TimeoutError, httpx.InvalidURL):
-        if automatic and step.action in cycle_dynamic.ACTIONS:
+        if dynamic:
             return "unverified", "页面已变化或操作超时，结果未确认，未重复执行。"
         if automatic:
             return "unverified", "页面加载或操作未完成，请核对用例描述和当前画面。"
@@ -356,8 +367,11 @@ async def _discover(page, step, scope, snapshot):
     scope.check()
     if cycle_business.requires_write([step]) and "POST" not in scope.methods:
         raise _Unavailable("此操作需要写入授权，未操作页面。")
-    if step.action in cycle_dynamic.ACTIONS:
-        task = asyncio.create_task(cycle_dynamic.resolve(page, step.action, step.selector, scope.dynamic))
+    action = scope.dynamic.action if scope.dynamic else step.action
+    if scope.dynamic and action == "click" and scope.dynamic.agent_name == step.selector:
+        action = "agent_choice"
+    if action in cycle_dynamic.ACTIONS or action == "agent_choice":
+        task = asyncio.create_task(cycle_dynamic.resolve(page, action, step.selector, scope.dynamic))
     else:
         task = asyncio.create_task(cycle_targets.resolve(page, step.model_dump()))
     try:
@@ -435,7 +449,8 @@ async def _prepare(page, scope, steps, case, snapshot):
     env.emit = notify
     task = asyncio.create_task(env.prepare(page, scope, steps))
     try:
-        async with asyncio.timeout(3 * ACTION_SECONDS):
+        extra = REPLY_SECONDS + TITLE_SECONDS if env.mode == "existing" else 0
+        async with asyncio.timeout(3 * ACTION_SECONDS + extra):
             while not task.done():
                 await asyncio.wait([task], timeout=LIVE_INTERVAL)
                 scope.check()
@@ -459,7 +474,7 @@ async def _execute_steps(page, scope, origin, steps, progress, frame, case=None)
             raise InterruptedError("cycle stopped")
         target = None
         if scope.dynamic:
-            scope.dynamic.begin(step, steps)
+            scope.dynamic.begin(step, steps, case)
 
         async def snapshot(phase):
             status = scope.dynamic.status if scope.dynamic else ""

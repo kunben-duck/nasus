@@ -642,3 +642,26 @@ test('concurrent output fragments stay with their own node and message', () => {
   assert.deepEqual(latestActivities(updates, 'r').map(([, node]) => node.detail), ['校验地址', '配送范围'])
   assert.equal(latestActivities([...updates, { ...a, item_id: 'next', text: '已复核' }], 'r')[0][1].detail, '已复核')
 })
+
+test('P19 preparation diagnostics stay separate from execution and preserve retry and consent controls', async t => {
+  const render = await progressRenderer(t)
+  const preparation_report = {
+    current: true, run_id: 'run1', at: '2026-01-01T01:00:00Z', stage: 'planning', direct: 2, dependent: 3,
+    next_step: '先处理直接原因', markdown: '# 测试准备诊断报告\n\n待核对',
+  }
+  const cycle = {
+    status: 'blocked', revision: 1, preparation_report, runs: [{ id: 'run1', report: null }], cases: [],
+    origin: 'http://127.0.0.1', entry_path: '/chat', allow_writes: true, can_grant_writes: true,
+    delegation: {
+      stage: 'planning', design_revision: 1, requirement: '对话', risks: [], criteria: [], points: [],
+      answers: [], questions: [], deferred_questions: ['尚未验证'], issue: '没有可执行场景',
+    },
+  }
+  const page = render(cycle)
+  assert.match(page, /测试准备诊断报告.*下载诊断报告.*本轮未执行用例，不能准出。直接受限 2 项，连带影响 3 项。.*先处理直接原因/s)
+  assert.match(page, /补充独立会话准备授权.*确认补充授权并继续.*授权重试测试准备/s)
+  assert.doesNotMatch(page, /签署准出|已执行用例|本次运行满足客观检查条件/)
+  const queued = render({ ...cycle, status: 'queued', preparation_report: { ...preparation_report, current: false } })
+  assert.match(queued, /上次准备受阻时的诊断报告.*下载诊断报告/s)
+  assert.doesNotMatch(queued, /本轮未执行用例|先处理直接原因|授权重试测试准备/)
+})

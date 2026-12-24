@@ -297,7 +297,7 @@ async def _control(target):
     return control
 
 
-async def perform(page, origin: str, step: dict, target, *, explored_path=""):
+async def perform(page, origin: str, step: dict, target, *, explored_path="", dialogue=None):
     """Apply exactly one bounded intent. Only objective assertion mismatches fail."""
     from playwright.async_api import Error
     action = step["action"]
@@ -315,7 +315,10 @@ async def perform(page, origin: str, step: dict, target, *, explored_path=""):
                     (!el.target || el.target === '_self') && !el.closest('[data-nasus-mask]')
                 """, [origin + explored_path, step["selector"]]):
                     raise runner._Unavailable("入口链接已变化，未点击未核对的目标。")
-                return await click(control)
+                destination = await click(control)
+                if dialogue and step["selector"] == dialogue.agent_trigger:
+                    dialogue.agent_button = control
+                return destination
             elif action == "fill":
                 await control.fill(step["value"])
             elif action == "select":

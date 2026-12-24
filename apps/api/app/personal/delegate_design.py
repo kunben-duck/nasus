@@ -295,6 +295,16 @@ def advance(service, cycle, d, work, brief):
     for item in items:
         identity = item["id"]
         result = proposed[identity]
+        if (correcting and result["verdict"] == "unsupported" and result.get("retryable")
+                and result.get("code") == retries[identity]["code"]):
+            # A second identical grounding failure is not helped by a third
+            # model request. Try the exact source and run every check again.
+            recovered = strategy.recover_literal(item["rule"], brief, identity, result["code"],
+                                                 allow_writes=cycle["allow_writes"])
+            if recovered:
+                result = dict(verdict="designed", content=recovered, source="local",
+                              reason="重复纠错仍无法核验，已从本项原文重建操作和断言。")
+                designer.output(f"{identity} · {result['reason']}")
         verdict, reason = result["verdict"], result["reason"]
         prior = next((s for s in d.get("strategies", []) if s["id"] == identity), {})
         history = list(prior.get("history", []))

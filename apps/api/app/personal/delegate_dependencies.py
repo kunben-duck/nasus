@@ -10,9 +10,10 @@ from . import (case_quality, cycle_business, cycle_intent, delegate_contract, de
                delegate_environment, delegate_http)
 
 _ID = re.compile(r"(?<![\w/-])AC-(\d{3,})(?![\d/])|第\s*(\d+)\s*条验收条件", re.ASCII | re.I)
-_SCENE = re.compile(r"场景\s*(\d+)")
-_HEADING = re.compile(r"^\s*(?:[-*#]+\s*|\d+\s*[.、)）]\s*)?(?:(?:AC-\d{3,}|验收条件\s*\d*)\s*[:：、.]\s*|"
-                      r"场景\s*(\d+)(?:\s*[:：、.]\s*|\s++(?!(?:的|成功|执行|完成|失败|通过|之后|返回|结果))))?", re.I)
+_NUMBER = r"(?:\d+|[一二三四五六七八九十]{1,3})"
+_SCENE = re.compile(rf"场景\s*({_NUMBER})(?![一二三四五六七八九十\d])")
+_HEADING = re.compile(rf"^\s*(?:[-*#]+\s*|\d+\s*[.、)）]\s*)?(?:(?:AC-\d{{3,}}|验收条件\s*{_NUMBER}?)\s*[:：、.]\s*|"
+                      rf"场景\s*({_NUMBER})(?:\s*[:：、.]\s*|\s++(?!(?:的|成功|执行|完成|失败|通过|之后|返回|结果))))?", re.I)
 _PREVIOUS = re.compile(r"上一步|上一(?:个)?(?:场景|用例|条件|请求|步骤)|前一(?:个)?(?:场景|步骤)|"
                        r"上述(?:查询|操作|步骤|场景|请求|结果)|前述(?:查询|操作|场景)|\bprevious step\b", re.I)
 _ENDPOINT = re.compile(r"(?<![a-z])(?:GET|POST|PUT|PATCH|DELETE)\s+(/[^\s，,；;。{}<>#*]*)", re.I)
@@ -277,8 +278,19 @@ def analyze(cycle, pending=()):
     return d["scenarios"]
 
 
-def _scope(d, pending, scenes):
+def _dialogue_scope(cycle, scenes):
+    """Exempt only the setup already accounted for by the complete host-side contract."""
+    d = cycle["delegation"]
+    if not d.get("dialogue_contract") or d.get("answers") or not delegate_environment.enabled(cycle):
+        return False
+    from . import delegate_dialogue
+    rows = delegate_dialogue.contract(cycle)
+    return bool(rows) and [r["source"] for r in rows] == [s["rule"] for s in scenes.values()]
+
+
+def _scope(cycle, pending, scenes):
     """Distinguish a scoped exclusion from a rule that changes every operation."""
+    d = cycle["delegation"]
     if (not d.get("p7") or d.get("exploration") or d.get("html_probe")
             or not pending or any(not p["criteria"] or not set(p["criteria"]) <= scenes.keys() for p in pending)):
         return "尚未定位受影响的验收条件，不能安全拆分。"
@@ -295,10 +307,15 @@ def _scope(d, pending, scenes):
                     if scenes[key]["status"] == "ready":
                         _blocked(scenes[key], "scope_excluded", "已有业务决策将此项排除。", "保留该决策，不自动扩大执行范围。")
     assigned = {s.strip() for scene in scenes.values() for s in scene["rule"].splitlines()}
+    verified_setup = _dialogue_scope(cycle, scenes)
     for text in [d["requirement"], *d["answers"]]:
         for line in text.splitlines():
             line = line.strip()
             if not line or delegate_coverage.scope_only(line, count=len(scenes)):
+                continue
+            # A fresh parse accounted for every line above. Labels and setup notes
+            # such as “每个场景只提问一次” constrain the verified plan, not its peers.
+            if verified_setup and line not in assigned:
                 continue
             plain = cycle_intent._QUOTE.sub("", line)
             if _GLOBAL.search(plain):
@@ -317,6 +334,28 @@ def _scope(d, pending, scenes):
                 if scenes[key]["status"] == "ready":
                     _blocked(scenes[key], "scope_excluded", "本场景关联了范围限制或排除说明。", "按已确认范围保留缺口。")
     return ""
+
+
+def _sources(d, scenes):
+    """Accept whole evidence lines, including independently labelled turns on one line."""
+    def forms(line):
+        return {part.strip().rstrip("。.；;") for part in (line, _HEADING.sub("", line, count=1))}
+
+    originals = set()
+    bound = {scene["rule"].strip().rstrip("。.；;") for scene in scenes.values()}
+    for line in delegate_coverage.evidence_text(d["requirement"]).splitlines():
+        originals.update(forms(line))
+        # Never lift a query out of its setup or split off one of its assertions.
+        # Every sentence on this line must have its own complete, typed action.
+        if _RESTRICT.search(cycle_intent._QUOTE.sub("", line)):
+            continue
+        clauses = list(delegate_coverage._clauses(line))
+        if len(clauses) < 2:
+            continue
+        parts = [forms(clause) & bound for clause in clauses]
+        if all(len(choices) == 1 and cycle_business.plan(next(iter(choices)), "") for choices in parts):
+            originals.update(*parts)
+    return originals
 
 
 def _candidate(cycle, scene, brief, drafts, derive, plans):
@@ -402,7 +441,7 @@ def _candidate(cycle, scene, brief, drafts, derive, plans):
                         "保留完整业务前提，待控件、输入和验证结果可核对后复测。")
 
 
-def _isolate_writes(scenes, resources):
+def _isolate_writes(scenes, resources, plans, prepare_sessions):
     """A write cannot be lifted out of a prerequisite chain or shared state."""
     targets, groups = resources
     downstream = {parent: s["id"] for s in scenes.values() for parent in s["depends_on"]}
@@ -418,8 +457,32 @@ def _isolate_writes(scenes, resources):
             continue
         peer = next((other for target in sorted(targets[key]) for other in groups[target] if other != key), None)
         if peer:
-            _blocked(scene, "shared_target", f"写入与 {peer} 共用操作目标或业务状态，不能保证相互独立。",
-                     "保留整组场景，待共享状态和操作顺序可核验后再执行。")
+            advice = "保留整组场景，待共享状态和操作顺序可核验后再执行。"
+            if (not prepare_sessions and plans[key][0]["method"] == "UI"
+                    and delegate_environment.conversation(scene["rule"], plans[key])):
+                advice = "若各场景应在独立会话中执行，请核对并补充独立会话准备授权。普通重试沿用原授权。"
+            _blocked(scene, "shared_target", f"写入与 {peer} 共用操作目标或业务状态，不能保证相互独立。", advice)
+
+
+def _check_submissions(cycle, scenes, plans):
+    """Separate sessions still must not repeat a single submission split across ACs."""
+    if not any(s.get("environment") for s in scenes.values()):
+        return
+    submissions = defaultdict(list)
+    for identity, scene in scenes.items():
+        steps = plans.get(identity)
+        # A deferred scenario may describe the exact same action under another name.
+        # These steps are only for comparison, never a candidate or a permission.
+        if steps is None and (content := cycle_business.plan(scene["rule"], "")):
+            steps = cycle_intent.plan(content, cycle["entry_path"])
+        if key := delegate_environment.submission(scene["rule"], steps):
+            submissions[key].append(scene)
+    for group in submissions.values():
+        if len(group) > 1:
+            for scene in group:
+                if scene["status"] == "ready":
+                    _blocked(scene, "ambiguous_case", "多项验收条件对应同一次会话提交，不能重复发送。",
+                             "将同一次提交的回复与标题检查合并为一个场景后重新核验。")
 
 
 def select(cycle, pending, *, derive=False):
@@ -428,14 +491,13 @@ def select(cycle, pending, *, derive=False):
     if not d.get("acceptance") or len(d["acceptance"]) != len(d["criteria"]):
         return []
     scenes = {s["id"]: s for s in analyze(cycle, pending)}
-    if issue := _scope(d, pending, scenes):
+    if issue := _scope(cycle, pending, scenes):
         for scene in scenes.values():
             if scene["status"] == "ready":
                 _blocked(scene, "scope_uncertain", issue, "保留完整范围，待限制可定位后重新核验。")
         return []
     brief = "\n".join([d["requirement"], *d["answers"]])
-    original = {text.strip().rstrip("。.") for line in delegate_coverage.evidence_text(d["requirement"]).splitlines()
-                for text in (line, _HEADING.sub("", line, count=1))}
+    original = _sources(d, scenes)
     existing = defaultdict(list)
     for row in cycle.get("_work", {}).get("rows", []):
         existing[row["source"]].append(row)
@@ -444,7 +506,7 @@ def select(cycle, pending, *, derive=False):
         if scene["status"] != "ready":
             continue
         identity, rule = scene["id"], scene["rule"]
-        if not rule or any(q.strip().rstrip("。.") not in original for q in rule.splitlines()):
+        if not rule or any(q.strip().rstrip("。.；;") not in original for q in rule.splitlines()):
             _blocked(scene, "incomplete_source", "当前证据无法独立覆盖完整原文或前置条件。", "保留原文上下文后重新核验。")
             continue
         candidate = _candidate(cycle, scene, brief, existing[rule], derive, plans)
@@ -458,6 +520,7 @@ def select(cycle, pending, *, derive=False):
             for key in group:
                 _blocked(scenes[key], "ambiguous_case", "与其他场景使用相同标题或相同操作，不能独立核验。",
                          "保留同目标场景，待整组可验证后再执行。")
+    _check_submissions(cycle, scenes, plans)
     # Clarification can name a shared state missing in the original excerpt.
     # It may veto isolation but never authorize an operation or supply its data.
     notes = defaultdict(list)
@@ -470,7 +533,7 @@ def select(cycle, pending, *, derive=False):
         if card["status"] in {"missing", "conflict"}:
             notes[card["id"]].append(card.get("statement", ""))
     resources = _resources(scenes, plans, notes)
-    _isolate_writes(scenes, resources)
+    _isolate_writes(scenes, resources, plans, cycle.get("prepare_sessions"))
     _propagate(scenes, {}, resources)
     keep, deferred, rows = [], [], []
     for item in _entries(d):

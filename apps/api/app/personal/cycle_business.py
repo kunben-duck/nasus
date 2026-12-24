@@ -14,7 +14,8 @@ _CONTROL = rf"(?:{_LITERAL}|[\w-]{{1,40}}?)"
 _FIELD = rf"(?:在|向)?\s*({_CONTROL})\s*(?:的)?(?:输入框|文本框|控件|按钮)?(?:中|内|上)?"
 _KEYS = {"enter": "Enter", "回车": "Enter", "tab": "Tab", "escape": "Escape", "esc": "Escape",
          "arrowup": "ArrowUp", "arrowdown": "ArrowDown"}
-_LABEL = re.compile(r"^(?:(?:场景|验收条件)\s*\d+\s*[：:]|操作[：:])?\s*(?:当)?(?:用户|使用者)?\s*")
+_LABEL = re.compile(r"^(?:(?:场景|验收条件)\s*(?:\d+|[一二三四五六七八九十]{1,3})\s*[：:]|操作[：:])?"
+                    r"\s*(?:当)?(?:用户|使用者)?\s*")
 # Merely rendering a control named “上传” must not produce an upload operation.
 _TRIGGER = re.compile(r"上传|下载|发送|提问|拖动|拖拽|按下?\s*(?:回车|Enter|Tab|Esc|Arrow)|"
                       r"不变|未变化|发生变化|未改变|发生改变|不超过|不得超过|不能超过|≤|不大于|至多|上限|回复", re.I)
@@ -173,6 +174,23 @@ def _split(text):
             continue
 
 
+def first_turn(steps):
+    """One question with a reply and a changed conversation title, no unrelated assertions."""
+    sends = [op for op in steps if op["action"] == "send"]
+    if (len(sends) != 1 or not sends[0]["value"]
+            or sum(op["action"] == "expect_reply" for op in steps) != 1
+            or not any(op["action"] == "expect_changed" for op in steps)):
+        return False
+    for op in steps:
+        if op["action"] in {"open", "click", "send", "expect_reply"}:
+            continue
+        if (op["action"] not in {"capture", "expect_changed", "expect_title", "expect_length", "expect_text"}
+                or op["selector"] not in {"会话标题", "对话标题"}
+                or (op["action"] == "expect_text" and not op["value"].strip())):
+            return False
+    return True
+
+
 def draft(rule):
     """Canonical source rows. Do not assemble a partial case when a clause is ambiguous."""
     if not isinstance(rule, str) or not rule or len(rule) > 2000 or not relevant(rule):
@@ -180,6 +198,17 @@ def draft(rule):
     from . import delegate_coverage
     if delegate_coverage.evidence_text(rule) != rule:
         return None
+    # A first question, its reply and its title can be written on separate
+    # lines. Keep the actual separators in both excerpts, including newlines.
+    # Only group one complete turn. A later action must not become a check.
+    if ("\n" in rule or "。" in rule.rstrip("。")) and "回复" in rule and "标题" in rule:
+        if pair := _split(rule):
+            try:
+                ops = intent.plan(dict(steps=[pair]), "/")
+            except ValueError:
+                ops = []
+            if first_turn(ops):
+                return [pair]
     rows = []
     for clause in delegate_coverage._clauses(rule):
         if pair := _split(clause):

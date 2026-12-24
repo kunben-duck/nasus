@@ -118,6 +118,28 @@ def _restore_rules(d):
         raise Conflict("原验收条件或原文证据未通过核对，不能补充写入授权。")
 
 
+def _regroup_dialogues(cycle):
+    """Rebuild from the original brief after a pre-execution stop and a new session grant."""
+    from . import delegate_dialogue
+
+    d = cycle["delegation"]
+    if "ui-automation" not in cycle.get("_skills", {}):
+        return
+    rows = delegate_dialogue.contract(cycle)
+    if not rows:
+        return
+    # The complete original brief was just parsed without dropping any line.
+    # Never reinterpret an unresolved decision or reuse a stale generated case.
+    rules = [row["source"] for row in rows]
+    cards, pending = delegate_acceptance.prepare(d["requirement"], rules, [], retry=False)
+    if pending or not delegate_acceptance.valid(dict(d, criteria=rules, acceptance=cards)):
+        return
+    d.update(dialogue_contract=True, criteria=rules, acceptance=cards)
+    cycle["_work"].update(independent=rows)
+    cycle["_work"]["quality"]["criteria"] = rules
+    d.setdefault("repairs", []).append("已按独立会话授权重新核对原文，把同一次提问的操作和断言合并后交给独立复核。")
+
+
 def _apply(db, cycle, prepare):
     d = cycle["delegation"]
     cycle.update(allow_writes=True, prepare_sessions=prepare)
@@ -128,10 +150,13 @@ def _apply(db, cycle, prepare):
         work = cycle["_work"]
         if (work.get("design_stop") or d.get("deferred_criteria") or work.get("strategy", {}).get("unresolved")
                 or (prepare and (d.get("scenarios") or work.get("plans")))):
+            regroup = prepare and work.get("design_stop")
             _restore_rules(d)
             cycle["_work"] = dict(context=work["context"], requires=work.get("requires", []),
                                   quality=dict(summary=d["summary"], risks=d["risks"], questions=[],
                                                criteria=d["criteria"]))
+            if regroup:
+                _regroup_dialogues(cycle)
             controller_plan.reset(cycle, "保留需求分析、原文与业务决策，按补充授权重新核验测试设计")
         if cycle["status"] == "blocked":
             cycle.update(status="queued", _active=False)

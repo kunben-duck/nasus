@@ -240,7 +240,20 @@ def checklist(brief: str, criteria: list[str], *, answers=()) -> list[str]:
         if key and key not in seen and _observable(clause) and not scope_only(clause):
             rules.append(clause)
             seen.add(key)
-    sequences = [r.strip(_END) for r in clauses if ui_step(r)]
+    # A model can turn each click, reply and title observation into its own
+    # AC. Collapse only exact parts of a complete, independently recompiled
+    # sentence already included in this checklist. Keep free-standing rules.
+    sequences = []
+    assigned = {r.strip(_END) for r in rules}
+    for clause in clauses:
+        whole = clause.strip(_END)
+        if ui_step(clause):
+            sequences.append(whole)
+        elif whole in assigned and cycle_business.relevant(clause):
+            if content := cycle_business.plan(clause, ""):
+                steps = cycle_intent.plan(content, "/")
+                if sum(s["action"] == "send" for s in steps) == 1:
+                    sequences.append(whole)
     if not sequences:
         return rules
     separate = {r.strip(_END) for r in clauses}
