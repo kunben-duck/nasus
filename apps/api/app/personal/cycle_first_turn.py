@@ -100,11 +100,20 @@ class FirstTurn:
         signal = await page.evaluate(_STATE)
         if not signal or scope.pending or await page.locator(sessions._SURFACE_MESSAGES).filter(visible=True).count():
             return None
-        # A confirmed new-chat click may clear a known old conversation
-        # before the client assigns an ID. Blank, unlabelled home pages cannot.
-        if signal == "unknown" and not self.transition:
-            return None
         marker = await sessions._active(page, strict=True)
+        scene = None
+        if getattr(scope, "navigator", None):
+            from . import cycle_ui_scene
+            scene = await cycle_ui_scene.read(page)
+            if scene.prior_content:
+                return None
+        if signal == "unknown" and not self.transition:
+            # A bare page or prompt text alone cannot establish a fresh chat.
+            # A panel explicitly linked to the empty editor and containing a
+            # group of starter questions can identify a dedicated start page.
+            if marker or not scene or scene.intro != "linked_starters":
+                return None
+            signal = "starters"
         if marker and marker != self.stale and (self.flexible or marker in self.prior or signal != "explicit"):
             return None
         title = await sessions._title(page)

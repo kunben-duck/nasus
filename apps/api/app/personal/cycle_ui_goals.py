@@ -11,11 +11,16 @@ def plan(view, trace, maximum):
     available = {a for c in view["controls"] for a in c["actions"]}
     feedback = view.get("feedback", "")
     reason = ""
-    if goal == "verify_identity":
+    if goal == "locate_title":
+        objective, reason = "validate_title", "在当前会话中重新核对标题来源，不再发送问题。"
+    elif goal == "verify_identity":
         objective, reason = "bind_identity", "首问已提交，仅复查标识，不允许再次发送。"
     elif goal == "verify_new":
         objective = "confirm_transition"
-        if "proceed" in view["choices"]:
+        if "confirm_fresh" in view["choices"]:
+            objective = "evaluate_reset"
+            reason = "已找到独立切换线索，主控核实首问条件，收到回复后再核验真实标题。"
+        elif "proceed" in view["choices"]:
             if state.get("identity") == "stale":
                 reason = "旧标识仍显示，主区域已重置。首问后必须核实不同的新标识。"
             elif state.get("identity") == "fresh":
@@ -37,7 +42,9 @@ def plan(view, trace, maximum):
         objective, reason = "explore_menu", "当前目标未显示，探索未尝试的菜单入口。"
     else:
         objective, reason = "locate_target", "未定位到唯一可用的目标，等待或重新观察。"
-    if feedback == "image_rejected_use_local":
+    if feedback == "surveyed":
+        reason = "已补查可访问性角色和主区域结构，依据新观察复核当前目标。"
+    elif feedback == "image_rejected_use_local":
         reason = "图像请求被明确拒绝，改用本机比对结果重新判断。"
     elif feedback in {"page_changed", "fresh_state_changed", "invalid_choice"}:
         reason = "上次选择已失效，保留已完成操作，依据当前页面重新选择。"
@@ -52,10 +59,12 @@ class Recovery:
     attempts: dict = field(default_factory=dict)
     feedback: str = "new_clicked_once"
 
-    def choices(self, ready, visual):
+    def choices(self, ready, visual, *, assess=False, survey=False):
         result = ["stop"]
         if ready:
-            result.append("proceed")
+            result.append("confirm_fresh" if assess else "proceed")
+        if survey and not self.attempts.get("survey"):
+            result.append("survey")
         for name, limit in (("recheck", 2), ("wait", 2), ("visual", int(visual))):
             if self.attempts.get(name, 0) < limit:
                 result.append(name)
@@ -67,6 +76,24 @@ class Recovery:
         return self.attempts[action]
 
 
+def independent(proof):
+    """The same independence boundary applies before submission and at review.
+
+    Only a real change observed after the authorized click can establish a
+    deferred first turn. A visual delta alone cannot do so.
+    """
+    if "fresh_id" in proof:
+        return "stale_id" not in proof
+    if "stale_id" in proof:
+        return ({"title_reset"} <= proof and bool(proof & {"messages_cleared", "visual_changed"})
+                or {"messages_cleared", "composer_reset", "new_invitation"} <= proof)
+    if proof.intersection({"welcome", "ready", "composer_reset", "new_invitation"}):
+        return True
+    return ({"messages_cleared", "surface_changed"} <= proof or
+            "title_absent" not in proof and
+            len(proof.intersection({"title_reset", "messages_cleared", "visual_changed"})) >= 2)
+
+
 def complete(proof, provisional):
     if proof.intersection({"unchanged", "loading", "blocked", "pending_id"}):
         return False
@@ -76,9 +103,4 @@ def complete(proof, provisional):
         return not provisional and "stale_id" not in proof and bool(proof & {"prebound_id", "bound_id"})
     if not {"bound_id", "empty_editor"} <= proof:
         return False
-    if "title_absent" in proof and not proof.intersection({"welcome", "ready", "composer_reset"}):
-        return False
-    resets = proof.intersection({"title_reset", "messages_cleared", "visual_changed"})
-    if "stale_id" in proof:
-        return len(resets) >= 2 and "title_reset" in proof
-    return len(resets) >= 2 or bool(proof.intersection({"welcome", "ready", "composer_reset"}))
+    return independent(proof)

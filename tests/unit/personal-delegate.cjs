@@ -199,6 +199,23 @@ test('P36 grant labels keep old cycles distinct from observed evidence', async t
   assert.match(html, /等待会话更新，已调整观察顺序。.*继续首问.*本机画面对比.*新会话标识已出现、空白页已确认/s)
 })
 
+test('P37–P42 show the state decision, title evidence and typed provider diagnosis in context', async t => {
+  const render = await componentRenderer(t, 'UiDecisions')
+  const row = { step: 1, goal: 'verify_new', action: 'survey', outcome: 'observed', candidates: 4, prior: false }
+  const html = render({ rows: [
+    row,
+    { ...row, action: 'error', outcome: 'adapted', error_code: 'format_rejected', diagnostic: 'HTTP 400 · 格式参数被拒绝。' },
+    { ...row, action: 'confirm_fresh', outcome: 'selected', json_mode: false, output_limit: 1024,
+      evidence: ['new_invitation', 'model_confirmed', 'surveyed'], tokens: 512 },
+    { ...row, step: 5, goal: 'locate_title', action: 'locate_title', outcome: 'selected',
+      evidence: ['dynamic_title', 'title_checked'] },
+  ] })
+  assert.match(html, /补查页面结构.*调整模型请求.*format_rejected.*HTTP 400/s)
+  assert.match(html, /确认重置后继续首问.*主区域出现提问引导、模型已确认独立切换、已复查页面结构/s)
+  assert.match(html, /本机严格校验 JSON.*1024 Token.*本次 512 Token/s)
+  assert.match(html, /第 5 步 · 核对当前会话标题来源.*发现变化的标题候选、已核实当前会话标题来源/s)
+})
+
 test('P24 never submits retired origin grants from templates or old form state', () => {
   const legacy = { browser_origins: ['https://old.example.org'], browserServices: 'https://old.example.org' }
   const settings = fromDefaults({ url, ...legacy })

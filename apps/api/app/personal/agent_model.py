@@ -31,7 +31,10 @@ def post_chat(url: httpx.URL, key: str, body: dict):
 
 
 def _complete(config: ModelConfig, key: str, body: dict, role: str | None = None,
-              meter: Callable | None = None) -> AIMessage:
+              meter: Callable | None = None, *, structured: bool = False) -> AIMessage:
+    # A controller may enforce structured output locally after a gateway
+    # explicitly rejects response_format. Its JSON must never be streamed.
+    structured = structured or "response_format" in body
     url = config.chat_url()
     body["model"] = config.model
     body["stream"] = False
@@ -47,7 +50,7 @@ def _complete(config: ModelConfig, key: str, body: dict, role: str | None = None
                 # A generation node may stream counters, never its raw JSON.
                 live = node_output.wants_stream(structured=True)
             else:
-                live = (role in ("controller", "analyst") and "response_format" not in body
+                live = (role in ("controller", "analyst") and not structured
                         and node_output.wants_stream())
             data = post_chat(url, key, body | {"stream": True} if live else body)
             if not isinstance(data, dict):
@@ -60,7 +63,7 @@ def _complete(config: ModelConfig, key: str, body: dict, role: str | None = None
                 settle({k: usage[k] for k in ("prompt_tokens", "completion_tokens", "total_tokens")
                         if isinstance(usage, dict) and type(usage.get(k)) is int and usage[k] >= 0},
                        served if isinstance(served, str) and served else config.model)
-    return _parse_message(data, output_limit=body.get("max_tokens") if body.get("response_format") else None)
+    return _parse_message(data, output_limit=body.get("max_tokens") if structured else None)
 
 
 def _safe_partial(message):

@@ -125,6 +125,10 @@ async def verify(page, scope):
 async def verify_before_send(page, scope):
     env, state = scope.environment, scope.dynamic
     if env.mode == "fresh" and not state.turns:
+        if getattr(scope, "navigator", None) and not env.first_turn:
+            from . import cycle_ui_scene
+            if (await cycle_ui_scene.read(page)).prior_content:
+                raise runner._Unavailable("会话记录区已出现内容，无法确认首问前提，未发送消息。")
         baseline = env.initial_title
         if baseline is None:
             baseline = state.before.get("会话标题", state.before.get("对话标题"))

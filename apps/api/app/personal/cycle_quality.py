@@ -89,7 +89,8 @@ def _evaluate(cycle, run):
             status, summary = _result(case, row)
             if status == "passed" and cycle.get("ui_agent") and case.get("auto_ui"):
                 from . import cycle_ui_agent
-                if not cycle_ui_agent.covered(case, row.get("ui_decisions"), provisional=row.get("ui_provisional")):
+                if not cycle_ui_agent.covered(case, row.get("ui_decisions"), provisional=row.get("ui_provisional"),
+                                              title_steps=row.get("ui_title_steps")):
                     status, summary = "unverified", "缺少与浏览器步骤对应的主控模型决策证据。"
             if row and any(n["severity"] == "blocked" for n in row.get("network", [])):
                 status = "unverified"

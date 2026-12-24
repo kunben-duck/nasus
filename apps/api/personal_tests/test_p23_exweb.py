@@ -64,7 +64,9 @@ class ExWeb(original.ChatPage):
                   fetch("{ui.assets}/optional").then(()=>"unexpected", ()=>"denied")
                 ]);
               </script>"""
-            text = text.replace("<main ", extra + "<main ")
+            # The application need not have a <main> landmark.
+            start = "<main " if "<main " in text else '<div role="region"'
+            text = text.replace(start, extra + start, 1)
             text = text.replace("create.onclick=async()=>{", """create.onclick=async()=>{
               if (location.hash!=="#/home" || (await boot).join()!=="ok,denied") return;""")
             text = text.replace('fetch("/new"', f'fetch("{ui.create}/new"')

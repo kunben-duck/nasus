@@ -65,7 +65,10 @@ def run_ui(service, cycle, case, progress, frame):
         result["ui_decisions"] = navigator.trace
         if navigator.provisional:
             result["ui_provisional"] = True
-        if result["status"] == "passed" and not cycle_ui_agent.covered(case, navigator.trace, provisional=navigator.provisional):
+        if navigator.title_steps:
+            result["ui_title_steps"] = navigator.title_steps
+        if result["status"] == "passed" and not cycle_ui_agent.covered(
+                case, navigator.trace, provisional=navigator.provisional, title_steps=navigator.title_steps):
             result.update(status="unverified", summary="缺少与浏览器步骤对应的主控模型决策证据。")
     return result
 

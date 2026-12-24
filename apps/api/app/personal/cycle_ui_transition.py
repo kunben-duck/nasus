@@ -9,7 +9,8 @@ import asyncio
 from dataclasses import dataclass
 from time import monotonic
 
-from .cycle_ui_goals import Recovery
+from . import cycle_ui_scene
+from .cycle_ui_goals import Recovery, independent
 from . import (cycle_dynamic, cycle_environment as sessions, cycle_first_turn as first, cycle_ui_decision,
                cycle_ui_runner as runner, cycle_ui_sight, cycle_ui_vision as vision)
 
@@ -27,10 +28,12 @@ class Surface:
     editor: bool
     loading: bool
     blocked: bool
+    scene: cycle_ui_scene.Scene = cycle_ui_scene.Scene()
 
     def summary(self):
         return dict(title=self.title, messages=self.messages, empty_editor=self.editor,
-                    loading=self.loading, blocked=self.blocked, welcome=self.signal == "welcome")
+                    loading=self.loading, blocked=self.blocked, welcome=self.signal == "welcome",
+                    scene=self.scene.summary())
 
 
 async def _surface(page, scope, probe):
@@ -49,9 +52,11 @@ async def _surface(page, scope, probe):
         status = "mismatch"
     else:
         status = "default" if title else "empty"
-    return Surface(signal, status, bool(await page.locator(sessions._SURFACE_MESSAGES).filter(visible=True).count()),
+    scene = await cycle_ui_scene.read(page)
+    messages = scene.prior_content or bool(await page.locator(sessions._SURFACE_MESSAGES).filter(visible=True).count())
+    return Surface(signal, status, messages,
                    bool(await first._editor(page, "")), not signal or status == "loading" or bool(scope.pending),
-                   bool(await page.locator(_DIALOG).filter(visible=True).count()))
+                   bool(await page.locator(_DIALOG).filter(visible=True).count()), scene)
 
 
 def _evidence(before, after, visual, stable):
@@ -94,6 +99,7 @@ async def _view(page, scope, goal, state, choices, feedback):
     # The normal observer checks the page origin and login surface again. These
     # controls are strictly contextual. No IDs are actionable in this request.
     items = await cycle_ui_sight.observe(page, scope, "inspect")
+    state["accessible_roles"] = await cycle_ui_scene.roles(page)
     controls = [dict(id=f"s{i}", role=item.role, label=item.label, zone=item.zone, actions=[])
                 for i, item in enumerate(items, 1)]
     return dict(goal=goal, state=state, choices=choices, feedback=feedback, recent=scope.navigator.recent[-6:],
@@ -171,6 +177,7 @@ class Transition:
         self.frame = frame
         self.welcome = self.watch = None
         self.plan = Recovery()
+        self.survey = None
 
     @classmethod
     async def run(cls, page, scope, env, probe, handle):
@@ -260,15 +267,25 @@ class Transition:
         absent = current.title == "missing"
         if absent:
             evidence.add("title_absent")
+        # A newly visible, passive invitation belongs to the same main pane as
+        # the verified editor. A banner, placeholder or changed pixels alone cannot qualify.
+        if current.scene.intro and not self.before.scene.intro:
+            evidence.add("new_invitation")
+        if "messages_cleared" in evidence and (comparison["body_changed"] or comparison["layout_changed"]):
+            evidence.add("surface_changed")
         if self.plan.attempts:
             evidence.add("replanned")
+        if self.survey is not None:
+            evidence.add("surveyed")
         clean = (stable and not current.messages and not current.blocked and not current.loading
                  and current.title in {"missing", "empty", "default"}
                  and (not absent or env.initial_title is None))
         if identity == "fresh":
             # Existing-chat setup, uploads and multi-turn plans always require
             # a new business ID. They cannot proceed on deferred evidence.
-            safe = clean and (not absent or not env.can_defer or (current.editor and (welcome or ready)))
+            safe = clean and (not env.can_defer or current.editor)
+            if safe and absent and env.can_defer and not (welcome or ready):
+                evidence.add("assess_reset")
         elif not env.can_defer or not clean or not current.editor or current.signal == "active":
             safe = False
         elif identity == "stale":
@@ -278,12 +295,17 @@ class Transition:
                 const path = /^#!?\//.test(location.hash) ? location.hash.split('?')[0] : location.pathname;
                 return /\/(?:chats?|conversations?|c)\/(?!new\/?$)[^/]+\/?$/i.test(path);
             }""")
-            safe = (not on_chat and "title_reset" in evidence and
-                    (comparison["title_changed"] or "messages_cleared" in evidence))
+            safe = not on_chat and independent(evidence) and (
+                "messages_cleared" in evidence or comparison["title_changed"])
+            if safe and absent:
+                evidence.add("assess_reset")
         else:
-            proof_of_reset = bool(evidence.intersection({"welcome", "ready", "composer_reset"}))
-            safe = base or (proof_of_reset and (not absent or welcome or ready)) or (
+            established = base or welcome or ready or ("composer_reset" in evidence and not absent) or (
                 "title_reset" in evidence and ("messages_cleared" in evidence or comparison["title_changed"]))
+            safe = established or (independent(evidence) and bool(evidence & {
+                "composer_reset", "new_invitation", "surface_changed"}))
+            if safe and not established:
+                evidence.add("assess_reset")
         if safe:
             evidence.discard("unchanged")
         return evidence, bool(safe), identity
@@ -293,6 +315,10 @@ class Transition:
         probe, nav = self.probe, scope.navigator
         if await self.sample(page, scope) != sample:
             return False
+        if "assess_reset" in evidence:
+            if not independent(evidence) or not await first.same_editor(page, editor):
+                return False
+            row["evidence"].append("model_confirmed")
         if "fresh_id" in evidence:
             if after.title == "missing" and probe.env.can_defer:
                 # A preallocated ID cannot substitute for a missing precondition.
@@ -343,8 +369,13 @@ class Transition:
             current, marker, route = updated
             comparison = vision.compare(self.frame, image)
             flags, safe, identity = await self.classify(page, current, marker, comparison, updated == sample)
-            choices = plan.choices(safe, comparison["available"])
+            assess = "assess_reset" in flags
+            choices = plan.choices(safe, comparison["available"], assess=assess,
+                                   survey=not safe and not current.loading and not current.blocked)
             reason = _reason(current)
+            if current.title == "missing" and self.probe.env.initial_title is None and not safe and (
+                    current.editor and not current.messages and not current.loading and not current.blocked):
+                reason = "未定位首问前标题，也没有足够的独立会话切换证据。已保留现有页面，未发送问题。"
             if not self.probe.env.can_defer and identity != "fresh":
                 reason = "当前计划包含首问以外的操作，必须先取得新的会话标识，未继续执行。"
             elif identity == "stale" and not safe and not current.messages:
@@ -357,7 +388,10 @@ class Transition:
                          stable=updated == sample, new_clicked=True, identity=identity,
                          awaiting_first_send=self.probe.env.can_defer, welcome_seen="welcome" in flags,
                          composer_reset="composer_reset" in flags, reset_pending=not safe and not plan.attempts,
-                         obstacle=_obstacle(current, identity, updated == sample))
+                         obstacle=_obstacle(current, identity, updated == sample),
+                         evidence=sorted(flags), observations=self.survey,
+                         remaining_checks={k: n - plan.attempts.get(k, 0) for k, n in (
+                             ("wait", 2), ("recheck", 2), ("visual", 1), ("survey", 1))})
             observation = await _view(page, scope, "verify_new", state, choices, plan.feedback)
             editor = await first.editor_handle(page) if safe and current.editor else None
             diagram = vision.pair(self.frame, image) if nav.vision else None
@@ -380,14 +414,18 @@ class Transition:
                 row["diagnostic"] = "模型未确认新会话，未发送问题。" if safe else reason
                 raise runner._Unavailable(row["diagnostic"])
             nav.recent.append(action)
-            if action == "proceed":
+            if action in {"proceed", "confirm_fresh"}:
                 if await self.commit(page, scope, updated, editor, flags, row):
                     return
                 row["outcome"] = "changed"
                 plan.record("changed", "fresh_state_changed")
                 continue
             row["outcome"] = "observed"
-            if action == "visual":
+            if action == "survey":
+                self.survey = await cycle_ui_scene.survey(page)
+                plan.record(action, "surveyed")
+                nav.notify("模型选择补查主区域可访问性和控件结构，不重复新建。")
+            elif action == "visual":
                 plan.record(action, "visual_refreshed")
                 nav.notify("模型选择重新比对新建前后的画面，未重复点击。")
                 await asyncio.sleep(.35)

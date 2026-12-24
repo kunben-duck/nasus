@@ -322,6 +322,8 @@ async def _drive(page, origin, step, target, scope, live):
     job = asyncio.create_task(action())
     try:
         extra = scope.dynamic.wait_seconds() if dynamic else 0
+        if scope.navigator and dynamic and cycle_dynamic.dynamic_title(scope, step):
+            extra += scope.navigator.budget
         if scope.navigator and not assertion:
             from . import cycle_ui_agent
             if cycle_ui_agent.goal(step, scope.dynamic):
@@ -389,7 +391,7 @@ async def _discover(page, step, scope, snapshot):
         raise _Unavailable("此操作需要写入授权，未操作页面。")
     if scope.navigator:
         from . import cycle_ui_agent
-        if cycle_dynamic.capture_absence(scope, step):
+        if cycle_dynamic.capture_absence(scope, step) or cycle_dynamic.dynamic_title(scope, step):
             return None
         if cycle_ui_agent.goal(step, scope.dynamic):
             # The target is selected from a fresh observation after preview.

@@ -10,7 +10,7 @@ import re
 from time import monotonic
 
 from . import cycle_chat_controls as chat, cycle_experience, cycle_files, cycle_intent
-from . import cycle_targets as targets, cycle_ui_runner as runner
+from . import cycle_targets as targets, cycle_ui_runner as runner, cycle_ui_titles
 
 _TITLES = {"capture", "expect_title", "expect_changed", "expect_unchanged", "expect_length", "title_contains",
            "expect_topic"}
@@ -25,7 +25,8 @@ _REPLIES = chat.REPLIES
 _PLACEHOLDER = re.compile(r"^(?:(?:正在)?(?:生成|思考|回答|加载|回复|输入|处理中|连接)(?:中)?(?:回复|答案)?|"
                           r"(?:thinking|loading|typing|generating|processing)(?: response)?)?[\s.。…·]*$", re.I)
 _TITLE_LOADING = re.compile(r"^(?:正在)?(?:生成|总结|加载)(?:会话|对话)?标题(?:中)?[\s.。…·]*$")
-MASK = (_TITLE + ',' + _REPLIES + ',[role=log],[aria-live],[data-message-author-role],h1,[role=heading],'
+MASK = (_TITLE + ',' + _REPLIES + ',' + cycle_ui_titles.MASK +
+        ',[role=log],[aria-live],[data-message-author-role],h1,[role=heading],'
         '[data-role=user],[data-message-role=user],[data-author=user],.user-message,#title,[data-testid=title],'
         '[aria-label$="标题"],[aria-label$="title" i],'
         'aside,nav,[role=navigation],[data-testid=conversation-list]')
@@ -82,6 +83,8 @@ class State:
     document: object = field(default=None, repr=False)
     query: str = field(default="", repr=False)
     title_at_reply: str | None = field(default=None, repr=False)
+    observe_title: bool = False
+    title_probe: cycle_ui_titles.Probe | None = field(default=None, repr=False)
 
     notify: Callable[[str], None] | None = field(default=None, repr=False)
     notices: set[str] = field(default_factory=set, repr=False)
@@ -110,6 +113,10 @@ class State:
                 self.agent_button = None
             elif (self.agent_trigger and not self.agent_name) or step.selector == "知识问答":
                 self.agent_name = step.selector
+        if step.action == "send":
+            # Exact-title or keyword-only plans may not have a capture step.
+            self.observe_title = any(s.action in {"expect_title", "expect_text", "expect_length"}
+                                     and _CHAT_TITLE.fullmatch(s.selector) for s in steps)
         if step.action == "upload":
             same = [s for s in steps if s.source_step == step.source_step]
             # A title can remain unchanged or below the limit even if no
@@ -231,6 +238,9 @@ async def _title(page, name, capture, state=None):
     # An explicitly current row with a conversation ID is an active surface.
     current = ':is([aria-current=true],[aria-current=page]):is([data-chat-id],[data-conversation-id])'
     active = active.or_(page.locator(f'{current},{current} *'))
+    if _CHAT_TITLE.fullmatch(name):
+        excluded = f':is({cycle_environment._MESSAGES},{cycle_ui_titles.EXCLUDE})'
+        active = active.and_(page.locator(f':not({excluded},{excluded} *)'))
     labelled = match.or_(page.get_by_label(_CHAT_TITLE)).and_(active)
     marked = page.locator(_TITLE).and_(active)
     target = await chat.choose(state, "title", labelled, marked)
@@ -362,6 +372,15 @@ def capture_absence(scope, step):
             and not scope.dynamic.immediate_topic and env.initial_title is None)
 
 
+def dynamic_title(scope, step):
+    """Use only a bound first reply with an observed pre-submit baseline."""
+    env, state = scope.environment, scope.dynamic
+    return bool(scope.navigator and env and env.mode == "fresh" and env.marker and state and state.title_probe
+                and state.turns == 1 and state.reply and not state.immediate_topic
+                and state.action in {"expect_changed", "expect_title", "title_contains", "expect_length"}
+                and _CHAT_TITLE.fullmatch(step.selector))
+
+
 async def _compare(page, scope, step):
     from . import cycle_environment
     state = scope.dynamic
@@ -372,6 +391,7 @@ async def _compare(page, scope, step):
         await cycle_environment.verify(page, scope)
         if await cycle_environment._title(page) is not None:
             raise runner._Unavailable("首问前页面已出现标题，未沿用标题缺失的观察。")
+        await cycle_ui_titles.baseline(page, scope)
         state.absent_titles.add(name)
         return "已核对新会话首问前未展示标题，收到回复后须实际观察到新标题。"
     before = state.before.get(name)
@@ -380,9 +400,20 @@ async def _compare(page, scope, step):
         raise runner._Unavailable("缺少本场景操作前的对照值。")
     end = monotonic() + state.wait_seconds()
     previous, since = None, monotonic()
+    adaptive = dynamic_title(scope, step)
     while True:
         scope.check()
-        current = await _value(await resolve(page, action, name, state))
+        if adaptive:
+            elapsed = state.title_probe.elapsed
+            current = await cycle_ui_titles.read(page, scope, name)
+            end += state.title_probe.elapsed - elapsed
+            if current is None:
+                if monotonic() >= end:
+                    raise runner._Unavailable("首问后未识别到与当前会话关联且有变化的标题，未重复发送。")
+                await asyncio.sleep(.15)
+                continue
+        else:
+            current = await _value(await resolve(page, action, name, state))
         pending = (state.chat_started and _CHAT_TITLE.fullmatch(name) and action != "capture"
                    and (_PLACEHOLDER.fullmatch(current.strip()) or _TITLE_LOADING.fullmatch(current.strip())))
         if current != previous or scope.pending or pending:
@@ -404,6 +435,8 @@ async def _compare(page, scope, step):
                     raise runner._Unavailable("当前已有标题，不符合无标题的场景前提。")
             elif not current.strip() and not fresh:
                 raise runner._Unavailable("未观察到非空的原始标题，无法验证已有会话。")
+            if _CHAT_TITLE.fullmatch(name):
+                await cycle_ui_titles.baseline(page, scope)
             state.absent_titles.discard(name)
             state.before[name] = current
             return "已核对初始状态，对照值仅用于本场景。"
@@ -579,6 +612,10 @@ async def _compose(page, control, scope, message, selector):
     if state.immediate_topic:
         await _same_document(state)
         state.query = message
+    elif not state.turns and (state.title_probe or state.observe_title):
+        await cycle_ui_titles.baseline(page, scope)
+        if state.title_probe:
+            state.query = message
     await targets.check_origin(button or control, scope.url)
     await targets.activation(button or control, writes=True, action="click" if button else "enter")
     return button, prior, control

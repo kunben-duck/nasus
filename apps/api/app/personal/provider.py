@@ -93,7 +93,10 @@ class Connection(ModelConfig):
 class ModelError(Exception):
     """A safe, user-visible error. Never include response bodies or request headers."""
 
-    def __init__(self, message: str, *, unknown: bool = False):
+    def __init__(self, message: str, *, unknown: bool = False, code: str = "", status: int | None = None):
+        # Only internal categories and the HTTP status. Never copy remote error fields here.
+        self.code = code
+        self.status = status
         self.unknown = unknown
         super().__init__(message)
 
@@ -101,8 +104,9 @@ class ModelError(Exception):
 class ImageInputRejected(ModelError):
     """The gateway explicitly rejected an image part before inference."""
 
-    def __init__(self):
-        super().__init__("模型服务拒绝图像输入。")
+    def __init__(self, status: int | None = None, *, unsupported: bool = False):
+        self.unsupported = unsupported
+        super().__init__("模型服务拒绝图像输入。", code="image_rejected", status=status)
 
 
 class OutputTruncated(ModelError):
@@ -201,9 +205,9 @@ def _prepare(url: httpx.URL, key: str, body: dict) -> httpx.Request:
         port = url.port or (443 if url.scheme == "https" else 80)
         addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
         if not addresses:
-            raise ModelError("无法解析模型地址，请检查网络或 URL。")
+            raise ModelError("无法解析模型地址，请检查网络或 URL。", code="dns")
         if any(_unusable_address(ipaddress.ip_address(a[4][0])) for a in addresses):
-            raise ModelError("模型域名解析到了本机回环、链路本地或特殊用途地址，请检查 DNS。")
+            raise ModelError("模型域名解析到了本机回环、链路本地或特殊用途地址，请检查 DNS。", code="dns")
         # Pin this connection to a validated address without changing Host or TLS identity.
         accept = "text/event-stream, application/json" if body.get("stream") else "application/json"
         request = httpx.Request(
@@ -215,13 +219,13 @@ def _prepare(url: httpx.URL, key: str, body: dict) -> httpx.Request:
         request.url = url.copy_with(host=addresses[0][4][0])
         return request
     except OSError:
-        raise ModelError("无法解析模型地址，请检查网络或 URL。") from None
+        raise ModelError("无法解析模型地址，请检查网络或 URL。", code="dns") from None
     except (ValueError, TypeError, httpx.InvalidURL):
-        raise ModelError("请检查模型地址、密钥和请求格式。") from None
+        raise ModelError("请检查模型地址、密钥和请求格式。", code="configuration") from None
 
 
-def _unknown(reason: str) -> ModelError:
-    return ModelError(f"{reason}结果未知，可能已计费。不会自动重发。", unknown=True)
+def _unknown(reason: str, code: str = "transport") -> ModelError:
+    return ModelError(f"{reason}结果未知，可能已计费。不会自动重发。", unknown=True, code=code)
 
 
 def _read_completion(response: httpx.Response, *, on_delta: Callable[[str], None] | None = None):
@@ -267,11 +271,39 @@ def _read_completion(response: httpx.Response, *, on_delta: Callable[[str], None
         raise _unknown(reason) from None
 
 
+# Some OpenAI-compatible proxies have only a generic invalid_request_error.
+# Match complete, unambiguous phrases in error.message, never a substring,
+# arbitrary HTML/plain text, or a model's reply. Never store those messages.
+_NO_IMAGES = re.compile(
+    r"(?:this |the |selected |the selected |current |the current )?model does not support "
+    r"(?:images?|image inputs?|image URLs?|vision|multimodal inputs?)"
+    r"|(?:image inputs?|images?|image URLs?|vision|multimodal inputs?) (?:is|are) not supported"
+    r"(?: (?:by|for|in) (?:this|the|the selected|the current) model)?"
+    r"|invalid content type\. image_url is only supported by certain models"
+    r"|(?:该|此|当前|当前所选)?模型(?:暂)?不支持(?:图片|图像|多模态)(?:输入)?", re.I)
+_NO_FORMAT = re.compile(
+    r"(?:(?:this |the )?model does not support |(?:unsupported|unrecognized) (?:request )?parameter[: ]+)"
+    r"['\"]?response_format['\"]?"
+    r"|['\"]?response_format['\"]? is not supported(?: (?:by|for|in) this model)?"
+    r"|(?:该|此|当前)?模型(?:暂)?不支持\s*response_format(?:\s*参数)?", re.I)
+_IMAGE_PARAM = re.compile(r"(?:messages(?:\[\d+\]|\.\d+)\.content(?:\[\d+\]|\.\d+)\.)?"
+                          r"(?:image|image_url|input_image)(?:\.url)?")
+_GENERIC_ERRORS = {"", "invalid_request_error", "invalid_request", "bad_request", "unsupported_parameter",
+                   "unsupported_value", "unsupported_media_type", "invalid_value", "invalid_type"}
+
+
+def _http_error(response, code="http"):
+    return ModelError(f"模型请求失败（HTTP {response.status_code}），请检查地址、模型名、密钥和余额。",
+                      code=code, status=response.status_code)
+
+
 def _parameter_error(response: httpx.Response) -> tuple[str, str] | None:
-    """Expose only machine-readable error fields. Discard messages and partial replies."""
+    """Project a small, unambiguous rejection to a code and parameter only."""
+    receipts = {"usage", "choices", "output", "finish_reason", "tool_calls", "function_call", "refusal"}
+
     def unique(pairs):
         fields = dict(pairs)
-        if len(fields) != len(pairs):
+        if len(fields) != len(pairs) or receipts.intersection(fields):
             raise ValueError
         return fields
 
@@ -281,21 +313,31 @@ def _parameter_error(response: httpx.Response) -> tuple[str, str] | None:
             if len(raw) + len(chunk) > 8192:
                 return None
             raw.extend(chunk)
+        if not raw and response.status_code == 415:
+            return "unsupported_media_type", ""
         data = json.loads(raw, object_pairs_hook=unique)
     except (httpx.HTTPError, OSError, ValueError, RecursionError):
         return None
-    if not isinstance(data, dict) or "usage" in data or "choices" in data:
+    if not isinstance(data, dict) or not isinstance(data.get("error"), dict):
         return None
-    error = data.get("error")
-    if not isinstance(error, dict) or not isinstance(error.get("code"), str):
+    error = data["error"]
+    code, param, message = error.get("code"), error.get("param"), error.get("message")
+    if not all(value is None or isinstance(value, str) for value in (code, param)):
         return None
-    param = error.get("param")
-    return error["code"], param if isinstance(param, str) else ""
+    code, param = code or "", param or ""
+    if code in _GENERIC_ERRORS and isinstance(message, str) and len(message) <= 256:
+        text = message.strip().removesuffix(".").removesuffix("。")
+        if _NO_IMAGES.fullmatch(text):
+            code = "unsupported_image_input"
+        elif _NO_FORMAT.fullmatch(text):
+            code = "unsupported_response_format"
+    return code, param
 
 
 def _request_fallback(response: httpx.Response, body: dict) -> dict | None:
-    """Only the UI controller may decide to make another call without the image."""
-    if response.status_code not in (400, 415, 422):
+    """Only the UI controller can opt to retry an image or JSON mode rejection."""
+    status = response.status_code
+    if status not in (400, 415, 422):
         return None
     image = any(
         isinstance(part, dict) and part.get("type") == "image_url" and part.get("image_url")
@@ -303,26 +345,35 @@ def _request_fallback(response: httpx.Response, body: dict) -> dict | None:
         if isinstance(message, dict) and isinstance(message.get("content"), list)
         for part in message["content"]
     )
-    if response.status_code == 415:
-        if image:
-            raise ImageInputRejected()
-        return None
-    if not image and body.get("stream") is not True:
+    if not image and body.get("stream") is not True and not body.get("response_format"):
         return None
     error = _parameter_error(response)
     if not error:
         return None
     code, param = error
-    if image:
-        image_field = re.fullmatch(r"(?:messages(?:\[\d+\]|\.\d+)\.content(?:\[\d+\]|\.\d+)\.)?"
-                                   r"(?:image|image_url|input_image)(?:\.url)?", param)
-        if code in {"unsupported_image", "unsupported_image_format", "unsupported_image_input",
-                    "image_not_supported", "image_input_not_supported", "image_url_not_supported",
-                    "unsupported_image_url", "unsupported_image_type", "image_inputs_not_supported",
-                    "invalid_image", "invalid_image_url", "invalid_image_format", "image_too_large"} or (
-                image_field and code in {"unsupported_parameter", "unsupported_value", "unsupported_media_type",
-                                         "invalid_value", "invalid_type"}):
-            raise ImageInputRejected()
+    image_field = bool(_IMAGE_PARAM.fullmatch(param))
+    if image and (not param or image_field):
+        # Refusal of this particular file does not imply that the endpoint
+        # lacks vision support. Only the latter may be remembered across cases.
+        unsupported = code in {"unsupported_image", "unsupported_image_input", "image_not_supported",
+                               "image_input_not_supported", "image_url_not_supported", "unsupported_image_url",
+                               "image_inputs_not_supported"} or (image_field and code == "unsupported_parameter")
+        invalid_file = code in {"unsupported_image_type", "unsupported_image_format", "invalid_image",
+                                "invalid_image_url", "invalid_image_format", "image_too_large"}
+        invalid_field = image_field and code in {"unsupported_value", "unsupported_media_type",
+                                                 "invalid_value", "invalid_type"}
+        if unsupported or invalid_file or invalid_field or (status == 415 and code == "unsupported_media_type"):
+            raise ImageInputRejected(status, unsupported=unsupported)
+    if status == 415:
+        return None
+    format_field = param in {"response_format", "response_format.type"}
+    if body.get("response_format") and (not param or format_field):
+        if code == "unsupported_response_format" or (format_field and code in {"unsupported_parameter", "unsupported_value"}):
+            raise _http_error(response, "format_rejected")
+    if param in {"max_tokens", "max_completion_tokens"}:
+        raise _http_error(response, "token_parameter")
+    if format_field:
+        raise _http_error(response, "format_parameter")
     if body.get("stream") is not True or param != "stream":
         return None
     if code == "unsupported_parameter":
@@ -348,16 +399,16 @@ def post_chat(url: httpx.URL, key: str, body: dict, *,
                 return _read_completion(response, on_delta=on_delta)
             fallback = _request_fallback(response, body)
             if fallback is None:
-                raise ModelError(f"模型请求失败（HTTP {response.status_code}），请检查地址、模型名、密钥和余额。")
+                raise _http_error(response)
         return post_chat(url, key, fallback, on_delta=on_delta)
     except (httpx.ConnectError, httpx.ConnectTimeout):
         if url.scheme == "http":
-            raise ModelError("无法连接 HTTP 模型，请检查网络、网关地址和端口。") from None
-        raise ModelError("无法连接外部模型，请检查网络、URL 和证书。") from None
+            raise ModelError("无法连接 HTTP 模型，请检查网络、网关地址和端口。", code="connect") from None
+        raise ModelError("无法连接外部模型，请检查网络、URL 和证书。", code="connect") from None
     except httpx.ReadTimeout:
-        raise _unknown(f"{stage}超时（单次读取上限 {READ_TIMEOUT_SECONDS} 秒）。") from None
+        raise _unknown(f"{stage}超时（单次读取上限 {READ_TIMEOUT_SECONDS} 秒）。", "read_timeout") from None
     except httpx.WriteTimeout:
-        raise _unknown("向模型网关发送请求超时。") from None
+        raise _unknown("向模型网关发送请求超时。", "write_timeout") from None
     except httpx.WriteError:
         raise _unknown("向模型网关发送请求时连接中断。") from None
     except httpx.DecodingError:

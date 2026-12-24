@@ -93,6 +93,7 @@ export function uiGrantLabel(grant: Pick<Cycle, 'ui_agent' | 'ui_vision' | 'ui_s
 export type UiDecision = {
   step: number; goal: string; candidates: number; action: string; outcome: string; prior: boolean; tokens?: number
   vision?: 'local' | 'image' | 'screenshot'; evidence?: string[]; diagnostic?: string
+  error_code?: string; http_status?: number; output_limit?: number; json_mode?: boolean
 }
 export type Result = {
   ui_decisions?: UiDecision[]
