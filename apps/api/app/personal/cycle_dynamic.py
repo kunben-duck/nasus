@@ -1,0 +1,387 @@
+"""Case-local browser observations. Never persist page text, replies, files or DOM handles."""
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+import re
+from time import monotonic
+
+from . import cycle_files, cycle_targets as targets, cycle_ui_runner as runner
+
+_TITLES = {"capture", "expect_title", "expect_changed", "expect_unchanged", "expect_length"}
+ACTIONS = _TITLES | {"send", "expect_reply", "press", "drag", "upload", "download", "expect_download"}
+_TITLE = ('[data-testid="conversation-title"],[data-testid="chat-title"],[data-nasus-title],'
+          '#conversation-title,#chat-title,.conversation-title,.chat-title')
+_REPLIES = ('[data-message-author-role=assistant],[data-role=assistant],[data-nasus-reply],'
+            '[data-author=assistant],.message.assistant,[aria-label=assistant i],'
+            '[data-testid=assistant-message],[data-testid=reply],.assistant-message,.reply,'
+            '[aria-label="回复"],#reply,#response')
+_PLACEHOLDER = re.compile(r"^(?:(?:正在)?(?:生成|思考|回答|加载|回复|输入|处理中|连接)(?:中)?(?:回复|答案)?|"
+                          r"(?:thinking|loading|typing|generating|processing)(?: response)?)?[\s.。…·]*$", re.I)
+MASK = (_TITLE + ',' + _REPLIES + ',[role=log],[aria-live],[data-message-author-role],h1,[role=heading],'
+        '[data-role=user],.user-message,#title,[data-testid=title],[aria-label$="标题"],[aria-label$="title" i]')
+_SEND = re.compile(r"^(?:发送(?:消息|问题)?|send(?: message)?)(?:\s*[(（](?:回车|enter)[)）])?$", re.I)
+_UPLOAD = re.compile(r"^(?:(?:点击)?上传(?:文件|附件)?|文件上传|(?:添加)?附件|选择文件|"
+                     r"upload(?: file| attachment)?|choose file)$", re.I)
+_TITLE_LABEL = re.compile(r"^(?:(?:当前)?(?:会话|对话|聊天|页面)?标题|(?:conversation |chat )?title)$", re.I)
+_CHAT_TITLE = re.compile(r"^(?:(?:当前)?(?:会话|对话|聊天)标题|(?:conversation |chat )title)$", re.I)
+_UPLOADED = re.compile(r"上传(?:已)?(?:成功|完成)|(?:成功|完成)上传|uploaded|upload (?:successful|complete)", re.I)
+
+
+@dataclass
+class State:
+    before: dict[str, str] = field(default_factory=dict)
+    reply: str = ""
+    turns: int = 0
+    download: tuple[str, int] | None = None
+    status: str = ""
+    mask_target: bool = False
+    require_receipt: bool = False
+    success_messages: tuple[str, ...] = ()
+    pending_files: list[bytes] = field(default_factory=list, repr=False)
+    rejected: bool = False
+    source: int = -1
+
+    def begin(self, step, steps):
+        if self.source != step.source_step:
+            self.source = step.source_step
+            self.pending_files.clear()
+            self.rejected = self.require_receipt = False
+            self.success_messages = ()
+        self.mask_target = step.action in _TITLES
+        if step.action == "upload":
+            same = [s for s in steps if s.source_step == step.source_step]
+            # A title can remain unchanged or below the limit even if no
+            # submission took place. Require positive evidence in this case.
+            self.require_receipt = any(s.action in {"expect_unchanged", "expect_length"} for s in same)
+            self.success_messages = tuple(s.value for s in same if s.action == "expect_text"
+                                          and _UPLOADED.search(s.value))
+        self.status = {"upload": "正在识别文件控件并生成内存测试文件。",
+                       "send": f"正在识别第 {self.turns + 1} 轮消息输入框与发送按钮。",
+                       "download": "正在核对导出入口与下载来源。",
+                       "capture": "正在核对场景前提与操作前状态。"}.get(step.action, "")
+
+    def observe_upload(self, response):
+        """Correlate the exact synthetic bytes with a guarded same-page write, never a background poll."""
+        if not self.pending_files or response.request.method not in {"POST", "PUT", "PATCH"}:
+            return
+        body = response.request.post_data_buffer or b""
+        for data in self.pending_files:
+            if data in body:
+                if not response.ok:
+                    self.rejected = True
+                self.pending_files.remove(data)
+                break
+
+    async def check_upload(self, scope):
+        end = monotonic() + min(runner.ASSERT_SECONDS, targets.RESOLVE_SECONDS)
+        while self.require_receipt and self.pending_files and not self.rejected:
+            scope.check()
+            self.status = "正在核对本次测试文件的上传响应。"
+            if monotonic() >= end:
+                raise runner._Unavailable("仅确认文件已选择，未收到可核对的上传响应，未重复提交。")
+            await asyncio.sleep(0.1)
+        if self.rejected:
+            raise runner._Unavailable("上传请求返回失败，无法确认本次上传。")
+
+
+async def _title(page, name, capture):
+    label = targets._name(name)
+    match = page.get_by_label(label).or_(page.get_by_test_id(name)).or_(page.get_by_title(label))
+    visible = match.filter(visible=True)
+    if await visible.count() or not _TITLE_LABEL.fullmatch(name):
+        return visible
+    # An empty h1 collapses to zero height. Require a unique, explicitly
+    # labelled, rendered placeholder rather than treating absence as empty.
+    if capture and await match.count() == 1 and await match.evaluate("""el =>
+        el.matches('h1,h2,[role=heading],div,span') && !el.textContent.trim() &&
+        el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible'"""):
+        return match
+    semantic = page.locator(_TITLE).or_(page.get_by_label(_CHAT_TITLE)).filter(visible=True)
+    if await semantic.count() or name.casefold() not in {"标题", "title", "页面标题"}:
+        return semantic
+    return page.locator("h1,[role=heading][aria-level='1'],#title,[data-testid=title]").filter(visible=True)
+
+
+async def _candidate(page, action, name):
+    if action in _TITLES:
+        return await _title(page, name, action == "capture")
+    if action == "upload":
+        files = page.locator('input[type=file]:not([webkitdirectory])')
+        if not name:
+            visible = files.filter(visible=True)
+            if await visible.count():
+                return visible
+        label = targets._name(name) if name else _UPLOAD
+        # A hidden file field is eligible only via its unique explicit label.
+        labelled = page.get_by_label(label).or_(page.get_by_title(label))
+        if name:
+            labelled = labelled.or_(page.get_by_test_id(name))
+        if await files.and_(labelled).count():
+            return files.and_(labelled)
+        # Component libraries often create the input lazily in a button's
+        # click handler. Accept only a chooser emitted by that explicit click.
+        return page.get_by_role("button", name=label).filter(visible=True)
+    if action == "send":
+        if not name:
+            chat = page.locator('textarea,[contenteditable=true],[role=textbox]').filter(visible=True)
+            if await chat.count():
+                return chat.and_(page.locator(targets._EDIT))
+        return targets._controls(page, "fill", name)
+    if action == "submit":
+        return page.get_by_role("button", name=_SEND).or_(page.locator(
+            'button[data-testid=send],button[data-testid=send-button]')).filter(visible=True)
+    if action == "download":
+        return targets._controls(page, "click", name)
+    if action == "press":
+        return targets._controls(page, "press", name)
+    if action in {"drag", "drop"}:
+        label = targets._name(name)
+        return (page.get_by_text(name, exact=True).or_(page.get_by_label(label))
+                .or_(page.get_by_test_id(name)).filter(visible=True))
+    raise runner._Unavailable("未识别到可执行的页面操作。")
+
+
+async def resolve(page, action, name, state=None):
+    if action in {"expect_reply", "expect_download"}:
+        return None
+    end = monotonic() + targets.RESOLVE_SECONDS
+    while True:
+        locator = await _candidate(page, action, name)
+        if await targets._count(locator):
+            return locator
+        if state:
+            state.status = "正在重新识别当前页面的控件和可见标签，尚未执行操作。"
+        if monotonic() >= end:
+            detail = {"upload": "未找到可见文件控件或与标签关联的文件控件。",
+                      "download": "未识别到指定的导出按钮或链接。",
+                      "send": "未识别到可用的消息输入框。",
+                      "submit": "未识别到发送按钮，未尝试其他提交方式。",
+                      "drag": "未识别到待拖动的元素。", "drop": "未识别到拖动终点。",
+                      "press": "未识别到按键目标。"}
+            raise runner._Unavailable(detail.get(action, "未识别到唯一可见的标题或状态，无法建立对照。"))
+        await asyncio.sleep(0.1)
+
+
+async def _value(locator):
+    control = await targets._control(locator)
+    text = await control.evaluate("""el => {
+        if (el.closest('[data-nasus-mask]') || el.matches('input[type=hidden]')) return null;
+        return (el.matches('input,textarea') ? el.value : el.innerText) ?? null;
+    }""")
+    if text is None or len(text) > 8192:
+        raise runner._Unavailable("目标无法安全读取，未进行动态比较。")
+    return text
+
+
+async def _compare(page, scope, step):
+    state = scope.dynamic
+    name, action = step.selector, step.action
+    before = state.before.get(name)
+    if action in {"expect_changed", "expect_unchanged"} and before is None:
+        raise runner._Unavailable("缺少本场景操作前的对照值。")
+    end = monotonic() + runner.ASSERT_SECONDS
+    previous, since = None, monotonic()
+    while True:
+        scope.check()
+        current = await _value(await resolve(page, action, name))
+        if current != previous or scope.pending:
+            previous, since = current, monotonic()
+        if action != "expect_unchanged" and monotonic() - since < 0.25:
+            if monotonic() >= end:
+                raise runner._Unavailable("目标内容尚未稳定，无法判定状态。")
+            await asyncio.sleep(0.1)
+            continue
+        if action == "capture":
+            if step.value == "empty":
+                if current.strip():
+                    raise runner._Unavailable("当前已有标题，不符合无标题的场景前提。")
+            elif not current.strip():
+                raise runner._Unavailable("未观察到非空的原始标题，无法验证已有会话。")
+            state.before[name] = current
+            return "已核对初始状态，对照值仅用于本场景。"
+        if action == "expect_unchanged":
+            if current != before:
+                raise runner._AssertionMismatch("目标内容已变化，与保持不变的预期不符。")
+            if monotonic() >= end:
+                return "观察期间目标内容与操作前一致。"
+        elif action == "expect_changed" and current.strip() and current != before:
+            return "目标内容与操作前不同。"
+        elif action == "expect_title" and current == step.value:
+            return "标题与预期完全一致。"
+        elif action == "expect_length" and current.strip() and len(current) <= int(step.value):
+            return "目标内容非空，字符数未超过上限。"
+        if monotonic() >= end:
+            reason = {"expect_changed": "未观察到新的非空内容。",
+                      "expect_title": "标题与预期不一致。",
+                      "expect_length": "目标内容为空或字符数超过上限。"}
+            raise runner._AssertionMismatch(reason[action])
+        await asyncio.sleep(0.12)
+
+
+async def _latest(page):
+    # Generic live regions and the tail of a chat log can be a user's own
+    # bubble, a transient notification or a typing indicator.
+    replies = page.locator(_REPLIES).filter(visible=True)
+    count = await replies.count()
+    if not count or await replies.last.evaluate("""el => !!el.closest(
+        '[data-role=user],[data-message-author-role=user],.user-message,[data-author=user]')"""):
+        return 0, ""
+    text = (await _value(replies.last)).strip()
+    return count, "" if _PLACEHOLDER.fullmatch(text) else text
+
+
+async def _send(page, control, scope, message):
+    state = scope.dynamic
+    state.reply = ""
+    state.status = f"正在准备第 {state.turns + 1} 轮消息。"
+    before = scope.write_count
+    if not await control.evaluate("""(el, multiline) =>
+        !el.closest('[data-nasus-mask]') && (!multiline || el.matches('textarea,[contenteditable=true]'))
+    """, "\n" in message or "\r" in message):
+        raise runner._Unavailable("消息控件受保护或不支持多行输入，未发送。")
+    await control.fill(message)
+    # Use only an explicit send button or a field advertising Enter-to-send.
+    # Never try both routes when no reply appears.
+    send_by_key = await control.evaluate(r"""el =>
+        el.enterKeyHint === 'send' || el.getAttribute('aria-keyshortcuts') === 'Enter' ||
+        /(?:enter|回车)\s*(?:键)?\s*(?:发送|提交|to send)/i.test(
+          [el.placeholder, el.title, el.getAttribute('aria-description')].join(' '))
+    """)
+    buttons = await _candidate(page, "submit", "")
+    if await targets._count(buttons):
+        button = await targets._control(buttons)
+    elif send_by_key:
+        button = None
+    else:
+        button = await targets._control(await resolve(page, "submit", ""))
+    current = await control.evaluate("""el =>
+        el.isConnected && !el.closest('[data-nasus-mask]') &&
+        (el.matches('input,textarea') ? el.value : el.innerText)""")
+    if not isinstance(current, str) or current.replace("\r\n", "\n") != message.replace("\r\n", "\n"):
+        raise runner._Unavailable("输入框中的换行、空格或消息内容与用例不一致，未发送。")
+    prior = await _latest(page)
+    await scope.check_page(page)
+    scope.check()
+    if before != scope.write_count:
+        raise runner._Unavailable("填写期间已出现写入请求，无法确定是否已提交，未重复发送。")
+    if button:
+        await button.click()
+    else:
+        await control.press("Enter")
+    state.turns += 1
+    state.status = f"第 {state.turns} 轮已发送，等待新的独立回复。"
+    end = monotonic() + runner.ASSERT_SECONDS
+    seen, since = None, monotonic()
+    while monotonic() < end:
+        scope.check()
+        latest = await _latest(page)
+        busy = scope.pending or await page.locator('[aria-busy=true],[data-streaming=true]').filter(visible=True).count()
+        if latest != seen or busy:
+            seen, since = latest, monotonic()
+        elif (latest[0] >= prior[0] and latest != prior and latest[1] and latest[1] != message.strip()
+              and monotonic() - since >= 0.45):
+            state.reply = latest[1]
+            return f"第 {state.turns} 轮已收到新的稳定回复。"
+        await asyncio.sleep(0.1)
+    raise runner._Unavailable(f"第 {state.turns} 轮未观察到独立且稳定的新回复，未重复发送。")
+
+
+async def _upload(page, scope, target, name):
+    from playwright.async_api import TimeoutError as BrowserTimeout
+
+    try:
+        payload = await asyncio.to_thread(cycle_files.generate, name)
+    except ValueError as error:
+        raise runner._Unavailable(str(error)) from None
+    state = scope.dynamic
+    if state.success_messages:
+        # A banner left by a prior upload cannot prove a new submission.
+        state.require_receipt = False
+        for message in state.success_messages:
+            if await page.locator("body").evaluate(targets._RENDERED_TEXT, message):
+                state.require_receipt = True
+                break
+    control = await target.element_handle(timeout=800)
+    if not await control.evaluate("el => el.matches('input[type=file]')"):
+        if await control.evaluate(runner._SENSITIVE):
+            raise runner._Unavailable("文件入口关联敏感字段，未点击。")
+        scope.dynamic.status = "正在等待指定上传按钮打开文件选择器。"
+        try:
+            async with page.expect_file_chooser(timeout=2500) as event:
+                await control.click()
+            control = (await event.value).element
+        except BrowserTimeout:
+            raise runner._Unavailable("上传入口未打开文件选择器，未重复点击。") from None
+    await scope.check_page(page)
+    scope.check()
+    allowed = await control.evaluate("""(el, file) => {
+        if (!el.matches('input[type=file]:enabled:not([webkitdirectory])') ||
+            el.closest('[data-nasus-mask]') || el.files.length ||
+            /password|credential|secret|token|密码|验证码/i.test([el.id, el.name, el.autocomplete].join(' ')))
+            return false;
+        const types = el.accept.toLowerCase().split(',').map(s => s.trim()).filter(Boolean);
+        return !types.length || types.some(t => t === '*/*' || t === file.type ||
+            (t.startsWith('.') && file.name.toLowerCase().endsWith(t)) ||
+            (t.endsWith('/*') && file.type.startsWith(t.slice(0,-1))));
+    }""", {"name": name, "type": payload["mimeType"]})
+    if not allowed:
+        raise runner._Unavailable("文件控件不可用、已有文件或不接受此格式，未提交文件。")
+    if state.require_receipt or state.success_messages:
+        state.pending_files.append(payload["buffer"])
+    await control.set_input_files(payload)
+    return "已向文件控件提供内存生成的测试文件，业务结果以页面断言为准。"
+
+
+async def perform(page, scope, step):
+    state, action = scope.dynamic, step.action
+    if action in _TITLES:
+        return await _compare(page, scope, step)
+    if action == "expect_reply":
+        if not state.reply:
+            raise runner._Unavailable("尚未获得本轮独立回复。")
+        if step.value not in state.reply:
+            raise runner._AssertionMismatch("本轮新回复未包含预期内容。")
+        return f"第 {state.turns} 轮回复已通过核对。"
+    if action == "expect_download":
+        if not state.download:
+            raise runner._Unavailable("本场景尚无已验证来源的下载。")
+        name, size = state.download
+        if not size:
+            raise runner._AssertionMismatch("下载文件为空。")
+        if step.value and name != step.value:
+            raise runner._AssertionMismatch("下载文件名与预期不一致。")
+        return "已核对下载文件非空及预期文件名。" if step.value else "已核对下载文件非空。"
+
+    # Re-resolve after the preview. Retrying discovery is harmless, repeating
+    # an uncertain mutation is not. Use one pinned element for each operation.
+    target = await resolve(page, action, step.selector, state)
+    await scope.check_page(page)
+    scope.check()
+    if action == "upload":
+        return await _upload(page, scope, target, step.value)
+    control = await targets._control(target)
+    if action == "send":
+        return await _send(page, control, scope, step.value)
+    if action == "download":
+        state.download = None
+        name, size = await cycle_files.download(page, control, scope)
+        try:
+            cycle_files.validate_name(name, download=True)
+        except ValueError:
+            raise runner._Unavailable("下载名称或文件格式不受支持。") from None
+        if size > runner._MAX_RESOURCE:
+            raise runner._Unavailable("下载文件超过 8 MiB，未验证。")
+        state.download = (name, size)
+        return "已观察到同源下载，未保留下载文件。"
+    if action == "press":
+        if step.value not in {"Enter", "Tab", "Escape", "ArrowDown", "ArrowUp"}:
+            raise runner._Unavailable("按键不在允许范围内。")
+        await control.press(step.value)
+        return "已在目标控件执行指定按键。"
+    if action == "drag":
+        destination = await resolve(page, "drop", step.value)
+        await targets._control(destination)
+        await target.drag_to(destination)
+        return "已将目标拖至指定位置。"
+    raise runner._Unavailable("未识别到可执行的页面操作。")

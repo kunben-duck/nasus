@@ -117,6 +117,29 @@ def explicit_read(source: str, requirement: str, title: str) -> dict | None:
         return None
 
 
+def explicit_write(source: str, requirement: str, title: str, *, allow_writes=False) -> dict | None:
+    """Use one complete, literal request. Never supply a path, body or expected value."""
+    if allow_writes is not True or not re.match(r"^(?:POST|PUT|PATCH)\s+/", source, re.I):
+        return None
+    # Omitting a conditional prefix would turn a gated mutation into an unconditional one.
+    from . import delegate_coverage
+    lines = delegate_coverage.evidence_text(requirement).splitlines()
+    if not any(delegate_coverage._BULLET.sub("", line).strip().rstrip("。.") == source.strip().rstrip("。.")
+               for line in lines):
+        return None
+    try:
+        request, result = _request(source)
+        if request["body"] is None or not result:
+            return None
+        action = source.strip().removesuffix(result).rstrip(" ，,")
+        step = dict(action=action, expected=result.strip(" ，,。."))
+        content = dict(title=title, precondition="", steps=[step])
+        plan(content, source, allow_writes=allow_writes, requirement=requirement)
+        return content
+    except (ValueError, RecursionError):
+        return None
+
+
 def plan(content: dict, source: str, *, allow_writes: bool = False,
          requirement: str | None = None) -> list[dict] | None:
     """Return None for UI only. Ambiguous or mixed API examples cannot fall back to UI."""

@@ -364,6 +364,23 @@ test('P15 isolates dependencies by AC id, preserves the surviving steps and reta
   assert.doesNotMatch(markup, /提交并继续|textarea|授权重试|查看未覆盖的场景和原因/)
 })
 
+test('P16 lists every restricted AC ahead of surviving writes, including late execution limits', async t => {
+  const render = await progressRenderer(t)
+  const scenarios = Array.from({ length: 12 }, (_, i) => ({
+    id: 'AC-' + String(i + 1).padStart(3, '0'), rule: '核对标题 ' + i,
+    access: 'write', status: i ? 'blocked' : 'ready', depends_on: [], code: i ? 'unsupported' : 'ready',
+    reason: i ? '无法核对条件 ' + i : '操作已复核', suggestion: i ? '检查格式 ' + i : '',
+  }))
+  const delegation = { stage: 'execution', requirement: '核对标题', design_revision: 1,
+    criteria: [], answers: [], questions: [], risks: [], points: [], scenarios }
+  const cycle = { status: 'blocked', revision: 2, delegation, cases: [] }
+  const markup = render(cycle)
+  assert.match(markup, /受限场景及原因 · 11 项.*AC-002.*检查格式 1.*AC-012.*无法核对条件 11.*其余场景 · 1 项.*AC-001.*涉及写入/s)
+  assert.equal(markup.match(/无法核对条件 /g).length, 11)
+  Object.assign(scenarios[0], { execution_status: 'blocked', execution_reason: '缺少可观察的回复' })
+  assert.match(render(cycle), /受限场景及原因 · 12 项.*缺少可观察的回复/s)
+})
+
 test('the shared progress panel presents current questions, prior replies and optional continuation separately', async t => {
   const panel = await progressRenderer(t)
   const data = {

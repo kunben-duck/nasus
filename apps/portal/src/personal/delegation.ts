@@ -23,6 +23,7 @@ export type DesignStrategy = {
 
 export type Scenario = {
   id: string; rule: string; depends_on: string[]; status: 'ready' | 'blocked' | 'dependent'
+  access?: 'read' | 'write' | 'unknown'
   reason: string; code: string; suggestion: string; activity_id?: string
   execution_status?: 'running' | 'passed' | 'failed' | 'blocked'; execution_reason?: string
 }
@@ -85,9 +86,11 @@ export function scenarioRows(data: Delegation) {
   return Array.from(new Set([...scenarios.keys(), ...strategies.keys()]), id => {
     const scenario = scenarios.get(id)
     const strategy = strategies.get(id)
+    const restricted = !!((scenario && scenario.status !== 'ready') || scenario?.execution_status === 'blocked'
+      || strategy?.status === 'unsupported')
     const attention = !!((strategy && strategy.status !== 'designed') || (scenario && scenario.status !== 'ready')
       || scenario?.execution_status === 'failed' || scenario?.execution_status === 'blocked')
-    return { id, scenario, strategy, card: cards.get(id), attention }
+    return { id, scenario, strategy, card: cards.get(id), attention, restricted }
   })
 }
 

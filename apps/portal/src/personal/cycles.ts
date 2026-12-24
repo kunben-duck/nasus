@@ -28,6 +28,10 @@ export const uiLabels = {
 export const browserLabels = {
   ...uiLabels, expect_hidden: '检查元素隐藏', expect_checked: '检查已勾选', expect_unchecked: '检查未勾选',
   expect_enabled: '检查控件可用', expect_disabled: '检查控件不可用',
+  upload: '上传合成测试文件', download: '下载文件', expect_download: '核对下载文件',
+  capture: '记录操作前状态', expect_changed: '检查内容已变化', expect_unchanged: '检查内容保持不变',
+  expect_title: '核对完整标题', expect_length: '核对字符数上限', send: '发送消息并等待回复',
+  expect_reply: '核对最新回复', press: '按键', drag: '拖动',
 } as const
 export type UIStep = {
   method: 'UI'; action: keyof typeof browserLabels; path?: string; selector?: string; value?: string
@@ -46,7 +50,7 @@ export function supportsBrowser(cycle: Pick<Cycle, 'auto_ui' | 'cases' | 'delega
 }
 
 export function uiStepText(step: UIStep) {
-  const value = ['fill', 'select', 'expect_text', 'expect_value'].includes(step.action)
+  const value = (step.value || ['fill', 'select', 'expect_text', 'expect_value'].includes(step.action))
     ? ' · ' + JSON.stringify(step.value ?? '') : ''
   return browserLabels[step.action] + ' ' + (step.path || step.selector || '页面') + value
 }

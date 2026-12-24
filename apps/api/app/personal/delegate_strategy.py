@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import Field
 
-from . import (agent_generation, case_quality, cycle_intent, cycle_ui, delegate_checks,
+from . import (agent_generation, case_quality, cycle_business, cycle_intent, cycle_ui, delegate_checks,
                delegate_coverage, delegate_evidence, delegate_http)
 from .design import Case, Contract, Text
 from .provider import ModelError
@@ -28,7 +28,10 @@ _GUIDE = (
     '接口操作需要有明确的方法、相对路径、请求数据和状态码。writes_allowed 为假时只能设计只读检查。'
     '不得创造接口或额外请求。'
     'expected 逐字摘录该项 rule 的结果，保留否定、阈值和并列要求。不能以读取输入框代替业务验证。'
-    '其他 verdict 仅返回 id、verdict 和 reason。不支持文件上传、故障注入、缺少执行环境、'
+    '可点击明确的导出按钮核对下载。仅写入授权后可上传生成的指定名称测试文件、按顺序发送明确的消息、拖动或按回车。'
+    '仅原文明示字符数时可生成等长测试消息，保留指定的换行和多余空格。'
+    '保留已有会话或无会话的前提，可检查标题原值不变、变化、完整标题、长度上限和最后回复包含的文字。'
+    '其他 verdict 仅返回 id、verdict 和 reason。不支持故障注入、缺少执行环境、'
     '控件线索不足或无法落实操作时用 unsupported，说明限制。不要要求用户提供测试步骤或选择器。'
     '只有业务事实缺失才用 missing，同一前提下业务要求相互矛盾才用 conflict，'
     '在 reason 中指出具体缺口或双方依据。禁止返回授权、准出决定或工具调用。'
@@ -60,7 +63,7 @@ _AFTER = re.compile(r"(?:之后|后|时)[\s，,]*+(?:那么|则)?(?=(?:应当|�
 _LABEL = re.compile(r"^(?:(?:场景|验收条件)\s*\d+\s*[：:]|操作[：:]|当(?=(?:用户|使用者)?(?:点击|单击|按下|打开|查询|搜索)))\s*")
 _INITIAL = re.compile(r"(?:默认|初始|首次进入时)?\s*((?:页面|界面)(?:上|中)?(?:应当|应该|应)?"
                       r"(?:不应|不|未|不得)?(?:显示|展示|出现|包含).+)")
-_UNAVAILABLE = re.compile(r"上传|下载|发送(?:问题|提问|消息)|故障注入|模拟(?:超时|断网|失败)|\b(?:upload|download)\b", re.I)
+_UNAVAILABLE = re.compile(r"故障注入|模拟(?:超时|断网|失败)", re.I)
 _REPETITION = re.compile(r"(?:连续|重复|共计|至少)?\s*[0-9一二两三四五六七八九十]+\s*次(?:点击|单击|操作|提问|查询)|"
                          r"(?:点击|单击|操作|查询)\s*[0-9一二两三四五六七八九十]+\s*次")
 
@@ -109,9 +112,17 @@ def _issue(code, reason, suggestion, *, retryable=True):
     return dict(code=code, reason=reason, suggestion=suggestion, retryable=retryable)
 
 
-def _rule_gap(rule):
+def _rule_gap(rule, allow_writes=False):
     """Execution limitations cannot be solved by rewriting the accepted business rule."""
     plain = cycle_intent._QUOTE.sub("", rule)
+    if content := cycle_business.plan(rule, ""):
+        if not allow_writes and cycle_business.requires_write(cycle_intent.plan(content, "/")):
+            return _issue("unsupported_operation", "当前周期未授权浏览器写入，不能执行本项操作。",
+                          "保留本项覆盖缺口，需要写入时在新周期核对授权。", retryable=False)
+        return None
+    if problem := cycle_business.file_problem(rule):
+        return _issue("unsupported_file", problem,
+                      "仅使用可生成的测试文件或可核验的下载文件，不读取本机路径。", retryable=False)
     if match := _UNAVAILABLE.search(plain):
         return _issue("unsupported_operation", f"原文要求{match[0]}，当前执行器无法验证这项操作。",
                       "保留这项覆盖缺口，待具备对应执行能力后复测。", retryable=False)
@@ -163,7 +174,7 @@ def _ui_diagnosis(rule, brief, content, allow_writes):
             ("selector", "控件名称"), ("path", "页面路径"), ("value", "输入值")) if op[field] not in rule), "动作或先后顺序")
         return _issue("target_mismatch", f"第 {index} 步的{mismatch}未匹配本项原文。",
                       "逐字核对本项操作目标与数据，不能借用相邻场景或页面线索中的值。")
-    reference = _sequence(rule) or [_grounded_step(rule)]
+    reference = cycle_business.draft(rule) or _sequence(rule) or [_grounded_step(rule)]
     try:
         expected = cycle_intent.plan(dict(steps=reference), "/") if reference[0] else None
     except ValueError:
@@ -215,7 +226,7 @@ def diagnose(rule, brief, content, *, allow_writes=False):
         # The HTTP compiler reports only host-generated messages, never request values.
         reason = str(exc) if isinstance(exc, ValueError) else "接口数据层级超出支持范围。"
         return _issue("api_plan", reason, "按原文逐项核对请求方法、相对路径、请求体、状态码和字段断言。")
-    if api is None and (gap := _rule_gap(rule)):
+    if api is None and (gap := _rule_gap(rule, allow_writes)):
         return gap
     if issues := case_quality.evidence_issues(row):
         return _issue("expected_evidence", issues[0].split("，请")[0] + "。",
@@ -255,16 +266,18 @@ def needs_design(rule):
         return False
     plain = cycle_intent._QUOTE.sub("", rule)
     qualified = re.search(r"(?:^|[，,。；;])\s*(?:如果|若|仅当|除非|在.{1,50}(?:前提下|情况下)|先调用)", plain)
-    return bool(_UNAVAILABLE.search(plain) or qualified or _REPETITION.search(plain)
+    return bool(cycle_business.relevant(rule) or _UNAVAILABLE.search(plain) or qualified or _REPETITION.search(plain)
                 or (_LABEL.match(rule.strip()) and _grounded_step(rule))
                 or (_implicit(rule) and not delegate_coverage.ui_step(rule, min_actions=1)))
 
 
-def local(rule, brief, title):
+def local(rule, brief, title, *, allow_writes=False):
     """Try explicit actions first, then short descriptions with a provable trigger and outcome."""
     if not rule or len(rule) > 2000:
         return None
-    content = delegate_http.explicit_read(rule, brief, title)
+    content = (delegate_http.explicit_read(rule, brief, title)
+               or delegate_http.explicit_write(rule, brief, title, allow_writes=allow_writes)
+               or cycle_business.plan(rule, title))
     if not content:
         steps = _sequence(rule)
         if not steps:
@@ -274,7 +287,7 @@ def local(rule, brief, title):
                 return None
             steps = [step]
         content = dict(title=title, precondition="", steps=steps)
-    return content if grounded(rule, brief, content) else None
+    return content if grounded(rule, brief, content, allow_writes=allow_writes) else None
 
 
 def design(config, key, brief, items, memory, observations, *, feedback="", output_limit=None,
@@ -316,11 +329,11 @@ def design(config, key, brief, items, memory, observations, *, feedback="", outp
                 if content != row.content.model_dump():
                     result["normalized"] = True
         elif row.verdict in ("missing", "conflict") and technical(row.reason):
-            issue = _rule_gap(item["rule"]) or _issue(
+            issue = _rule_gap(item["rule"], allow_writes) or _issue(
                 "implementation_gap", "缺少可执行步骤或控件定位方式，属于测试实现问题。",
                 "根据原文业务触发条件和可观察结果重新组织步骤，不向用户索要技术细节。")
             result.update(verdict="unsupported", **issue)
-        elif row.verdict == "unsupported" and _grounded_step(item["rule"]) and not _rule_gap(item["rule"]):
+        elif row.verdict == "unsupported" and _grounded_step(item["rule"]) and not _rule_gap(item["rule"], allow_writes):
             result.update(_issue("implementation_gap", "本项原文包含操作和可观察结果，草案未给出对应步骤。",
                                  "按本项原文重新组织动作和断言，保留触发条件与预期，不增加页面操作。"))
         results.append(result)

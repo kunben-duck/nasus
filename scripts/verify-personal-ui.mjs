@@ -47,9 +47,50 @@ const page = `<!doctype html><meta charset="utf-8">
     }
   </script>`
 const requests = []
+const operations = []
+const dialogue = `<!doctype html><meta charset="UTF-8">
+  <h1 aria-label="会话标题">原会话</h1>
+  <input type="file" aria-label="附件" accept=".xlsx">
+  <textarea aria-label="问题"></textarea><button id="send">发送</button>
+  <a href="/result.csv" download="result.csv">导出</a>
+  <script>
+    document.querySelector('input').onchange = async e => {
+      const data = new FormData()
+      data.append('budget', e.target.files[0])
+      await fetch('/upload', { method: 'POST', body: data })
+    }
+    document.querySelector('#send').onclick = async () => {
+      const input = document.querySelector('textarea')
+      const result = await fetch('/message', { method: 'POST', body: input.value })
+      const reply = document.createElement('div')
+      reply.dataset.role = 'assistant'
+      reply.textContent = await result.text()
+      document.body.append(reply)
+      document.querySelector('h1').textContent = '四季度回款计划'
+      input.value = ''
+    }
+  </script>`
 const target = createServer((request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1')
-  if (request.method === 'GET' && url.pathname === '/delivery') {
+  if (request.method === 'GET' && url.pathname === '/dialogue') {
+    response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+    response.end(dialogue)
+  } else if (request.method === 'GET' && url.pathname === '/result.csv') {
+    operations.push('export')
+    response.writeHead(200, { 'Content-Type': 'text/csv', 'Content-Disposition': 'attachment; filename=result.csv' })
+    response.end('id,value\n1,42\n')
+  } else if (request.method === 'POST' && ['/upload', '/message'].includes(url.pathname)) {
+    const chunks = []
+    request.on('data', chunk => chunks.push(chunk))
+    request.on('end', () => {
+      const data = Buffer.concat(chunks)
+      const action = url.pathname === '/message' ? data.toString() :
+        data.includes('[Content_Types].xml') && data.includes('预算.v2.xlsx') ? 'xlsx' : 'invalid'
+      operations.push(action)
+      response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
+      response.end('已收到' + action)
+    })
+  } else if (request.method === 'GET' && url.pathname === '/delivery') {
     response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
     response.end(page)
   } else if (request.method === 'GET' && url.pathname === '/check') {
@@ -299,6 +340,45 @@ async function verifyIsolation(api, url, savedPath) {
   return path
 }
 
+async function verifyDynamic(api, url, savedPath) {
+  let path = savedPath
+  if (!path) {
+    const project = '会话标题与文件'
+    const { id } = await api('projects', { name: project })
+    const base = 'projects/' + id + '/cycles'
+    const requirement = ['已有会话仅上传“预算.v2.xlsx”后，原会话标题保持不变。',
+      '在“问题”输入框依次发送“你好”、“查一下四季度回款计划”、“按月列出”，回复包含“按月列出”，会话标题发生变化，会话标题长度不超过50个字符。',
+      '点击“导出”按钮，下载文件“result.csv”。'].join('\n')
+    const source = await api('files?name=dynamic.md', requirement)
+    const { id: designId } = await api('designs', { project, source_id: source.id, requirement })
+    const design = await api('designs/' + designId)
+    const cycle = await api(base + '/delegate', { design_id: designId, design_revision: design.revision,
+      url: new URL('/dialogue', url).href, authorized: true, browser_authorized: true, allow_writes: true })
+    path = base + '/' + cycle.id
+  }
+  let detail
+  for (let n = 0; n < 260; n++) {
+    detail = await api(path)
+    if (!['queued', 'running'].includes(detail.status)) break
+    await pause(250)
+  }
+  const run = detail.runs.at(-1)
+  assert.equal(detail.status, 'awaiting_signoff', JSON.stringify([detail.delegation, run.results]))
+  assert.deepEqual(detail.delegation.questions, [])
+  assert.ok(run.report.eligible && !detail.signature)
+  assert.deepEqual(run.report.coverage.map(c => c.status), ['passed', 'passed', 'passed'])
+  assert.deepEqual(operations.splice(0), savedPath ? [] : ['xlsx', '你好', '查一下四季度回款计划', '按月列出', 'export'])
+  const events = await api('cycles/' + detail.id + '/output?limit=500')
+  assert.ok(events.some(e => e.kind === 'progress' && e.text.includes('合成测试文件')))
+  for (const scene of detail.delegation.scenarios) {
+    assert.equal(scene.execution_status, 'passed')
+    assert.ok(events.some(e => e.kind === 'execution.step' && e.activity_id === scene.activity_id))
+  }
+  console.log('Passed', process.platform, savedPath ? 'packaged reopen' : 'source',
+    'P16 generated XLSX upload, unchanged baseline, three replies, title and download evidence')
+  return path
+}
+
 async function sign(api, path, detail) {
   const run = detail.runs.at(-1)
   await api(path + '/actions', { revision: detail.revision, action: 'sign', name: '测试签署人',
@@ -438,12 +518,14 @@ try {
       const result = await delegate(api, url)
       result.strategyPath = await verifyStrategy(api, url)
       result.isolationPath = await verifyIsolation(api, url)
+      result.dynamicPath = await verifyDynamic(api, url)
       if (!handoff) await sign(api, result.path, result.detail)
       return result
     })
     if (handoff) await launch(isolated, false, async api => {
       await strategyGate(api, record.strategyPath, true)
       await verifyIsolation(api, url, record.isolationPath)
+      await verifyDynamic(api, url, record.dynamicPath)
       await verifyHandoff(api, record)
     })
   }

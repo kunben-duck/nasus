@@ -26,7 +26,14 @@ def respond(url, key, body, *, on_delta=None):
     query = "查询后页面显示“地址错误”。"
     explicit = "用户点击“查询”按钮，页面显示“地址错误”。"
     upload = "已有会话仅上传“预算.v2.xlsx”后，原会话标题保持不变。"
-    if "需求质量评估" in system and user["requirement"] == "\n".join([api, explicit, upload]):
+    turns = "在“问题”输入框依次发送“你好”、“查一下四季度回款计划”、“按月列出”，回复包含“按月列出”，会话标题发生变化，会话标题长度不超过50个字符。"
+    export = "点击“导出”按钮，下载文件“result.csv”。"
+    dynamic = [upload, turns, export]
+    if "需求质量评估" in system and user["requirement"] == "\n".join(dynamic):
+        result = dict(summary="上传、对话和导出", risks=[], questions=[], criteria=dynamic)
+    elif "revisable_ids" in user and turns in user["requirement"]:
+        result = dict(questions=[], points=[dict(title="动态验证", source="AC-001")], reuse=[], revisions=[])
+    elif "需求质量评估" in system and user["requirement"] == "\n".join([api, explicit, upload]):
         result = dict(summary="三个独立场景", risks=[], questions=[], criteria=[api, explicit, upload])
     elif "revisable_ids" in user and upload in user["requirement"]:
         result = dict(questions=[], points=[dict(title="配送接口", source="AC-001")], reuse=[], revisions=[])

@@ -34,8 +34,12 @@ class _Unavailable(Exception):
     """Only fixed, non-sensitive descriptions are suitable for a test report."""
 
 
-class _AnchorMismatch(AssertionError):
+class _AssertionMismatch(AssertionError):
     """A bounded assertion with a fixed reason, never a Playwright message or page URL."""
+
+
+class _AnchorMismatch(_AssertionMismatch):
+    """The rendered anchor did not match the expected location."""
 
 
 class _Traffic:
@@ -51,10 +55,12 @@ class _Traffic:
         self.url = httpx.URL(origin)
         self.methods = _READ | {"POST", "PUT", "PATCH", "DELETE"} if writes else _READ
         self.pending = 0
+        self.write_count = 0
         self.stopping = stopping
         self.problem = ""
         self.closing = False
         self.anchor = None
+        self.dynamic = None
 
     async def start(self, stack):
         secure = self.url.scheme == "https"
@@ -88,6 +94,7 @@ class _Traffic:
     async def handle(self, route):
         from playwright.async_api import Error
         write = route.request.method not in _READ
+        self.write_count += int(write)
         observed = write or route.request.resource_type in self.observe_reads
         self.pending += int(observed)
         try:
@@ -185,8 +192,14 @@ async def _capture(page, target, scope):
         if target:
             with suppress(Error):
                 box = await target.bounding_box(timeout=150)
+        masks = [page.locator(_MASK)]
+        if scope.dynamic:
+            from . import cycle_dynamic
+            masks.append(page.locator(cycle_dynamic.MASK))
+            if target and scope.dynamic.mask_target:
+                masks.append(target)
         image = await page.screenshot(type="jpeg", quality=74, timeout=1200, caret="hide",
-                                      mask=[page.locator(_MASK)], mask_color="#64748b")
+                                      mask=masks, mask_color="#64748b")
         await scope.check_page(page)
         if box and box["width"] and box["height"]:
             with Image.open(BytesIO(image)) as shot, BytesIO() as buf:
@@ -251,7 +264,7 @@ async def _perform(page, origin, step, target):
 async def _drive(page, origin, step, target, scope, live):
     """Sample during waits as well as at boundaries. Do not re-issue the action."""
     from playwright.async_api import Error
-    from . import cycle_targets
+    from . import cycle_dynamic, cycle_targets
     scope.check()
     await scope.check_page(page)
     automatic = isinstance(step, cycle_ui.Intent)
@@ -260,6 +273,11 @@ async def _drive(page, origin, step, target, scope, live):
     assertion = step.action.startswith("expect_")
 
     async def action():
+        if automatic and scope.dynamic and assertion:
+            await scope.dynamic.check_upload(scope)
+        if automatic and step.action in cycle_dynamic.ACTIONS:
+            scope.anchor = None
+            return await cycle_dynamic.perform(page, scope, step)
         if scope.anchor and step.action == "expect_text":
             return await cycle_targets.anchor_assertion(page, scope.anchor, step, target, automatic=automatic)
         if automatic and scope.explored_path and step.action == "click":
@@ -281,15 +299,17 @@ async def _drive(page, origin, step, target, scope, live):
                 scope.check()
                 if not job.done():
                     await live()
-            await job
+            message = await job
         if not scope.permitted(httpx.URL(page.url)):
             raise _Unavailable("测试已离开授权页面，未继续执行。")
+        if automatic and step.action in cycle_dynamic.ACTIONS:
+            return "passed", message
         if assertion and scope.anchor:
             if step.action == "expect_text":
                 return "passed", "路径与锚点一致，目标区域内的预期文本已进入视口。"
             return "passed", "已核对页面路径和锚点，目标区域已进入视口，检查通过。"
         return "passed", "检查通过。" if assertion else "操作已完成。"
-    except _AnchorMismatch as exc:
+    except _AssertionMismatch as exc:
         return "failed", str(exc)
     except AssertionError:
         if not step.action.startswith("expect_"):
@@ -302,6 +322,8 @@ async def _drive(page, origin, step, target, scope, live):
                 raise _Unavailable("断言目标已失效。") from None
         return "failed", "页面结果与预期不符。"
     except (Error, TimeoutError, httpx.InvalidURL):
+        if automatic and step.action in cycle_dynamic.ACTIONS:
+            return "unverified", "页面已变化或操作超时，结果未确认，未重复执行。"
         if automatic:
             return "unverified", "页面加载或操作未完成，请核对用例描述和当前画面。"
         return "unverified", "页面加载、控件定位或操作未完成，请核对页面与选择器。"
@@ -325,9 +347,14 @@ def _meta(step, index, phase, result="info", assertion=""):
 
 async def _discover(page, step, scope, snapshot):
     from playwright.async_api import Error
-    from . import cycle_targets
+    from . import cycle_business, cycle_dynamic, cycle_targets
     scope.check()
-    task = asyncio.create_task(cycle_targets.resolve(page, step.model_dump()))
+    if cycle_business.requires_write([step]) and "POST" not in scope.methods:
+        raise _Unavailable("此操作需要写入授权，未操作页面。")
+    if step.action in cycle_dynamic.ACTIONS:
+        task = asyncio.create_task(cycle_dynamic.resolve(page, step.action, step.selector, scope.dynamic))
+    else:
+        task = asyncio.create_task(cycle_targets.resolve(page, step.model_dump()))
     try:
         async with asyncio.timeout(ACTION_SECONDS):
             while not task.done():
@@ -374,15 +401,32 @@ async def _run(origin, steps, allow_writes, progress, frame, stopping, browser_p
 
 async def _run_steps(page, scope, origin, steps, progress, frame):
     """One plan, one set of evidence rules for both browser modes."""
+    from . import cycle_business, cycle_dynamic
+    scope.dynamic = cycle_dynamic.State() if cycle_business.dynamic(steps) else None
+    if not any(step.action == "upload" for step in steps):
+        return await _execute_steps(page, scope, origin, steps, progress, frame)
+    observed = scope.dynamic.observe_upload
+    page.on("response", observed)
+    try:
+        return await _execute_steps(page, scope, origin, steps, progress, frame)
+    finally:
+        page.remove_listener("response", observed)
+        scope.dynamic.pending_files.clear()
+
+
+async def _execute_steps(page, scope, origin, steps, progress, frame):
     evidence = []
     for index, step in enumerate(steps, 1):
         begin = monotonic()
         if scope.stopping():
             raise InterruptedError("cycle stopped")
         target = None
+        if scope.dynamic:
+            scope.dynamic.begin(step, steps)
 
         async def snapshot(phase):
-            frame(_meta(step, index, phase), await _capture(page, target, scope))
+            status = scope.dynamic.status if scope.dynamic else ""
+            frame(_meta(step, index, phase, assertion=status), await _capture(page, target, scope))
 
         try:
             await scope.check_page(page)

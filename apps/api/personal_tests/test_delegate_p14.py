@@ -84,12 +84,14 @@ class StrategyFlow(unittest.TestCase):
             self.assertIn(title, labels)
 
     def test_unavailable_operation_does_not_become_a_question_or_authorize_writes(self):
+        self.rules[1] = UPLOAD.replace(".xlsx", ".unsupported")
+        self.explanation = "当前无法生成这种格式的测试文件。"
         self.start(allow_writes=True)
         result = self.f.run_once("blocked")
         self.assertFalse(result["delegation"]["questions"])
         self.assertEqual([r["basis"] for r in result["cases"]], [READ])
         self.assertEqual([step["method"] for c in result["cases"] for step in c["steps"]], ["GET"])
-        self.assertEqual(result["delegation"]["deferred_criteria"][0]["rule"], UPLOAD)
+        self.assertEqual(result["delegation"]["deferred_criteria"][0]["rule"], self.rules[1])
         self.assertFalse(result["runs"][0]["report"]["eligible"])
         self.assertFalse(self.f.decision_calls)
         self.f.visit.assert_called_once()

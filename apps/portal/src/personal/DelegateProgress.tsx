@@ -54,13 +54,15 @@ function StrategyRow({ row, lines, inspect, steps }: Inspector & {
   const prefix = id + ' · '
   const cause = scenario?.reason?.startsWith(prefix) ? scenario.reason.slice(prefix.length) : scenario?.reason
   const reasons = new Set([strategy?.reason, scenario?.code !== 'ready' ? cause : undefined])
-  const advice = strategy?.suggestion || scenario?.suggestion
+  const advice = new Set([scenario?.suggestion, strategy?.suggestion])
   const history = strategy?.history?.filter(h => h.attempt !== strategy.attempts || h.reason !== strategy.reason) ?? []
-  return <section className="dgStrategy" aria-label={id + ' 场景详情'}>
+  return <section className="dgStrategy" data-restricted={row.restricted} aria-label={id + ' 场景详情'}>
     <div className="dgVerdict">
       <strong>{id}</strong>
       {scenario && !execution && <span data-status={scenario.status}>{isolationStatus[scenario.status]}</span>}
       {execution && <span data-status={execution}>{executionStatus[execution]}</span>}
+      {scenario?.access === 'write' && <small>涉及写入</small>}
+      {scenario?.access === 'read' && <small>只读</small>}
       {strategy && <><span data-status={strategy.status}>{designStatus[strategy.status]}</span>
         <small>{strategy.source === 'local' ? '本机规则' : '模型推导'}
           {!!strategy.attempts && strategy.attempts > 1 && ' · 已尝试 ' + strategy.attempts + ' 次'}</small></>}
@@ -85,7 +87,7 @@ function StrategyRow({ row, lines, inspect, steps }: Inspector & {
       </dl>)}
     </details>}
     {[...reasons].map(text => text && <p key={text}>{text}</p>)}
-    {advice && <p className="dgAdvice">建议 · {advice}</p>}
+    {[...advice].map(text => text && <p className="dgAdvice" key={text}>建议 · {text}</p>)}
     {!!history.length && <details>
       <summary>自主纠错记录 · {history.length} 条</summary>
       <ol>{history.map(({ attempt, reason, suggestion, activity_id }) => <li key={attempt}>
@@ -110,6 +112,8 @@ function Strategies({ data, lines, inspect, checks }: Inspector & {
   if (!strategies.length && !scenarios.length) return null
   const rows = scenarioRows(data)
   const issues = rows.filter(row => row.attention)
+  const restricted = issues.filter(row => row.restricted)
+  const other = (issuesOnly && issues.length ? issues : rows).filter(row => !row.restricted)
   const designed = strategies.filter(item => item.status === 'designed').length
   const unsupported = strategies.filter(item => item.status === 'unsupported').length
   const retrying = strategies.filter(item => item.status === 'retrying').length
@@ -117,8 +121,10 @@ function Strategies({ data, lines, inspect, checks }: Inspector & {
   const isolated = scenarios.filter(item => item.status === 'blocked').length
   const dependent = scenarios.filter(item => item.status === 'dependent').length
   const failed = scenarios.filter(item => item.execution_status === 'failed' || item.execution_status === 'blocked').length
-  const canFilter = rows.length > 5 && issues.length > 0 && issues.length < rows.length
-  return <details className="dgHistory" open={!!(retrying || isolated || dependent || failed)}>
+  const canFilter = issues.length > 0 && issues.length < rows.length
+  const renderRow = (row: typeof rows[number]) => <StrategyRow key={row.id} row={row} lines={lines} inspect={inspect}
+    steps={row.scenario && checks?.get(row.scenario.rule)} />
+  return <details className="dgHistory" open={!!(retrying || restricted.length || failed)}>
     <summary><span role="status">{scenarios.length ? <>场景依赖与执行策略 · 共 {scenarios.length} 项
       {!!isolated && ' · 已隔离 ' + isolated + ' 项'}
       {!!dependent && ' · 前置受限 ' + dependent + ' 项'}
@@ -132,9 +138,12 @@ function Strategies({ data, lines, inspect, checks }: Inspector & {
         {canFilter && <label className="cyPush"><input type="checkbox" checked={issuesOnly}
           onChange={e => filter(e.target.checked)} />仅看异常和待处理场景 · {issues.length}</label>}
       </div>
-      {(canFilter && issuesOnly ? issues : rows).map(row =>
-        <StrategyRow key={row.id} row={row} lines={lines} inspect={inspect}
-          steps={row.scenario && checks?.get(row.scenario.rule)} />)}
+      {!!restricted.length && <section aria-label="全部受限场景">
+        <h3>受限场景及原因 · {restricted.length} 项</h3>
+        {restricted.map(renderRow)}
+      </section>}
+      {!!restricted.length && !!other.length && <h3>其余场景 · {other.length} 项</h3>}
+      {other.map(renderRow)}
     </div>
   </details>
 }
@@ -149,7 +158,7 @@ function CoverageGaps({ data, lines }: { data: Delegation; lines: number[] }) {
   return <section className="dgGap" role="status">
     <strong>{!!gaps.length && gaps.length + ' 项验收条件未纳入本轮执行，'}存在覆盖缺口，不能准出。</strong>
     {data.stage === 'execution' && <p>本轮只检查已纳入的场景。缺口解决后，请重新发起全程测试。</p>}
-    {!!(missing.length || reasons.length) && <details>
+    {!!(missing.length || reasons.length) && <details open={!shown.size}>
       <summary>{gaps.length || data.strategies?.length ? '查看未覆盖的场景和原因' : '查看未覆盖的规则'}</summary>
       <div className="dgBody">
         {!!reasons.length && <ol>{reasons.map((q, i) => <li key={i}>{q}</li>)}</ol>}
@@ -268,6 +277,7 @@ function Decision({ cycle, disabled, send, lines }: Controls & { lines: number[]
       }} />
   }
   const limited = !clarify && !canContinue && !unknown && hasCoverageGap(data)
+    && !data.scenarios?.some(row => row.status === 'ready')
   const recheck = canContinue && data.can_recheck
   return <fieldset className="dgNeed" disabled={disabled}>
     <h3>{limited ? '当前没有可独立执行的场景' : recheck ? '复核已有澄清记录'
@@ -288,7 +298,7 @@ function Decision({ cycle, disabled, send, lines }: Controls & { lines: number[]
     </>}
     {continuation?.action === 'retry' && <p>{unknown
       ? '重试可能重复计费，请先核对上次调用记录。' : limited
-      ? '可查看节点回放了解受限原因，条件具备后再重试。' : '请核对错误后再重试，nasus 会从未完成的节点继续。'}</p>}
+      ? '请先核对上方各场景的受限原因。重试沿用原授权，如需新增写入权限，请发起新周期。' : '请核对错误后再重试，nasus 会从未完成的节点继续。'}</p>}
     <p>{!canContinue && '校验通过后将按原授权自动执行。'}模型调用可能计费。{cycle.allow_writes && '本次任务允许写入或删除数据。'}</p>
     <div className="cyLine">
       {continuation && <button type="button" className="primary" disabled={!!note}

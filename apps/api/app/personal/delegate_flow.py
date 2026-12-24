@@ -3,10 +3,11 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 
-from . import (agent_service, controller_plan, cycle_execution as execution, cycle_intent, cycle_store as store,
+from . import (agent_service, controller_actions, controller_plan, cycle_execution as execution, cycle_intent,
+               cycle_store as store,
                delegate_acceptance as acceptance, delegate_batch, delegate_checks as checks, delegate_clarify,
                delegate_contract, delegate_coverage, delegate_decision_review, delegate_decisions as decisions,
-               delegate_design as design, delegate_explore, delegate_html, delegate_strategy,
+               delegate_dependencies, delegate_design as design, delegate_explore, delegate_html, delegate_strategy,
                delegate_model as model, delegate_planning,
                delegate_repair as repair, delegate_scope as scope,
                delegate_store as state, node_output, planning, provider)
@@ -55,7 +56,8 @@ class Node:
                     kwargs["output_limit"] = limit
                 if function is delegate_strategy.design:
                     kwargs["allow_writes"] = self.cycle["allow_writes"]
-                if function is model.review and work.get("review_parts"):
+                if function is model.review and (work.get("review_parts")
+                                                  or self.cycle["delegation"].get("deferred_criteria")):
                     kwargs["partitioned"] = True
                 if function is model.quality:
                     kwargs["propose"] = True
@@ -123,7 +125,7 @@ def _decide(service, cycle, d, work, brief):
         d.pop("pending_decisions")
         work.pop("strategy", None)
         limited = Node(service, cycle, "controller", "独立场景分流")
-        repair.note(d, limited, f"已达到两轮澄清，仅执行 {len(subset)} 项独立只读检查，存在覆盖缺口，不能准出。")
+        repair.note(d, limited, f"已达到两轮澄清，仅保留 {len(subset)} 项独立检查，存在覆盖缺口，不能准出。")
         work["requires"] = [limited.done("待核对场景不执行，计入报告")]
         if resume == "analysis":
             work["independent"] = subset
@@ -545,12 +547,14 @@ def _review(service, cycle, d, work, brief):
                 checks.check_source(cycle, row)
             return validator.done("原文、数据和断言依据已核对")
 
-        if len(rows) > model.REVIEW_SIZE and not d.get("deferred_criteria") and "exploration" not in d:
+        # Only an entirely read-only, locally proven subset can use abbreviated review.
+        local_subset = d.get("deferred_criteria") and not delegate_dependencies.has_writes(d)
+        if len(rows) > model.REVIEW_SIZE and not local_subset and "exploration" not in d:
             work["requires"] = [local()]
             work["review_parts"] = dict(cursor=0, reports=[])
             return
         reviewer = Node(service, cycle, "reviewer", "独立用例质量与覆盖复核")
-        if d.get("deferred_criteria"):
+        if local_subset:
             checks.validate_batch(cycle, rows)
             prior = local()
             report = dict(summary="仅复核已确认的独立只读检查，未确认项保留为覆盖缺口。", issues=[])
@@ -620,7 +624,7 @@ def _compile(service, cycle, d, work, brief):
     except checks.RequiresNewCycle as exc:
         if len(d["criteria"]) < 2:
             raise
-        work["requires"] = [node.done("不扩大本轮授权，单独核对其余只读场景")]
+        work["requires"] = [node.done("不扩大本轮授权，单独核对其余独立场景")]
         return design.admission_gap(service, cycle, row, exc)
     except (InvalidResult, provider.OutputTruncated) as exc:
         if isinstance(exc, provider.OutputTruncated):
@@ -637,6 +641,19 @@ def _compile(service, cycle, d, work, brief):
         except Conflict as exc:
             # A missing or changed grant invalidates the frozen plan as a whole.
             raise checks.RequiresNewCycle(str(exc)) from None
+    try:
+        access = controller_actions.partial_access(cycle, row["source"], plan["steps"])
+    except Conflict as exc:
+        work["requires"] = [node.done("操作范围发生变化，重新核对其余场景")]
+        return design.admission_gap(service, cycle, row, checks.NeedsInput(str(exc)))
+    if plan["auto_ui"]:
+        from . import cycle_business, cycle_ui
+        if cycle_business.dynamic(plan["steps"]):
+            node.output("按原文核验浏览器步骤 · " + " → ".join(cycle_ui.LABELS[s["action"]] for s in plan["steps"]))
+            if any(s["action"] == "upload" for s in plan["steps"]):
+                node.output("执行时生成合成测试文件，仅使用需求中的文件名，不读取本机文件。")
+        if d.get("deferred_criteria"):
+            node.output("独立场景 · " + ("已复核同源写入授权，串行执行" if access else "仅允许只读请求"))
     work["plans"].append(plan)
     label = "浏览器" if plan["auto_ui"] else "接口"
     work.setdefault("compiled", []).append(node.done(f"{label} · {len(plan['steps'])} 步 · " + row["point"]))
@@ -680,6 +697,9 @@ def _publish(db, cycle):
         raise checks.RequiresNewCycle("原周期只授权纳入 50 条用例。请新建全程测试以授权完整范围。")
     if not acceptance.valid(d):
         raise Conflict("验收条件与已复核的原文关联发生变化，未纳入执行。")
+    if d.get("deferred_criteria"):
+        for row, plan in zip(work["rows"], work["plans"], strict=True):
+            controller_actions.partial_access(cycle, row["source"], plan["steps"])
     basis = state.execution_basis(cycle)
     origins = delegate_batch.bind(db, cycle) if cycle.get("batch_id") else {}
     refs = scope.publish(db, cycle["project_id"], d["design_id"], d["design_revision"],

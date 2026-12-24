@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from . import case_quality, cycle_intent, delegate_html, delegate_http
+from . import case_quality, cycle_business, cycle_intent, delegate_html, delegate_http
 
 
 # Split only between sentences. A path can contain '?', a JSON number a
@@ -21,6 +21,8 @@ _CONTEXT = re.compile(
 _OUTCOME = re.compile(
     r"显示|展示|出现|提示|可见|隐藏|消失|可用|启用|禁用|置灰|灰显|已勾选|未勾选|可点击|"
     r"跳转|(?:路径|地址|URL|网址|内容|值)为|包含|不存在|保持|拒绝|不保存|未保存|不写入|不能超过|不得超过|"
+    r"发生变(?:化|更)|发生改变|(?:标题|长度|字数)(?:不超过|不大于|上限)|"
+    r"回复(?:应?包含|非空|不为空)|收到回复|下载(?:到|文件|成功|□)|"
     r"返回(?:状态码|错误|成功|结果|数据|□)|HTTP\s*[2-5]\d\d\b|"
     r"\b(?:shows?|displays?|appears?|visible|hidden|disabled|enabled|returns?|responds?|must|should)\b", re.I)
 _REQUEST = re.compile(r"(?<![a-z])(?:GET|POST|PUT|PATCH|DELETE)\s+/", re.I)
@@ -254,6 +256,12 @@ def _matches(rule, source, step):
         return False
     if rule == source and (html := delegate_html.example(rule)):
         return step == html
+    if bound := cycle_business.plan(rule, ""):
+        try:
+            return (case_quality.quoted(rule, source)
+                    and cycle_intent.plan(dict(steps=[step]), "/") == cycle_intent.plan(bound, "/"))
+        except ValueError:
+            return False
     if sequence := ui_step(rule, min_actions=1):
         # The final assertion alone cannot certify a missing or reordered interaction.
         if not case_quality.quoted(rule, source):
@@ -286,7 +294,7 @@ def _matches(rule, source, step):
 
 def _outcomes(rule):
     """One sentence can require multiple observations after the same action."""
-    if _REQUEST.search(rule) or delegate_html.example(rule):
+    if _REQUEST.search(rule) or delegate_html.example(rule) or cycle_business.plan(rule, ""):
         return []
     try:
         return [p for p in cycle_intent._parts(rule) if _observable(p)]
@@ -306,7 +314,7 @@ def _observed(part, expected):
 def _obligations(text):
     # A linked action and its result(s) must be verified in one browser case.
     # Separate complete scenarios and HTTP requests still need independent matches.
-    if ui_step(text, min_actions=1):
+    if ui_step(text, min_actions=1) or (cycle_business.relevant(text) and len(cycle_business.draft(text) or []) == 1):
         return [text.strip(_END)]
     return [c.strip(_END) for c in _clauses(text) if _observable(c)]
 
@@ -323,11 +331,31 @@ def _candidates(rows):
             yield i, n, source, step
 
 
+def _dynamic_links(criterion, expected, rows):
+    """A multi-turn exchange needs a single case in the right order, including every observation."""
+    required = cycle_intent.plan(expected, "/")
+    found = []
+    for i, row in enumerate(rows):
+        content = row["content"]
+        if (content.get("precondition") or criterion.strip(_END) != row.get("source", "").strip(_END)
+                or any(not case_quality.quoted(step["expected"], criterion) for step in content["steps"])):
+            continue
+        try:
+            if cycle_intent.plan(content, "/") == required:
+                found.extend(dict(row=i, step=n) for n in range(1, len(content["steps"]) + 1))
+        except ValueError:
+            continue
+    return found
+
+
 def links(criteria: list[str], rows: list[dict]) -> list[list[dict]]:
     """Bind each criterion to original (one-based) steps, never a title or whole case."""
     steps = list(_candidates(rows))
     result = []
     for criterion in criteria:
+        if bound := cycle_business.plan(criterion, ""):
+            result.append(_dynamic_links(criterion, bound, rows))
+            continue
         clauses = _obligations(criterion) or [criterion.strip(_END)]
         found = {}
         for clause in clauses:

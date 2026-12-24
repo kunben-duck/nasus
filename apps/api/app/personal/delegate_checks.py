@@ -62,6 +62,13 @@ def _positive(source, text):
 
 def _validate_targets(steps, source, writes, *, requirement=None):
     """Match each interaction to one ordered, affirmative instruction in the brief."""
+    from . import cycle_business
+    try:
+        if cycle_business.validate_targets(steps, source, writes, requirement):
+            return
+    except ValueError as exc:
+        raise NeedsInput(str(exc)[:240]) from None
+
     # Dynamic fragments are escaped literals. Match the whole control name or
     # value, not a prefix like “保存” in “保存草稿”, or 10 in 100.
     def literal(text):

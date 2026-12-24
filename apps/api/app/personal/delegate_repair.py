@@ -133,14 +133,17 @@ def _reuse(work, rows, points):
 
 def _literal_row(context, title, rule, draft_content):
     """Reuse only a pinned case with the same operation group and full assertion."""
+    from . import cycle_business
     draft = dict(point=title, source=rule, content=draft_content)
+    exact = cycle_business.draft(rule) is not None
     for ref in context["history"]:
         content = ref["content"]
         if (not ref.get("confirmed") or content["precondition"].strip() or len(content["steps"]) != 1
                 or content["steps"][0]["action"] != draft_content["steps"][0]["action"]):
             continue
         candidate = dict(source=rule, content=content)
-        if not case_quality.evidence_issues(candidate) and delegate_coverage.links([rule], [candidate])[0]:
+        if ((not exact or content["steps"] == draft_content["steps"])
+                and not case_quality.evidence_issues(candidate) and delegate_coverage.links([rule], [candidate])[0]):
             return dict(**candidate, point=content["title"], case_id=ref["case_id"],
                         revision=ref["revision"], design_revision=ref["design_revision"])
         # Changed contract. Keep its provenance without modifying the old case.
@@ -149,6 +152,11 @@ def _literal_row(context, title, rule, draft_content):
 
 
 def plan_independent(d, work, drafts):
+    from . import delegate_dependencies
+    if delegate_dependencies.has_writes(d):
+        # Review the exact recovered scope. Do not substitute other historical actions.
+        _prepared(d, work, drafts, [])
+        return
     rows = [_literal_row(work["context"], row["point"], row["source"], row["content"])
             if len(row["content"]["steps"]) == 1 else row for row in drafts]
     _prepared(d, work, rows, [])
@@ -210,10 +218,14 @@ def plan(d, work, brief, plan, node, *, literal=False):
     rows = checks.historical(plan, work["context"])
     points = list(plan["points"])
     if d.get("p6") and not plan["questions"]:
-        from . import delegate_strategy
+        from . import cycle_business, delegate_strategy
         rows, points = _group_ui(d, work, rows, points, node, literal=literal)
         # A title alone does not prove that a terse business trigger is executable.
         inferred = {r for r in d["criteria"] if delegate_strategy.needs_design(r)}
+        # A historical generic click or a static text check cannot substitute for
+        # a file, a round-trip response or a comparison with the original state.
+        dynamic = {r for r in inferred if cycle_business.draft(r)}
+        rows = [r for r in rows if r["source"] not in dynamic]
         points = [p for p in points if p["source"] not in inferred]
         gaps = []
         for i, rule in enumerate(d["criteria"], 1):

@@ -11,7 +11,8 @@ from . import (browser_environment, controller_plan, cycle_execution, cycle_logi
                cycle_runner, cycle_targets, cycle_ui_runner as runner)
 from .storage import Conflict
 
-_ROLES = {"button", "link", "textbox", "combobox", "checkbox", "radio", "switch", "tab", "menuitem"}
+_ROLES = {"button", "link", "textbox", "combobox", "checkbox", "radio", "switch", "tab", "menuitem",
+          "file", "download"}
 _NAME = re.compile(r"[a-zA-Z\u3400-\u9fff][a-zA-Z\u3400-\u9fff _-]{1,39}")
 _PRIVATE = re.compile(r"密码|口令|凭据|验证码|令牌|密钥|password|passcode|credential|secret|token|otp", re.I)
 
@@ -27,8 +28,9 @@ _LABELS = r"""controls => {
     if (!visible(el) || el.matches(':disabled,[aria-disabled=true]') || sensitive(el)) continue;
     const link = el.closest('a[href]');
     if (link && (link.origin !== location.origin || link.username || link.password ||
-        link.hasAttribute('download') || (link.target && link.target !== '_self'))) continue;
-    const role = el.getAttribute('role') || (el.matches('button,summary,input[type=button],input[type=submit]')
+        (link.target && link.target !== '_self'))) continue;
+    const role = el.matches('input[type=file]') ? 'file' : link?.hasAttribute('download') ? 'download'
+      : el.getAttribute('role') || (el.matches('button,summary,input[type=button],input[type=submit]')
       ? 'button' : link ? 'link' : el.matches('select') ? 'combobox'
       : el.matches('input[type=checkbox],input[type=radio]') ? el.type : 'textbox');
     const label = el.labels?.length === 1 ? el.labels[0] : null;
@@ -75,7 +77,7 @@ async def _scan(page, scope, entry, rules):
     try:
         await page.goto(entry, wait_until="domcontentloaded", timeout=runner.ACTION_SECONDS * 1000)
         await scope.check_page(page)
-        controls = page.locator(cycle_targets._CONTROLS).filter(visible=True)
+        controls = page.locator(cycle_targets._CONTROLS + ",input[type=file]").filter(visible=True)
         previous = []
         stable = 0
         for _ in range(16):

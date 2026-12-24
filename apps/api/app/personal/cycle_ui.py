@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 from pydantic import Field, model_validator
 
-from . import cycle_runner
+from . import cycle_business, cycle_intent, cycle_runner
 from .design import Contract
 
 LABELS = {
@@ -15,6 +15,11 @@ LABELS = {
     "check": "勾选", "uncheck": "取消勾选", "expect_visible": "检查元素可见",
     "expect_text": "检查包含文本", "expect_value": "检查控件值", "expect_url": "检查页面路径",
     "expect_hidden": "检查元素隐藏", "expect_enabled": "检查控件可用", "expect_disabled": "检查控件禁用",
+    "upload": "上传测试文件", "download": "下载文件", "expect_download": "核对下载文件",
+    "capture": "记录操作前状态", "expect_changed": "检查内容已变化", "expect_unchanged": "检查内容保持不变",
+    "expect_title": "核对完整标题", "expect_length": "核对字符数上限",
+    "send": "发送消息并等待回复", "expect_reply": "核对最新回复",
+    "drag": "拖动", "press": "按键",
     "expect_checked": "检查已勾选", "expect_unchecked": "检查未勾选",
 }
 _VALUES = {"fill", "select", "expect_value", "expect_text"}
@@ -131,4 +136,11 @@ def check_coverage(steps: list[dict], content: dict, entry: str) -> list[Intent]
         checked = step.action.startswith("expect_")
     if last != len(content["steps"]) or not checked:
         raise ValueError("存在未验证的用例步骤。")
+    # Rebind the entire sequence at execution too. Substituting a click for an upload,
+    # removing a baseline, or reordering turns must never bypass admission checks.
+    if cycle_business.dynamic(plan) or any(
+            cycle_business.relevant(s.get("action", "") + "，" + s.get("expected", "")) for s in content["steps"]):
+        cycle_intent.validate(content, entry, steps[1:])
+        if first.selector or first.value:
+            raise ValueError("授权入口不能包含操作值。")
     return plan

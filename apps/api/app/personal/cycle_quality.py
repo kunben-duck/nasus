@@ -348,12 +348,13 @@ def _delegated_scope(cycle, coverage):
                                         + attempt["reason"] + " " + attempt["suggestion"]))
     if d.get("scenarios"):
         lines.extend(["", "### 场景依赖与隔离", "",
-                      "| 条件 | 业务规则 | 前置场景 | 结论 | 依据及建议 |", "| --- | --- | --- | --- | --- |"])
+                      "| 条件 | 业务规则 | 操作类型 | 前置场景 | 结论 | 依据及建议 |", "| --- | --- | --- | --- | --- | --- |"])
         results = {c["criterion"]: c["status"] for c in coverage or []}
         for item in d["scenarios"]:
             label = {"dependent": "受前置影响", "blocked": "未执行"}.get(item["status"])
             label = label or _STATUS.get(results.get(item["rule"]), "未验证")
-            lines.append(_row(item["id"], item["rule"], "、".join(item["depends_on"]) or "无",
+            access = {"write": "写入", "read": "只读"}.get(item.get("access"), "待核对")
+            lines.append(_row(item["id"], item["rule"], access, "、".join(item["depends_on"]) or "无",
                               label, item["reason"] + " " + item["suggestion"]))
     if d.get("deferred_questions"):
         lines.extend(["", "### 待核对规则与覆盖缺口", ""])

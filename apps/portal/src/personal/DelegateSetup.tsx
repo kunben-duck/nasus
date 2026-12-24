@@ -139,6 +139,7 @@ function DelegateForm({ projectId, project, initialId, batch, chat, reconcile, d
       <label className="csCheck"><input type="checkbox" checked={allow_writes} disabled={!authenticated}
         onChange={e => set({ ...data, allow_writes: e.target.checked })} />
         允许同源写入和删除，仅{rows ? '本批次全部需求' : '本次任务'}及其回归有效</label>
+      {!off.has('ui-automation') && <p className="cyHint">上传和发送消息需要写入授权。nasus 会按需求中的文件名生成测试文件，不读取你的本地文件。下载时会核对文件名和大小。</p>}
       <label className="csCheck"><input type="checkbox" checked={target.auto_bug}
         onChange={e => set({ ...data, target: { ...target, auto_bug: e.target.checked } })} />
         断言失败时自动创建本地缺陷单</label>
@@ -190,7 +191,7 @@ function DelegateForm({ projectId, project, initialId, batch, chat, reconcile, d
           ? '授权后，nasus 会使用已确认的登录执行同源页面操作、接口用例和构建检查。'
           : '请先在上方完成统一认证。'}</p>}
         <p className={allow_writes ? 'csWarn' : ''}>{allow_writes
-          ? '已允许修改和删除数据，补测或回归可能再次写入。请使用隔离数据。'
+          ? '已允许修改和删除数据。其他场景受限时，独立且通过复核的写入仍会执行。补测或回归可能再次写入，请使用隔离数据。'
           : '只执行只读请求。涉及写入的步骤会受阻。'}</p>
         <p>{target.auto_regress ? '等待修复期间将轮询构建，发现新版本后自动回归。'
           : '未开启自动回归。可在更多设置中配置构建检查路径，也可在修复后手动发起回归。'}</p>

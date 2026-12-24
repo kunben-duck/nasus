@@ -74,6 +74,7 @@
   color:var(--cyWaiting); background:var(--cyAlert) }
 .dgStrategy .dgVerdict [data-status=failed] { color:var(--warn); background:var(--cyAlert) }
 .dgStrategy .dgAdvice { color:var(--cyWaiting) }
+.dgStrategy[data-restricted=true] { padding:10px 12px; border-inline-start:3px solid var(--cyWaiting); background:var(--cyAlert); border-radius:6px; overflow-wrap:anywhere }
 .dgStrategy details { margin-top:6px }
 .dgStrategy dl { display:grid; grid-template-columns:auto minmax(0,1fr); gap:4px 12px; margin:6px 0 8px }
 .dgStrategy dt { color:var(--muted) }

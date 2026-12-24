@@ -53,18 +53,19 @@ def _equivalent(cycle, row, draft):
     """Match typed requests or complete ordered UI instructions, never titles or paths alone."""
     if row["source"] != draft["source"] or row["content"]["precondition"].strip():
         return False
-    def compile_read(content):
+    def compile_plan(content):
         source = delegate_http.read_source(cycle["delegation"], row["source"])
-        api = delegate_http.plan(content, source, requirement=delegate_store.requirement(cycle))
+        api = delegate_http.plan(content, source, allow_writes=cycle["allow_writes"],
+                                 requirement=delegate_store.execution_basis(cycle))
         return api if api is not None else cycle_intent.plan(content, cycle["entry_path"])
     try:
-        return compile_read(row["content"]) == compile_read(draft["content"])
+        return compile_plan(row["content"]) == compile_plan(draft["content"])
     except ValueError:
         return False
 
 
 def partition(service, cycle, pending, *, admission=False):
-    """Isolate only provably independent reads, never a model-selected subset."""
+    """Retain independent scenarios within the original grant and review scope."""
     d, work = cycle["delegation"], cycle["_work"]
     node = _node(service, cycle, "controller", "独立场景分流")
     d["deferred_questions"] = list(dict.fromkeys([*d.get("deferred_questions", []),
@@ -74,7 +75,9 @@ def partition(service, cycle, pending, *, admission=False):
     subset = decisions.independent_subset(cycle, [dict(p, implementation=True) for p in pending], derive=True)
     _describe(node, d.get("scenarios", []))
     if not subset:
-        message = "执行能力受限，当前没有可独立执行的场景。" + pending[0]["question"][:240]
+        count = sum(s["status"] != "ready" for s in d.get("scenarios", []))
+        message = "执行能力受限，当前没有可独立执行的场景。" + (
+            f"共 {count} 项受限，请逐项查看原因和建议。" if count > 1 else pending[0]["question"][:240])
         work["requires"] = [node.done(message)]
         stop(d, work, message)
         return
@@ -93,6 +96,8 @@ def partition(service, cycle, pending, *, admission=False):
                 if len(matches) != 1:
                     raise checks.NeedsInput("剩余场景与已复核用例不完全一致，未执行。")
                 keep.append(matches[0])
+            survivors = {id(r) for r in keep}
+            keep = [r for r in work["rows"] if id(r) in survivors]
             checks.validate_batch(cycle, keep)
         except checks.NeedsInput as error:
             d["criteria"], d["acceptance"] = original
@@ -119,7 +124,9 @@ def partition(service, cycle, pending, *, admission=False):
     else:
         repair.plan_independent(d, work, subset)
         d["stage"] = "review"
-    text = f"保留 {len(subset)} 项独立只读检查，{len(d['deferred_criteria'])} 项未执行，报告不能准出。"
+    writes = sum(r["status"] == "ready" and r.get("access") == "write" for r in d.get("scenarios", []))
+    text = (f"保留 {len(subset)} 项独立检查，其中 {writes} 项涉及已授权写入。"
+            f"{len(d['deferred_criteria'])} 项未执行，报告不能准出。")
     repair.note(d, node, text)
     work["requires"] = [node.done("继续核验剩余独立场景")]
     if "_skills" in cycle:
@@ -209,7 +216,8 @@ def advance(service, cycle, d, work, brief):
     designer.output("根据已复核原文、业务决策和控件线索推导 " + "、".join(i["id"] for i in items))
     proposed, remaining = {}, []
     for item in items:
-        content = None if correcting else strategy.local(item["rule"], brief, "补充验证 · " + item["id"])
+        content = None if correcting else strategy.local(
+            item["rule"], brief, "补充验证 · " + item["id"], allow_writes=cycle["allow_writes"])
         if content:
             proposed[item["id"]] = dict(id=item["id"], verdict="designed", source="local",
                                         reason="从原文推导操作与可观察结果。", content=content)
@@ -263,6 +271,12 @@ def advance(service, cycle, d, work, brief):
         else:
             if verdict != "unsupported":
                 reason = "已有业务依据，但仍无法形成可验证的操作与断言。"
+            elif not result.get("code"):
+                # Prefer a specific local validation failure over a generic model refusal.
+                gap = strategy._rule_gap(item["rule"], allow_writes=cycle["allow_writes"])
+                if gap:
+                    result.update(gap)
+                    reason = gap["reason"]
             code = result.get("code", "unsupported")
             suggestion = result.get("suggestion") or "保留原业务规则，待执行能力具备后再验证。"
             fault = dict(code=code, reason=reason, suggestion=suggestion)

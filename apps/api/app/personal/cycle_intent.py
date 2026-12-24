@@ -12,7 +12,7 @@ _JOIN = re.compile(r"(?:[，,;；。\n、]|然后|接着|并且|且|并(?!非)|�
 _CONTROL = re.compile(r"(?:输入框|下拉列表|下拉框|复选框|文本框|选项框|字段|按钮|链接|菜单|选项|控件|"
                       r"\s+(?:text ?box|check ?box|input|field|dropdown|button|link|option|menu))$", re.I)
 _UNSAFE = re.compile(
-    r"密码|验证码|口令|密钥|登录|银行卡|上传文件|删除账户|删除账号|转账|确认支付|执行脚本|"
+    r"密码|验证码|口令|密钥|登录|银行卡|删除账户|删除账号|转账|确认支付|执行脚本|"
     r"删除全部|全部删除|删除所有|清空所有|立即支付|确认付款|立即付款|销户|drop database|"
     r"password|passcode|one-time-code|credential|api[_ -]?key|authorization|cookie|"
     r"\b(?:log ?in|sign ?in|token|secret|transfer funds|delete account)\b|"
@@ -223,8 +223,11 @@ def _grounded(part, proposed, expected):
 
 def _step(source, op):
     action, name, value, path = (op[k] for k in ("action", "selector", "value", "path"))
-    if (action not in _ACTIONS | _ASSERTIONS or len(name) > 300 or len(value) > 500
-            or any(ord(c) < 32 for c in name + value) or _UNSAFE.search(name + " " + value)):
+    from . import cycle_business
+    controls = name + (value.replace("\n", "") if action == "send" else value)
+    if (action not in _ACTIONS | _ASSERTIONS | cycle_business.ACTIONS | cycle_business.ASSERTIONS
+            or len(name) > 300 or len(value) > 500
+            or any(ord(c) < 32 for c in controls) or _UNSAFE.search(name + " " + value)):
         raise ValueError("步骤超出支持的能力或长度限制。")
     if action in {"open", "expect_url"}:
         if name or value or (action == "expect_url" and "?" in path):
@@ -233,9 +236,13 @@ def _step(source, op):
         cycle_runner.validate_path(route)
         if sep:
             cycle_runner.validate_path(fragment)
-    elif (path or (not name.strip() and action not in {"expect_text", "fill", "select", "expect_value"})
-          or (action not in {"fill", "select", "expect_value", "expect_text"} and value)
-          or (action in {"select", "expect_text"} and not value.strip())
+    elif (path or (not name.strip() and action not in {"expect_text", "fill", "select", "expect_value",
+                                                         "upload", "send", "expect_reply", "expect_download"})
+          or (action not in {"fill", "select", "expect_value", "expect_text", "capture", "upload", "download",
+                             "send", "press", "drag", "expect_reply", "expect_title", "expect_length",
+                             "expect_download"} and value)
+          or (action in {"select", "expect_text", "send", "upload", "press", "drag", "expect_title",
+                          "expect_length"} and not value.strip())
           or re.search(r">>|^(?:css=|xpath=|//)|[<>]", name, re.I)):
         raise ValueError("缺少明确的控件名称或预期值。")
     return dict(method="UI", **op, source_step=source, auto=True)
@@ -259,8 +266,37 @@ def _compile(content, entry_path, suggestions):
     if fragment:
         cycle_runner.validate_path(fragment)
     result = [dict(method="UI", **_op("open", path=entry_path), source_step=0, auto=True)]
+    from . import cycle_business
     position = 0
+
+    def proposal(index):
+        nonlocal position
+        if suggestions is None:
+            return None
+        if position == len(suggestions):
+            raise ValueError("模型步骤未完整覆盖用例。")
+        candidate = suggestions[position]
+        proposed = _proposal(candidate)
+        if candidate["source_step"] != index:
+            raise ValueError("模型步骤必须按对应的原始步骤顺序执行。")
+        position += 1
+        return proposed
+
+    def append(index, op, proposed):
+        if not op or (proposed and proposed != op):
+            raise ValueError("动作或预期结果与用例原文不一致。")
+        if op["action"] == "expect_url" and op["path"].startswith("#/"):
+            # Resolve a hash-only expectation relative to the authorized app.
+            op["path"] = start.partition("?")[0] + op["path"]
+        result.append(_step(index, op))
+        if len(result) > 48:
+            raise ValueError("拆分后的浏览器测试步骤超过 48 步。")
+
     for index, row in enumerate(content["steps"], 1):
+        if ops := cycle_business.compile_step(row):
+            for op in ops:
+                append(index, op, proposal(index))
+            continue
         previous = None
         for expected, text in ((False, row["action"]), (True, row["expected"])):
             parts = list(_parts(text))
@@ -270,29 +306,14 @@ def _compile(content, entry_path, suggestions):
                 part = re.sub(r"^(?:再|接着|随后|请|please )\s*", "", part, flags=re.I)
                 if not expected and index == 1 and offset == 0 and _ENTRY.fullmatch(part):
                     continue
-                proposed = None
-                if suggestions is not None:
-                    if position == len(suggestions):
-                        raise ValueError("模型步骤未完整覆盖用例。")
-                    candidate = suggestions[position]
-                    proposed = _proposal(candidate)
-                    if candidate["source_step"] != index:
-                        raise ValueError("模型步骤必须按对应的原始步骤顺序执行。")
-                    position += 1
+                proposed = proposal(index)
                 try:
                     op = _expect(part, previous) if expected else _action(part)
                 except ValueError:
                     if proposed is None:
                         raise
                     op = _grounded(part, proposed, expected)
-                if not op or (proposed and proposed != op):
-                    raise ValueError("动作或预期结果与用例原文不一致。")
-                if op["action"] == "expect_url" and op["path"].startswith("#/"):
-                    # Resolve a hash-only expectation relative to the authorized app.
-                    op["path"] = start.partition("?")[0] + op["path"]
-                result.append(_step(index, op))
-                if len(result) > 48:
-                    raise ValueError("拆分后的浏览器测试步骤超过 48 步。")
+                append(index, op, proposed)
                 if not expected:
                     previous = op
     if suggestions is not None and position != len(suggestions):

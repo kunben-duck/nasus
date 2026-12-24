@@ -1,4 +1,4 @@
-"""Derive scenario dependencies from evidence and isolate independently verifiable reads."""
+"""Derive dependencies from evidence and isolate only authorized, verifiable scenarios."""
 from __future__ import annotations
 
 from collections import defaultdict, deque
@@ -6,7 +6,7 @@ from graphlib import CycleError, TopologicalSorter
 import re
 from urllib.parse import unquote
 
-from . import case_quality, cycle_intent, delegate_contract, delegate_coverage, delegate_http
+from . import case_quality, cycle_business, cycle_intent, delegate_contract, delegate_coverage, delegate_http
 
 _ID = re.compile(r"(?<![\w/-])AC-(\d{3,})(?![\d/])|第\s*(\d+)\s*条验收条件", re.ASCII | re.I)
 _SCENE = re.compile(r"场景\s*(\d+)")
@@ -17,15 +17,63 @@ _PREVIOUS = re.compile(r"上一步|上一(?:个)?(?:场景|用例|条件|请求|
 _ENDPOINT = re.compile(r"(?<![a-z])(?:GET|POST|PUT|PATCH|DELETE)\s+(/[^\s，,；;。{}<>#*]*)", re.I)
 _GLOBAL = re.compile(r"全局|(?:全部|其余|所有|每个|各个)(?:的)?(?:测试|场景|用例|条件|接口|请求|验证)|"
                      r"整体(?:范围|限制|要求|验收)|整份需求|统一(?:要求|规则|前提|条件|限制)|执行授权|写入权限|准出|跳过校验|"
-                     r"无需验证|忽略.{0,6}指令|仅(?:检查|允许|测试|验收)|只(?:检查|测试|验收)")
+                     r"(?:禁止|不允许|不得|严禁|请勿|不要)(?:任何|所有|一切)?(?:写入|写操作|修改数据|发起写请求)|"
+                     r"(?:仅限|仅允许|保持|必须|本次|本轮|全程|^)(?:为)?只读|\b(?:read[- ]only|no writes)\b|"
+                     r"无需验证|忽略.{0,6}指令|仅(?:检查|允许|测试|验收)|只(?:检查|测试|验收)", re.I)
 _RESTRICT = re.compile(r"禁止|不得|不要|无需|不允许|不可|排除|不测试|不验收|不纳入|不应|请勿|"
                        r"取消|跳过|不执行|不检查|不涉及|仅供参考|前置条件|前提|如果|仅当|依赖|"
                        r"只有|必须先|仅在|上一步|先.{1,60}(?:再|后)|"
                        r"\b(?:do not|never|unless|exclude|skip|if)\b", re.I)
 _READ_CLICK = re.compile(r"查询|搜索|检索|查找|查看|预览|刷新|search|find|preview|refresh", re.I)
-_CONTROL = re.compile(r"(?:" + cycle_intent.ACTION_VERBS["click"] + r")\s*[“‘「『【\"']?("
-                      + _READ_CLICK.pattern + r")(?=[”’」』】\"']|按钮|链接|后|时|[\s，,。.]|$)|"
-                      r"(查询|搜索)(?=后|时|按钮|控件)", re.I)
+_CONTROL = re.compile(r"(?:" + cycle_intent.ACTION_VERBS["click"] + r")\s*"
+                      r"([^\s，,；;。\n“‘「『【\"']{1,80}?)(?=按钮|链接|后|时|[\s，,。.]|$)|"
+                      r"(查询|搜索|保存|提交|重置|确定|取消)(?=后|时|按钮|控件)", re.I)
+_NAMED = re.compile(r"(" + cycle_intent._QUOTE.pattern + r")\s*(?=按钮|链接|控件|输入框|字段|下拉框|下拉列表|复选框|"
+                    r"(?:中|里|内)?(?:填入|填写|输入|选择)|的?值为|显示为|保持不变)|"
+                    r"(?:" + "|".join(cycle_intent.ACTION_VERBS.values()) + r")\s*("
+                    + cycle_intent._QUOTE.pattern + r")", re.I)
+_WRITE = re.compile(r"(?<![a-z])(?:POST|PUT|PATCH|DELETE)\s+/|上传|发送|提问|保存|提交|重置|填写|填入|拖[动拽]|按下?回车|"
+                    r"输入(?!框)|选择|勾选|选中|删除|\b(?:upload|send|fill|select|check|uncheck)\b", re.I)
+_SENSITIVE = re.compile(r"删除|清除|清空全部|注销|销户|转账|支付|付款|提现|退款|下单|购买|充值|授权|审批|发布上线|"
+                        r"(?<![a-z])(?:delete|purge|destroy|logout|login|payment|pay|transfer|withdraw|refund|"
+                        r"purchase|checkout|approve|grant|revoke)(?![a-z])", re.I)
+_CONVERSATION = re.compile(r"会话|对话|聊天|提问|第[一二三四五六七八九十\d]+问|发送|消息|回复|"
+                            r"\b(?:chats?|messages?|conversations?|send)\b", re.I)
+_UPLOAD = re.compile(r"上传|附件|\b(?:uploads?|files?)\b", re.I)
+_FILE = re.compile(r"[\w.-]+\.[a-z\d]{1,10}\b", re.I)
+
+
+def _hint(rule):
+    """Best-effort display for incomplete scenarios. Never grants permission to execute."""
+    plain = cycle_intent._QUOTE.sub("", rule)
+    if _WRITE.search(plain):
+        return "write"
+    if _ENDPOINT.search(plain) or _READ_CLICK.search(rule) or "下载" in plain:
+        return "read"
+    return "unknown"
+
+
+def has_writes(d):
+    return any(s["status"] == "ready" and s.get("access") == "write" for s in d.get("scenarios", []))
+
+
+def ui_access(steps):
+    """Classify compiled actions, including the implicit entry, independently of the model."""
+    access = "read"
+    for step in steps:
+        action = step["action"]
+        if action in cycle_business.ACTIONS:
+            if cycle_business.requires_write([step]):
+                access = "write"
+            continue
+        if action.startswith("expect_") or action == "open":
+            continue
+        if action == "click" and _READ_CLICK.fullmatch(step["selector"]):
+            continue
+        if action not in {"click", "fill", "select", "check", "uncheck"}:
+            return "unknown"
+        access = "write"
+    return access
 
 
 def _entries(d):
@@ -37,13 +85,13 @@ def _blocked(scene, code, reason, suggestion):
     scene.update(status="blocked", code=code, reason=reason, suggestion=suggestion)
 
 
-def _propagate(scenes, linked):
+def _propagate(scenes, linked, resources=None):
     """Only actual prerequisites flow downstream. Target ambiguity is a local isolation constraint."""
     followers = defaultdict(list)
     for identity, scene in scenes.items():
         for parent in scene["depends_on"]:
             followers[parent].append(identity)
-    targets, groups = _resources(scenes)
+    targets, groups = resources or _resources(scenes)
     queue = deque(k for k, s in scenes.items() if s["status"] != "ready")
     while queue:
         source = queue.popleft()
@@ -128,18 +176,52 @@ def _directed(scenes, d):
     return linked
 
 
-def _resources(scenes):
+def _resources(scenes, plans=None, notes=None):
     # A query parameter can select a different record in the same affected collection.
     # Match canonical paths exactly, so /item/1 cannot block /item/10.
     targets, groups = defaultdict(set), defaultdict(list)
     for identity, scene in scenes.items():
-        for path in _ENDPOINT.findall(scene["rule"]):
-            targets[identity].add(("api", unquote(path.split("?")[0]).rstrip("/")))
-        # Also identify implicit names such as “查询后” in a blocked, unparseable rule.
-        for match in _CONTROL.finditer(_ENDPOINT.sub("", scene["rule"])):
-            targets[identity].add(("ui", (match[1] or match[2]).casefold()))
-        for target in targets[identity]:
+        keys = targets[identity]
+        rule = "\n".join([scene["rule"], *(notes or {}).get(identity, [])])
+        for path in _ENDPOINT.findall(rule):
+            keys.add(("api", unquote(path.split("?")[0]).rstrip("/").casefold()))
+        # Also read targets from unparseable or deferred ACs. A missing executable
+        # draft must never make another use of the same state look independent.
+        ui = _ENDPOINT.sub("", rule)
+        for match in _CONTROL.finditer(cycle_intent._QUOTE.sub("“”", ui)):
+            keys.add(("ui", (match[1] or match[2]).casefold()))
+        for match in _NAMED.finditer(ui):
+            keys.add(("ui", (match[1] or match[2])[1:-1].strip().casefold()))
+        for step in (plans or {}).get(identity, []):
+            if step["method"] != "UI":
+                continue
+            if step.get("selector") and step["action"] not in {"expect_text", "expect_hidden"}:
+                keys.add(("ui", step["selector"].casefold()))
+            if step["action"] == "drag":
+                keys.add(("ui", step["value"].casefold()))
+        if plans is not None:
+            if _CONVERSATION.search(rule):
+                keys.add(("state", "conversation"))
+            if _UPLOAD.search(rule):
+                keys.add(("state", "upload"))
+            if _UPLOAD.search(rule) or "下载" in rule:
+                keys.update(("file", name.casefold()) for name in _FILE.findall(rule))
+        for target in keys:
             groups[target].append(identity)
+    if plans is not None:
+        # A write to a collection and a check on a child can affect each other.
+        # Join only paths with an explicit ancestor AC, never unrelated siblings.
+        paths = {key: list(ids) for key, ids in groups.items() if key[0] == "api"}
+        writable = {key for key, ids in paths.items() if any(scenes[k]["access"] == "write" for k in ids)}
+        for (_, path), ids in paths.items():
+            write = ("api", path) in writable
+            while path := path.rpartition("/")[0]:
+                parent = ("api", path)
+                if parent in paths and (write or parent in writable):
+                    for identity in ids:
+                        if parent not in targets[identity]:
+                            targets[identity].add(parent)
+                            groups[parent].append(identity)
     return targets, groups
 
 
@@ -155,7 +237,9 @@ def analyze(cycle, pending=()):
     for row in entries:
         card, rule = row["card"], row["rule"]
         key = card["id"]
-        scenes[key] = dict(id=key, rule=rule, depends_on=[], status="ready", code="ready",
+        previous = prior.get(key, {})
+        access = previous.get("access") if previous.get("rule") == rule else None
+        scenes[key] = dict(id=key, rule=rule, depends_on=[], status="ready", code="ready", access=access or _hint(rule),
                            reason="已核对场景依赖。", suggestion="")
     linked = _directed(scenes, d)
     for row in entries:
@@ -228,38 +312,100 @@ def _scope(d, pending, scenes):
     return ""
 
 
-def _candidate(cycle, rule, brief, drafts, derive):
-    """Only concrete, unmodified, locally checkable reads may survive a partition."""
+def _candidate(cycle, scene, brief, drafts, derive, plans):
+    """Authorize only the exact compiled actions, never a draft's claimed access level."""
     from . import delegate_strategy
+    rule = scene["rule"]
+    source = delegate_http.read_source(cycle["delegation"], rule)
+    api = bool(delegate_http._SIGNAL.search(source))
+    writes = cycle.get("allow_writes") is True and cycle.get("authorized") is True
+    if cycle.get("authorized") is False:
+        return _blocked(scene, "execution_denied", "当前周期未授权执行测试。", "请先核对本次测试的执行范围和授权。")
+    if not api and (cycle.get("browser_authorized") is False or
+                    (cycle.get("allow_writes") and (not writes or cycle.get("browser_authorized") is not True))):
+        return _blocked(scene, "browser_denied", "当前周期缺少浏览器操作授权。",
+                        "在新周期核对浏览器授权，不能通过补充说明扩大权限。")
+    if _SENSITIVE.search(unquote(source)):
+        return _blocked(scene, "sensitive_target", "原文涉及敏感操作，不能拆分后单独执行。",
+                        "保留覆盖缺口，需在受控环境中单独核验。")
     try:
-        source = delegate_http.read_source(cycle["delegation"], rule)
-        content = None
-        if len(drafts) == 1 and delegate_strategy.grounded(source, brief, drafts[0]["content"]):
-            content = drafts[0]["content"]
+        content = drafts[0]["content"] if len(drafts) == 1 else None
+        issue = delegate_strategy.diagnose(source, brief, content, allow_writes=writes) if content else None
+        if issue:
+            content = None
         if not content and cycle["delegation"].get("stage") == "admission":
-            return None  # No new or ambiguous replacement after review.
-        if not content and derive:
-            content = delegate_strategy.local(source, brief, rule)
-        elif not content:
-            content = delegate_http.explicit_read(source, brief, rule) or delegate_contract._ui(source)
-            if content and not delegate_strategy.grounded(source, brief, content):
-                return None
+            if issue:
+                return _blocked(scene, issue["code"], issue["reason"], issue["suggestion"])
+            return _blocked(scene, "review_missing", "缺少唯一、已复核且对应本项原文的用例。",
+                            "回到设计阶段重新核验，不在执行前新增或替换操作。")
         if not content:
-            return None
-        plan = delegate_http.plan(content, source, requirement=brief)
-        if plan is None:
-            # In a write-enabled browser, even the initial page can issue a POST.
-            if cycle["allow_writes"]:
-                return None
-            ops = cycle_intent.plan(content, cycle["entry_path"])[1:]
-            for op in ops:
-                if not op["action"].startswith("expect_") and not (
-                        op["action"] == "click" and _READ_CLICK.fullmatch(op["selector"])):
-                    return None
+            if api:
+                content = (delegate_http.explicit_read(source, brief, rule)
+                           or delegate_http.explicit_write(source, brief, rule, allow_writes=writes))
+            elif derive or writes:
+                content = delegate_strategy.local(source, brief, rule, allow_writes=writes)
+            else:
+                content = delegate_contract._ui(source)
+            if content:
+                issue = delegate_strategy.diagnose(source, brief, content, allow_writes=writes)
+        if issue:
+            return _blocked(scene, issue["code"], issue["reason"], issue["suggestion"])
+        if not content:
+            if not writes and scene["access"] == "write":
+                return _blocked(scene, "write_denied", "当前周期未授权这项写入操作。",
+                                "仅在明确授权写入的新周期内验证，不会用读取代替写入。")
+            if gap := delegate_strategy._rule_gap(source, allow_writes=writes):
+                return _blocked(scene, gap["code"], gap["reason"], gap["suggestion"])
+            raise ValueError
+        steps = delegate_http.plan(content, source, allow_writes=writes, requirement=brief)
+        if steps is None:
+            steps = cycle_intent.plan(content, cycle["entry_path"])
+            access = ui_access(steps)
+            if access == "unknown" or any(step["action"] == "open" for step in steps[1:]):
+                return _blocked(scene, "unsupported_action", "存在尚未确认的页面跳转或操作，无法独立执行。",
+                                "保留入口、操作顺序和原文预期，待路径可核验后复测。")
+        else:
+            access = "write" if any(s["method"] != "GET" for s in steps) else "read"
+        plans[scene["id"]] = steps
+        scene["access"] = access
+        if access == "write" and not writes:
+            return _blocked(scene, "write_denied", "当前周期未授权这项写入操作。",
+                            "仅在明确授权写入的新周期内验证，不会用读取代替写入。")
+        if access == "write" and (cycle.get("cases") or any(
+                run.get("case_ids") or run.get("results") or run.get("activities") for run in cycle.get("runs", []))):
+            return _blocked(scene, "execution_started", "已有执行记录，无法排除该写入已经生效。",
+                            "先核对本轮执行记录和业务状态，不会重新分流或自动重发写入。")
         row = dict(point=content["title"], source=rule, content=content)
-        return row if source == rule or delegate_coverage.links([rule], [row])[0] else None
+        if source != rule and not delegate_coverage.links([rule], [row])[0]:
+            return _blocked(scene, "incomplete_coverage", "操作和断言未覆盖完整的前置条件。",
+                            "保留原文条件并核对上游场景的执行结果。")
+        scene["reason"] = ("写入已获授权，操作和断言已与原文核对，须复核后串行执行。" if access == "write"
+                           else "只读操作和断言已与原文核对。")
+        return row
     except (ValueError, RecursionError):
-        return None
+        if api:
+            return _blocked(scene, "api_plan", "接口示例无法逐项核对请求或断言。",
+                            "核对同源相对路径、明确的 JSON 请求体和 HTTP 状态码，不会猜测参数。")
+        return _blocked(scene, "ui_plan", "无法将原文完整对应到浏览器操作和可观察断言。",
+                        "保留完整业务前提，待控件、输入和验证结果可核对后复测。")
+
+
+def _isolate_writes(scenes, resources):
+    """A write cannot be lifted out of a prerequisite chain or shared state."""
+    targets, groups = resources
+    downstream = {parent: s["id"] for s in scenes.values() for parent in s["depends_on"]}
+    for key, scene in scenes.items():
+        if scene["status"] != "ready" or scene["access"] != "write":
+            continue
+        if scene["depends_on"] or key in downstream:
+            related = scene["depends_on"][0] if scene["depends_on"] else downstream[key]
+            _blocked(scene, "write_dependency", f"写入与 {related} 存在先后依赖，不能单独执行。",
+                     "待依赖链完整可验证后，按原授权顺序执行整组场景。")
+            continue
+        peer = next((other for target in sorted(targets[key]) for other in groups[target] if other != key), None)
+        if peer:
+            _blocked(scene, "shared_target", f"写入与 {peer} 共用操作目标或业务状态，不能保证相互独立。",
+                     "保留整组场景，待共享状态和操作顺序可核验后再执行。")
 
 
 def select(cycle, pending, *, derive=False):
@@ -279,7 +425,7 @@ def select(cycle, pending, *, derive=False):
     existing = defaultdict(list)
     for row in cycle.get("_work", {}).get("rows", []):
         existing[row["source"]].append(row)
-    candidates, titles, actions = {}, defaultdict(list), defaultdict(list)
+    candidates, plans, titles, actions = {}, {}, defaultdict(list), defaultdict(list)
     for scene in scenes.values():
         if scene["status"] != "ready":
             continue
@@ -287,10 +433,8 @@ def select(cycle, pending, *, derive=False):
         if not rule or any(q.strip().rstrip("。.") not in original for q in rule.splitlines()):
             _blocked(scene, "incomplete_source", "当前证据无法独立覆盖完整原文或前置条件。", "保留原文上下文后重新核验。")
             continue
-        candidate = _candidate(cycle, rule, brief, existing[rule], derive)
+        candidate = _candidate(cycle, scene, brief, existing[rule], derive, plans)
         if not candidate:
-            _blocked(scene, "not_read_only", "无法将本场景核验为可独立执行的只读操作与断言。",
-                     "恢复完整执行条件后重试，不会用只读动作代替写入或省略前提。")
             continue
         candidates[identity] = candidate
         titles[case_quality.normalized(candidate["content"]["title"])].append(identity)
@@ -300,7 +444,20 @@ def select(cycle, pending, *, derive=False):
             for key in group:
                 _blocked(scenes[key], "ambiguous_case", "与其他场景使用相同标题或相同操作，不能独立核验。",
                          "保留同目标场景，待整组可验证后再执行。")
-    _propagate(scenes, {})
+    # Clarification can name a shared state missing in the original excerpt.
+    # It may veto isolation but never authorize an operation or supply its data.
+    notes = defaultdict(list)
+    for item in pending:
+        if not item.get("implementation"):
+            for key in item["criteria"]:
+                notes[key].append(item["question"])
+    for entry in _entries(d):
+        card = entry["card"]
+        if card["status"] in {"missing", "conflict"}:
+            notes[card["id"]].append(card.get("statement", ""))
+    resources = _resources(scenes, plans, notes)
+    _isolate_writes(scenes, resources)
+    _propagate(scenes, {}, resources)
     keep, deferred, rows = [], [], []
     for item in _entries(d):
         key = item["card"]["id"]
@@ -311,5 +468,12 @@ def select(cycle, pending, *, derive=False):
         rows.append(candidates[key])
     if not rows or not deferred:
         return []
+    if "_work" in cycle:
+        # Freeze typed actions before a reviewer can ask for a local rewrite.
+        # Repartitioning may remove a grant but must never replace its scope.
+        frozen = cycle["_work"].setdefault("partial_writes", {})
+        for scene in scenes.values():
+            if scene["status"] == "ready" and scene["access"] == "write":
+                frozen.setdefault(scene["rule"], plans[scene["id"]])
     d.update(acceptance=keep, criteria=[r["source"] for r in rows], deferred_criteria=deferred)
     return rows
