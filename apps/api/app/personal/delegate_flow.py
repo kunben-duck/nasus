@@ -37,6 +37,13 @@ class Node:
             self.diagnostic(field["path"], field["category"], "recovered",
                             "重新生成的结果已通过本节点校验，继续按原范围复核。")
 
+    def discarded(self, work, error):
+        """Record a literal rebuild separately from a successful model correction."""
+        prior = work.pop("field_retry", {})
+        if path := error.path or prior.get("path"):
+            category = error.category if error.path else prior["category"]
+            self.diagnostic(path, category, "isolated", "已丢弃无效回复，按原文重新推导并核验。")
+
     def call(self, function, *args, generator=False, controller=False):
         ref = self.cycle["_controller" if controller else "_generator" if generator else "_model"]
         with self.service.ws.transaction() as db:
@@ -260,12 +267,13 @@ def _analysis(service, cycle, d, work, brief):
             try:
                 assessment = quality.call(model.quality, brief)
             except InvalidResult as exc:
-                if exc.unknown or isinstance(exc, (ReviewObjection, UnsafeProposal)) or _can_retry(cycle, work):
+                if not _can_restore(cycle, work, exc):
                     raise
                 assessment = acceptance.fallback(brief, d["answers"])
                 if not assessment:
                     raise
                 restored = True
+                quality.discarded(work, exc)
                 quality = Node(service, cycle, "analyst", "从需求原文恢复验收条件")
                 repair.note(d, quality, "需求评估格式纠错未通过，已按原文恢复，后续仍须独立复核。")
             evidence = history.result()
@@ -305,6 +313,14 @@ def _can_retry(cycle, work):
             and repair.retry_available(cycle["delegation"], work))
 
 
+def _can_restore(cycle, work, error):
+    # A second malformed answer never withdraws a prior objection or makes
+    # an unverified instruction eligible for a literal reconstruction.
+    prior = work.get("field_retry", {})
+    return (not error.unknown and not isinstance(error, (ReviewObjection, UnsafeProposal))
+            and not prior.get("objection") and not prior.get("proposal") and not _can_retry(cycle, work))
+
+
 def _semantic(service, cycle, d, work, brief):
     # Persist before every model call, including across a pause or restart.
     pending = work["semantic"]
@@ -317,8 +333,9 @@ def _semantic(service, cycle, d, work, brief):
         try:
             result = reviewer.call(model.semantic, brief, acceptance.items(records, ids), assessment["questions"])
         except InvalidResult as exc:
-            if exc.unknown or isinstance(exc, (ReviewObjection, UnsafeProposal)) or _can_retry(cycle, work):
+            if not _can_restore(cycle, work, exc):
                 raise
+            reviewer.discarded(work, exc)
             reviewer = Node(service, cycle, "reviewer", "语义复核 · 原文回退")
             result = dict(reviews=[dict(id=i, verdict="rewrite", reason="复核格式不完整。", evidence=[])
                                    for i in ids], resolved_questions=[])
@@ -438,6 +455,7 @@ def _planning(service, cycle, d, work, brief):
                 controller_plan.require(cycle, "case-repair")
                 # Discard the entire proposal, including titles. The normal coverage
                 # pass rebuilds each missing point from the frozen checklist only.
+                planner.discarded(work, exc)
                 planner = Node(service, cycle, "generator", "按已复核的原文重新规划")
                 reason = "测试点格式纠错后仍未通过" if isinstance(exc, PlanFormatError) else "测试点依据纠错后仍无法定位"
                 message = reason + "，已丢弃该批建议，按已复核的验收条件重新规划。"
@@ -837,7 +855,8 @@ def _tick(service, snapshot):
             controller_plan.change(cycle, reason)
         retry = Node(service, cycle, "controller", "自动纠错")
         if isinstance(exc, InvalidResult) and exc.path:
-            work["field_retry"] = dict(path=exc.path, category=exc.category, scope=repair._retry_key(d, work))
+            work["field_retry"] = dict(path=exc.path, category=exc.category, scope=repair._retry_key(d, work),
+                                       objection=isinstance(exc, ReviewObjection), proposal=isinstance(exc, UnsafeProposal))
             model_diagnostics.write(service, cycle, getattr(exc, "origin", retry.ref), exc.path,
                                     exc.category, "retry", "已丢弃本次回复，仅重新请求未通过校验的节点。")
         repair.note(d, retry, f"自动纠错 · {note}")

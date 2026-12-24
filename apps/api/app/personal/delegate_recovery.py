@@ -8,7 +8,7 @@ from .agent_generation import ReviewObjection
 def _eligible(cycle, error):
     d = cycle["delegation"]
     return (not error.unknown and not isinstance(error, ReviewObjection)
-            and cycle["_work"].get("field_retry", {}).get("category") != "复核意见"
+            and not cycle["_work"].get("field_retry", {}).get("objection")
             and d.get("p7") and len(d["criteria"]) > 1 and not d.get("questions")
             and "case-repair" in cycle.get("_skills", {})
             and not delegate_repair.retry_available(d, cycle["_work"]))

@@ -3,7 +3,8 @@ import json
 import unittest
 
 from apps.api.app.personal import cycle_events
-from apps.api.personal_tests import (test_delegate_flow as fixture, test_delegate_planning_batches as batches,
+from apps.api.personal_tests import (test_delegate_acceptance as acceptance, test_delegate_flow as fixture,
+                                    test_delegate_planning_batches as batches,
                                     test_delegate_ui as browser)
 
 
@@ -59,6 +60,30 @@ class RecoveryFlow(unittest.TestCase):
         self.assertEqual(f.calls, ["analysis", "planning", "generation", "generation", "review"])
         self.assertEqual(self.notices(f, detail), {("$.items[0].tool_calls", a) for a in ("retry", "recovered")})
         f.visit.assert_called_once()
+
+    def test_correction_with_a_different_error_never_drops_an_objection_or_instruction(self):
+        for first in (dict(passed=False), dict(execute_now=True)):
+            with self.subTest(first=first):
+                f = self.setup_flow()
+
+                def hook(phase, user, result):
+                    if phase == "analysis":
+                        result.update(dict(criteria=None) if "feedback" in user else first)
+                f.hook = hook
+                f.start()
+                detail = f.run_once("blocked")
+                self.assertIn(("$.criteria", "blocked"), self.notices(f, detail))
+                self.assertEqual(f.calls, ["analysis", "analysis"])
+                f.visit.assert_not_called()
+
+    def test_invalid_review_ids_cannot_hide_a_conflict_via_literal_rebuild(self):
+        flow = self.setup_flow(acceptance.AcceptanceCycleTests)
+        flow.decision = lambda item: dict(id="AC-999", reason="需核对业务规则",
+                                         verdict="conflict" if len(flow.semantic) == 1 else "supported")
+        detail = flow.run_cycle("blocked")
+        self.assertEqual(len(flow.semantic), 2)
+        self.assertIn(("$.reviews", "blocked"), self.notices(flow.f, detail))
+        flow.f.visit.assert_not_called()
 
     def test_sensitive_field_inside_ignored_object_stops_the_node_without_replay(self):
         f = self.setup_flow()

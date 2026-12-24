@@ -185,7 +185,10 @@ def semantic(config, key, requirement, items, questions, *, feedback="", output_
         clarifications=clarifications)
     if (sorted(item.id for item in result.reviews) != sorted(item["id"] for item in items)
             or any(i < 1 or i > len(questions) for i in result.resolved_questions)):
-        raise InvalidResult("语义复核的编号不完整、重复或越界，请对每个输入编号恰好返回一条结论。")
+        hint = "语义复核的编号不完整、重复或越界，请对每个输入编号恰好返回一条结论。"
+        if any(item.verdict in {"missing", "conflict"} for item in result.reviews):
+            raise agent_generation.ReviewObjection(hint + "请保留已有异议。", path="$.reviews", category="复核意见")
+        raise InvalidResult(hint, path="$.reviews")
     return result.model_dump()
 
 
