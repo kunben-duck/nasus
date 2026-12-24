@@ -5,7 +5,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 from . import (agent_service, controller_plan, cycle_execution as execution, cycle_intent, cycle_store as store,
                delegate_acceptance as acceptance, delegate_batch, delegate_checks as checks, delegate_clarify,
-               delegate_contract, delegate_coverage, delegate_explore, delegate_html,
+               delegate_contract, delegate_coverage, delegate_decision_review, delegate_decisions as decisions,
+               delegate_explore, delegate_html,
                delegate_model as model,
                delegate_repair as repair, delegate_scope as scope,
                delegate_store as state, node_output, planning, provider)
@@ -54,7 +55,11 @@ class Node:
                     kwargs["output_limit"] = limit
                 if function is model.quality:
                     kwargs["propose"] = True
-                if function in (model.quality, model.plan, model.review):
+                    if delta := work.get("incremental"):
+                        kwargs["delta"] = decisions.target(delta)
+                if function in (model.quality, model.semantic, model.plan, model.generate, model.review):
+                    kwargs["memory"] = decisions.active(self.cycle["delegation"])
+                if function in (model.quality, model.semantic, model.plan, model.review):
                     kwargs["clarifications"] = self.cycle["delegation"].get("clarifications")
                 return function(config, key, *args, **kwargs)
             except provider.OutputTruncated as exc:
@@ -75,10 +80,83 @@ class Node:
         return self.ref[0]
 
 
+def _decide(service, cycle, d, work, brief):
+    """One independent, resumable batch per durable checkpoint."""
+    review = work["clarify"]
+    reviewer = Node(service, cycle, "reviewer", "独立澄清复核")
+    items = review["remaining"][:5]
+    reviewer.output("逐题查阅需求和已确认决策 · " + "、".join(item["id"] for item in items))
+    resolved, remaining = {}, []
+    for item in items:
+        if choice := decisions.local(d, item):
+            resolved[item["id"]] = choice
+        else:
+            remaining.append(item)
+    if remaining:
+        results = reviewer.call(delegate_decision_review.review, brief, remaining, decisions.active(d),
+                                decisions.conditions(d.get("acceptance", [])))
+        resolved.update({r["id"]: r for r in results})
+    for item in items:
+        decisions.apply(d, review["pending"], item, resolved[item["id"]], reviewer)
+    del review["remaining"][:len(items)]
+    pending = review["pending"]
+    work["requires"] = [reviewer.done(f"本批已核对 {len(items)} 项，累计待确认 {len(pending)} 项")]
+    if review["remaining"]:
+        return
+    work.pop("clarify")
+    resume = review["resume"]
+    if pending:
+        d["pending_decisions"] = pending
+        d["questions"] = [item["question"] for item in pending]
+        if d["clarification_rounds"] < decisions.MAX_ROUNDS:
+            return
+        d["deferred_questions"] = list(d["questions"])
+        subset = [] if review.get("fixes") else decisions.independent_subset(cycle, pending)
+        if not subset:
+            return
+        d["questions"] = []
+        d.pop("pending_decisions")
+        limited = Node(service, cycle, "controller", "保留待核对范围")
+        repair.note(d, limited, f"已达到两轮澄清，仅执行 {len(subset)} 项独立只读检查，存在覆盖缺口，不能准出。")
+        work["requires"] = [limited.done("待核对场景不执行，计入报告")]
+        if resume == "analysis":
+            work["independent"] = subset
+        else:
+            # Rebuild a fresh, literal subset. Do not publish the disputed model plan
+            # or take the reviewer's approval for granted after changing its scope.
+            work.pop("cache", None)
+            repair.plan_independent(d, work, subset)
+            d["stage"] = "review"
+            return
+    if resume == "analysis":
+        if not d["criteria"] or not acceptance.valid(d):
+            raise checks.NeedsInput("仍缺少可验证的操作或预期，请核对原文。")
+        work["quality"].update(questions=[], criteria=d["criteria"])
+        d["stage"] = "planning"
+    elif resume == "planning":
+        planner = Node(service, cycle, "generator", "沿用已核对的测试设计")
+        plan = review["plan"]
+        plan["questions"] = []
+        repair.plan(d, work, brief, plan, planner, literal=review["literal"])
+        work["requires"] = [planner.done(f"已复核 {len(d['points'])} 个测试点")]
+        if not d["questions"]:
+            d["stage"] = "generation" if work["points"] else "review"
+    elif review["fixes"]:
+        if "case-repair" not in cycle.get("_skills", {}):
+            raise checks.RequiresNewCycle("用例复核未通过，请启用用例修正并重新授权。")
+        node = Node(service, cycle, "reviewer", "核对仍需纠正的用例")
+        controller_plan.invoke(cycle, "case-repair", d, work, review["fixes"], node)
+    else:
+        d["stage"] = "admission"
+
+
 def _analysis(service, cycle, d, work, brief):
     if work.get("semantic"):
         return _semantic(service, cycle, d, work, brief)
-    quality = Node(service, cycle, "analyst", "需求质量与风险评估")
+    delta = work.get("incremental")
+    quality = Node(service, cycle, "analyst", "增量需求分析" if delta else "需求质量与风险评估")
+    if delta:
+        quality.output("按逐题决策重新分析 " + "、".join(delta["affected"]) + "，保留其他已复核的条件。")
     context = Node(service, cycle, "analyst", "历史覆盖与代码影响" if d["include_code"] else "历史用例覆盖")
 
     def collect():
@@ -89,7 +167,7 @@ def _analysis(service, cycle, d, work, brief):
         return evidence
 
     restored = False
-    if topic := delegate_explore.supported(cycle):
+    if not delta and (topic := delegate_explore.supported(cycle)):
         controller_plan.require(cycle, "ui-automation")
         if cycle.get("build_path"):
             from .cycle_service import check_build
@@ -114,32 +192,32 @@ def _analysis(service, cycle, d, work, brief):
         work.update(context=evidence, requires=[quality.done(summary), context.ref[0]])
         controller_plan.change(cycle, summary)
         return
-    probe = delegate_html.probe(cycle)
+    probe = not delta and delegate_html.probe(cycle)
     if probe:
         evidence = collect()
         d["html_probe"] = True
         assessment = dict(criteria=[probe["source"]], questions=[], risks=[],
                           summary="已识别单次匿名 GET。检查 HTTP 200、text/html 媒体类型和正文中的 HTML 标记。")
         repair.note(d, quality, "本机按原文核对可用性。超时 5 秒，不跟随重定向，不重试。仅保留脱敏的开头片段。")
-    elif query := delegate_contract.visible_query(cycle):
+    elif not delta and (query := delegate_contract.visible_query(cycle)):
         evidence = collect()
         work["independent"] = [query]
         assessment = dict(criteria=[query["source"]], questions=[], risks=[],
                           summary="按原文从当前授权入口直接点击查询类控件，只核对操作后页面上的指定文案。")
         quality.output("使用入口初始状态，不追加原文未要求的数据准备或输入。")
-    elif drafts := delegate_contract.independent(cycle):
+    elif not delta and (drafts := delegate_contract.independent(cycle)):
         evidence = collect()
         rules = [draft["source"] for draft in drafts]
         work["independent"] = drafts
         assessment = dict(criteria=rules, questions=[], risks=[],
                           summary=f"已从原文识别 {len(rules)} 项独立的只读接口和页面检查。接口按状态码和字段判定，页面按可观察结果判定。")
         quality.output("各项独立执行，直接与原文预期比较。未要求准备数据或推断页面与接口的映射关系。")
-    elif rules := delegate_coverage.explicit_navigation(cycle):
+    elif not delta and (rules := delegate_coverage.explicit_navigation(cycle)):
         evidence = collect()
         assessment = dict(criteria=rules, questions=[], risks=[],
                           summary=f"识别到 {len(rules)} 条独立的只读场景。每条从同一授权入口开始，按原文核对页面或控件值。")
         quality.output("同名链接按各自完整操作与预期分别验证，实际控件无法唯一定位时记为未验证。")
-    elif echo := delegate_coverage.explicit_echo(cycle):
+    elif not delta and (echo := delegate_coverage.explicit_echo(cycle)):
         evidence = collect()
         assessment = dict(criteria=[echo], questions=[], risks=[],
                           summary="按原文依次操作，在最后一次输入或选择后直接核对同一控件的值。未要求提交或刷新。")
@@ -161,12 +239,27 @@ def _analysis(service, cycle, d, work, brief):
                 quality = Node(service, cycle, "analyst", "从需求原文恢复验收条件")
                 repair.note(d, quality, "需求评估格式纠错未通过，已按原文恢复，后续仍须独立复核。")
             evidence = history.result()
+    if delta and (restored or assessment.pop("full_analysis", False)
+                  or len(assessment["criteria"]) != len(delta["affected"])):
+        work.pop("incremental")
+        work.update(requires=[quality.done("补充影响范围有变化，重新核对完整需求。"), context.ref[0]])
+        return
     try:
         records, ids = acceptance.prepare(brief, assessment["criteria"], d["answers"], retry=_can_retry(cycle, work))
     except InvalidResult as exc:
         quality.output(str(exc), "activity.failed")
         work["requires"] = [quality.ref[0], context.ref[0]]
         raise
+    if delta:
+        merged = decisions.merge(delta, records, ids)
+        if merged is None:
+            work.pop("incremental")
+            work["requires"] = [quality.done("增量结果重复引用未变更条件，重新核对完整需求。"), context.ref[0]]
+            return
+        records, ids = merged
+        assessment["risks"] = list(dict.fromkeys([*assessment["risks"], *delta["risks"]]))[:24]
+        work.pop("incremental")
+        quality.output(f"已合并 {len(records)} 项，沿用 {len(records)-len(delta['affected'])} 项已复核结论。")
     if restored:
         for record in records:
             record.update(status="fallback", reason="需求评估格式不完整，已从原文恢复可验证的条件。")
@@ -199,11 +292,11 @@ def _semantic(service, cycle, d, work, brief):
             reviewer = Node(service, cycle, "reviewer", "语义复核 · 原文回退")
             result = dict(reviews=[dict(id=i, verdict="rewrite", reason="复核格式不完整。", evidence=[])
                                    for i in ids], resolved_questions=[])
-        decisions = {r["id"]: r for r in result["reviews"]}
+        verdicts = {r["id"]: r for r in result["reviews"]}
         for card in records:
-            if card["id"] not in decisions:
+            if card["id"] not in verdicts:
                 continue
-            acceptance.decide(brief, d["answers"], card, decisions[card["id"]])
+            acceptance.decide(brief, d["answers"], card, verdicts[card["id"]])
             text = dict(verified="语义一致", fallback="已按原文纠正", conflict="需求冲突",
                         missing="需补充业务信息", unbound="已丢弃无依据的描述，按原文重新核对")[card["status"]]
             message = f"{card['id']} · {text} · {len(card['evidence'])} 段原文"
@@ -211,9 +304,10 @@ def _semantic(service, cycle, d, work, brief):
                 repair.note(d, reviewer, message)
             else:
                 reviewer.output(message)
-        if all(r["status"] in ("verified", "fallback") for r in records if r["id"] in ids):
-            assessment["questions"] = [q for i, q in enumerate(assessment["questions"], 1)
-                                       if i not in result["resolved_questions"]]
+        # A separate missing item cannot undo another item's resolution.
+        # finalize() reinstates every explicit missing/conflict with its own evidence.
+        assessment["questions"] = [q for i, q in enumerate(assessment["questions"], 1)
+                                   if i not in result["resolved_questions"]]
         del pending["remaining"][:len(ids)]
         if pending.get("single_left"):
             pending["single_left"] -= len(ids)
@@ -234,7 +328,9 @@ def _semantic(service, cycle, d, work, brief):
     d["questions"] = assessment["questions"] = delegate_clarify.pending(d, d["questions"], brief, reviewer)
     work.pop("semantic")
     work.update(quality=assessment, requires=[reviewer.done(f"已核对 {len(cards)} 项验收条件和原文依据")])
-    if not d["questions"]:
+    if d["questions"]:
+        decisions.queue(d, work, d["questions"], resume="analysis")
+    else:
         d["stage"] = "planning"
 
 
@@ -288,6 +384,10 @@ def _planning(service, cycle, d, work, brief):
             work.pop("feedback", None)
             planner.output("已逐项识别完整页面操作和断言，按整组操作比对历史用例。")
         d["questions"] = plan["questions"] = delegate_clarify.pending(d, plan["questions"], brief, planner)
+        if plan["questions"]:
+            work["requires"] = [planner.done("已保留设计草稿，先独立核对待确认事项")]
+            decisions.queue(d, work, d["questions"], resume="planning", plan=plan, literal=literal)
+            return
         repair.plan(d, work, brief, plan, planner, literal=literal)
     if cycle.get("batch_id") and work["points"] and not d["questions"]:
         with service.ws.transaction() as db:
@@ -369,7 +469,11 @@ def _review(service, cycle, d, work, brief):
             checks.check_source(cycle, row)
         return validator.done("原文、数据和断言依据已核对")
 
-    if "exploration" in d:
+    if d.get("deferred_criteria"):
+        checks.validate_batch(cycle, rows)
+        prior = local()
+        report = dict(summary="仅复核已确认的独立只读检查，未确认项保留为覆盖缺口。", issues=[])
+    elif "exploration" in d:
         delegate_explore.verify(cycle, rows)
         checks.validate_batch(cycle, rows)
         prior = local()
@@ -404,6 +508,13 @@ def _review(service, cycle, d, work, brief):
                 report["summary"] = note
             questions = remaining
     d.update(review=report["summary"], questions=delegate_clarify.pending(d, questions, brief, reviewer))
+    if d["questions"]:
+        work.update(requires=[prior, reviewer.done(d["review"])], plans=[])
+        fixes = [(item["row"] - 1, item["reason"]) for item in report.get("repairs", [])]
+        if fixes:
+            work["rejected"] = [(rows[i]["point"], rows[i]["source"]) for i, _ in fixes]
+        decisions.queue(d, work, d["questions"], resume="review", fixes=fixes)
+        return
     if report.get("repairs"):
         if d.get("p6"):
             issues = [(item["row"] - 1, item["reason"]) for item in report["repairs"]]
@@ -537,9 +648,14 @@ def _tick(service, snapshot):
         store.save(db, cycle, bump=False)
     try:
         args = (service, cycle, d, work, state.requirement(cycle))
-        if skill:
+        if work.get("clarify"):
+            _decide(*args)
+            if skill and not work.get("clarify"):
+                controller_plan.complete_step(cycle, stage)
+        elif skill:
             controller_plan.invoke(cycle, skill, *args)
-            controller_plan.complete_step(cycle, stage)
+            if not work.get("clarify"):
+                controller_plan.complete_step(cycle, stage)
         else:
             _HANDLERS[stage](*args)
     except (InvalidResult, provider.OutputTruncated) as exc:

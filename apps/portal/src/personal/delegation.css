@@ -55,6 +55,33 @@
 .dgNeed label { display:grid; gap:5px; margin-top:10px }
 .dgNeed textarea { min-width:0; background:var(--raised); color:var(--ink); padding:10px; border-radius:9px }
 .dgNeed .cyLine { margin-top:12px }
+.dgRule[data-status=superseded],.dgRule[data-status=superseded] .dgVerdict span { color:var(--muted) }
+.dgRule:is([data-status=excluded],[data-status=superseded]) .dgVerdict span { background:var(--fill); color:var(--muted) }
+.dgRule[data-status=pending] .dgVerdict span { background:var(--cyAlert); color:var(--cyWaiting) }
+.dgHistory .dgAnswer { padding-left:10px; border-left:2px solid var(--line); font-weight:550 }
+.dgGap { margin-top:12px; padding:10px 14px; border-radius:10px; background:var(--cyAlert); font-size:13px }
+.dgGap strong { color:var(--cyWaiting) }
+.dgGap ol { margin:5px 0; padding-left:20px; white-space:pre-wrap }
+.dgQuestions { background:var(--panel); border:1px solid var(--line) }
+.dgQuestionHead,.dgSuggestion { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:6px }
+.dgQuestionHead strong { color:var(--blue); font-size:12px; font-variant-numeric:tabular-nums }
+.dgQuestion { padding:3px 14px 12px; margin:14px 0; background:var(--raised); border-radius:10px; border:1px solid var(--line) }
+.dgQuestion legend { max-width:100%; padding:1px 7px; color:var(--cyWaiting); background:var(--cyAlert); border-radius:6px; font-size:12px }
+.dgQuestion .dgPrompt { font-size:14px; font-weight:550 }
+.dgQuestion > .dgReason { color:var(--muted) }
+.dgQuestion .dgContext { margin-top:6px }
+.dgQuestion summary { color:var(--blue) }
+.dgQuestion label { margin:8px 0 0; min-width:0 }
+.dgQuestion textarea { background:var(--panel); margin:0; width:100% }
+.dgOptions { display:flex; gap:6px; flex-wrap:wrap; margin-top:10px }
+.dgOptions label { display:flex; align-items:center; gap:7px; margin:0; padding:7px 10px; cursor:pointer; border-radius:8px;
+  border:1px solid var(--line); color:var(--ink); white-space:pre-wrap }
+.dgOptions label:has(:checked) { border-color:var(--blue); background:var(--selected); color:var(--blue) }
+.dgOptions label:has(:disabled) { cursor:default }
+.dgOptions input { width:16px; height:16px; padding:0; margin:0; flex:none; accent-color:var(--blue) }
+.dgSuggestion { margin-top:10px; padding:6px 9px; border-radius:8px; background:var(--selected) }
+.dgSuggestion span { flex:1 1 200px; min-width:0; white-space:pre-wrap }
+.dgSuggestion .cyLink { font-weight:550; padding:4px 6px }
 .dgActivity { margin:0 0 14px; padding:10px 14px; border:1px solid var(--line); border-radius:12px; font-size:13px }
 .dgActivity > div { padding:4px 0; display:grid; gap:8px; grid-template-columns:minmax(120px,22%) minmax(0,1fr) auto }
 .dgActivity span { color:var(--muted) }
@@ -68,4 +95,7 @@
 }
 @container (max-width:375px) {
   .dgStages { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .dgQuestions,.dgQuestion { padding:10px }
+  .dgOptions label { width:100% }
+  .dgQuestion textarea { font-size:16px }
 }

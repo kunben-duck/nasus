@@ -110,12 +110,33 @@ async function forget(api, base, fixture, login_id) {
   assert.equal((await api(base + '/login', { action: 'status', url })).state, 'none')
 }
 
+async function answerBusinessQuestions(api, path, fixture) {
+  const detail = await waitFor(() => api(path), d => !['queued', 'running'].includes(d.status),
+    'Timed out waiting for clarification')
+  assert.equal(detail.status, 'blocked', detail.delegation.issue)
+  const pending = detail.delegation.pending_decisions
+  assert.equal(pending?.length, 2, JSON.stringify([detail.delegation.issue, detail.delegation.questions]))
+  assert.equal(new Set(pending.map(item => item.id)).size, 2)
+  assert.deepEqual(fixture.checks, [], 'No business checks before both replies')
+  const history = await api('cycles/' + detail.id + '/output?limit=500')
+  assert.ok(history.some(e => e.label === '独立澄清复核' && e.kind === 'progress'))
+  const replies = pending.map(item => {
+    assert.deepEqual(item.criteria, ['AC-001'])
+    assert.equal(item.kind, 'missing')
+    const answer = item.question.includes('客户') ? '企业客户' : '标准配送'
+    assert.ok(item.options.includes(answer))
+    return { id: item.id, answer }
+  })
+  // Submit in reverse order so a positional association would fail the test.
+  await api(path + '/actions', { action: 'clarify', revision: detail.revision, replies: replies.reverse() })
+}
+
 async function initial(api, fixture, importRequirement, verifyGate) {
   const project = '离线统一认证验收'
   const { id } = await api('projects', { name: project })
   const base = 'projects/' + id + '/cycles'
   const url = fixture.origin + '/delivery'
-  const command = await importRequirement(api, base, project, url)
+  const command = await importRequirement(api, base, project, url, '前提：上海配送查询仅核对指定客户类型与配送方式的预置数据。\n')
   await api('models', { name: '验收专用', url: 'https://model.invalid/v1', model: 'offline-delivery', api_key: randomUUID() })
   const login_id = await authorize(api, base, fixture)
   const other = await api('projects', { name: '独立项目' })
@@ -124,9 +145,11 @@ async function initial(api, fixture, importRequirement, verifyGate) {
   const path = base + '/' + cycle.id
   const defaults = await api(base + '/delegate-defaults')
   assert.ok(defaults.login_required && !defaults.login_id)
+  await answerBusinessQuestions(api, path, fixture)
   const detail = await waitFor(() => api(path), d => !['queued', 'running', 'waiting_fix'].includes(d.status),
     'Automatic regression did not complete')
-  assert.equal(detail.status, 'awaiting_signoff', JSON.stringify([detail.status, detail.login_message, detail.runs.at(-1).error]))
+  assert.equal(detail.status, 'awaiting_signoff', JSON.stringify([detail.status, detail.login_message,
+    detail.runs.at(-1).error, detail.delegation.issue, detail.delegation.questions]))
   assert.equal(detail.login_required, true)
   assert.deepEqual(detail.runs.map(r => [r.kind, r.build, r.report.failed]), [['initial', 'v1', 1], ['regression', 'v2', 0]])
   assert.deepEqual(detail.issues.map(issue => issue.state), ['closed'])

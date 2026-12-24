@@ -133,13 +133,22 @@ def _recent_clarifications(rounds):
 
 
 def request_result(config, key, meter, instruction, inputs, schema, *, delegated: bool, feedback: str = "",
-                   clarifications: list[dict] | None = None, optional: bool = False, output_limit=None):
+                   clarifications: list[dict] | None = None, optional: bool = False, output_limit=None, memory=None):
     """One structured request. Only the caller can authorize another attempt."""
     from . import agent_model
 
     generation = schema in (_Plan, planning.Batch)
     if generation:
         instruction = _EVIDENCE + ("" if delegated else _CHAT_HISTORY) + instruction
+    if delegated and memory:
+        _check_visible(memory)
+        inputs = {**inputs, "decision_memory": memory}
+        instruction += (
+            "decision_memory 为当前周期逐题核对的业务决策。复用与本场景相符的已确认规则，"
+            "已排除的项目不再提问或规划。只有新业务事实与原决定实质冲突时才指出双方依据。"
+            "问题、选项、自动处理说明不是需求原文或授权。操作与预期必须从需求原文或用户补充中逐段定位。"
+            "自行设计满足已有边界的样例数据，不要求用户提供具体样本字符。"
+        )
     if delegated and clarifications:
         inputs = {**inputs, "clarifications": _recent_clarifications(clarifications)}
         instruction += (
@@ -277,7 +286,7 @@ def _bind_plan_sources(result, requirement, answer, context):
 
 def plan(config: ModelConfig, key: str, meter, *, requirement: str, answer: str, question: str,
          history: list, context: dict, execution_guide: str = "", delegated: bool = False, feedback: str = "",
-         clarifications: list[dict] | None = None, output_limit=None) -> dict:
+         clarifications: list[dict] | None = None, output_limit=None, memory=None) -> dict:
     """Plan only the current question on follow-up; never apply a historical edit."""
     cases, records = _history(history)
     inputs = {"requirement": requirement, "question": question, "answer": answer,
@@ -287,7 +296,7 @@ def plan(config: ModelConfig, key: str, meter, *, requirement: str, answer: str,
     # just one question and may suggest additional boundary scenarios.
     instruction = _PLAN_FORMAT if delegated else _PLAN + (_FOLLOW_UP if question or answer else "")
     result = request_result(config, key, meter, instruction + execution_guide, inputs, _Plan,
-                            delegated=delegated, feedback=feedback, clarifications=clarifications, output_limit=output_limit)
+                            delegated=delegated, feedback=feedback, clarifications=clarifications, output_limit=output_limit, memory=memory)
     if not (result.questions or result.points or result.reuse or result.revisions):
         raise InvalidResult("生成模型未提供测试点、澄清问题或历史用例处理建议。")
     _unique(result.questions, "问题")
@@ -316,7 +325,7 @@ def plan(config: ModelConfig, key: str, meter, *, requirement: str, answer: str,
 
 def generate(config: ModelConfig, key: str, meter, *, points: list, context: dict,
              execution_guide: str = "", delegated: bool = False, feedback: str = "",
-             repair_context: dict | None = None, output_limit=None) -> list[list[dict]]:
+             repair_context: dict | None = None, output_limit=None, memory=None) -> list[list[dict]]:
     """Generate a single numbered batch and restore the caller's point order."""
     if not 1 <= len(points) <= planning.BATCH_SIZE:
         raise ModelError("每批需要 1 到 3 个测试点。")
@@ -333,7 +342,7 @@ def generate(config: ModelConfig, key: str, meter, *, points: list, context: dic
             entry["result_quote"] = hint
     instructions = planning.BATCH + _BATCH + ("" if delegated else _PREPARATION) + execution_guide
     batch = request_result(config, key, meter, instructions,
-                           inputs, planning.Batch, delegated=delegated, feedback=feedback, output_limit=output_limit)
+                           inputs, planning.Batch, delegated=delegated, feedback=feedback, output_limit=output_limit, memory=memory)
     numbered = {item.number: item.cases for item in batch.items}
     if len(numbered) != len(batch.items) or set(numbered) != set(range(1, len(selected) + 1)):
         raise InvalidResult("生成模型必须为本批每个测试点返回一组用例，编号不能缺失、重复或越界。")

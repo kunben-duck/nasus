@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import json
 
-from . import (controller_plan, cycle_events, cycle_runner, cycle_store as store, delegate_clarify,
-               delegate_contract, delegate_coverage, delegate_explore, delegate_html, delegate_scope, skill_registry)
+from . import (controller_plan, cycle_events, cycle_runner, cycle_store as store,
+               delegate_contract, delegate_coverage, delegate_decisions as decisions, delegate_explore, delegate_html,
+               delegate_scope, skill_registry)
 from .storage import Conflict, one
 
 _TEMPLATE = ("environment", "build_path", "build_field", "auto_regress", "auto_bug",
@@ -52,7 +53,7 @@ def start(db, cycle, command):
         raise Conflict("请先在模型设置中配置分析和用例生成模型，可共用启用模型。")
     cycle.update(browser_authorized=True, _model=models[0], _generator=models[1], _work={},
                  _controller=models[2], _skills=skill_registry.snapshot(db, pid),
-                 delegation=dict(_initial(), p6=True, repairs=[], coverage=[],
+                 delegation=dict(_initial(), p6=True, repairs=[], coverage=[], decisions=[], clarification_rounds=0,
                                  design_id=command.design_id, design_revision=command.design_revision,
                                  requirement=text, answers=[], include_code=command.include_code))
     cycle["title"] = command.title.strip() or "全程测试 · " + " ".join(text.split())[:70]
@@ -94,7 +95,7 @@ def can_continue(cycle):
     """Old blocked tasks can opt in to a newly supported, fully local check."""
     d = cycle["delegation"]
     return (cycle["status"] == "blocked" and not cycle.get("_active") and preparing(cycle)
-            and not d.get("requires_new_cycle")
+            and not d.get("requires_new_cycle") and not d.get("pending_decisions")
             and not any(c["status"] in ("conflict", "missing") for c in d.get("acceptance", []))
             and bool(d["questions"]) and not cycle["cases"] and not cycle["runs"][-1]["results"]
             and (delegate_html.probe(cycle) is not None or
@@ -103,6 +104,15 @@ def can_continue(cycle):
                  (d["stage"] in ("analysis", "planning") and bool(delegate_contract.independent(cycle))) or
                  (d["stage"] == "analysis" and (delegate_coverage.explicit_echo(cycle) is not None
                                                 or bool(delegate_coverage.explicit_navigation(cycle))))))
+
+
+def can_recheck(cycle):
+    """Offer one user-authorized re-evaluation of a pre-decision checkpoint."""
+    d = cycle["delegation"]
+    return (cycle["status"] == "blocked" and not cycle.get("_active") and preparing(cycle)
+            and "decisions" not in d and d.get("p6") and bool(d.get("clarifications"))
+            and bool(d["questions"]) and not d.get("requires_new_cycle") and not d.get("response_unknown")
+            and not cycle["cases"] and not cycle["runs"][-1]["results"])
 
 
 def continue_design(cycle, command):
@@ -117,33 +127,41 @@ def continue_design(cycle, command):
         cycle["_work"] = {}
         d.update(_initial())
         note = "沿用原需求和全部补充，本机重新核对操作和断言"
-    elif command.action == "clarify" and d["questions"] and command.note.strip():
-        answer = command.note.strip()
-        history = d.setdefault("clarifications", [])
-        if history and history[-1]["answer"] == answer and (
-                {delegate_clarify.key(q) for q in history[-1]["questions"]} ==
-                {delegate_clarify.key(q) for q in d["questions"]}):
-            raise Conflict("已收到相同回答，无需再次提交。请针对未解决的问题提供新的操作或预期。")
-        history.append(dict(stage=d["stage"], questions=d["questions"], answer=answer))
-        d["answers"].append(answer)
+    elif command.action == "continue_design" and not command.note.strip() and can_recheck(cycle):
+        decisions.hydrate(d)
+        cycle["_work"] = dict(requires=previous.get("requires", []))
+        d.update(_initial())
+        for field in ("html_probe", "exploration", "exploration_unresolved"):
+            d.pop(field, None)
+        note = "已导入旧版澄清记录，按已有回答重新核对业务规则"
+    elif command.action == "clarify" and d["questions"] and (command.note.strip() or command.replies):
+        delta = decisions.submit(d, command)
         _validate_input(requirement(cycle))
         # Only user answers are evidence. Never append model questions as requirements.
         # Replan against the full reply. Keep drafts only as candidates, never
         # reuse the prior review, compiled plan or any authorizations from text.
         old = cycle["_work"]
         cycle["_work"] = {}
+        if old.get("requires"):
+            cycle["_work"]["requires"] = old["requires"]
+        if delta:
+            cycle["_work"]["incremental"] = delta
         if d.get("p6") and d["stage"] in ("review", "admission") and old.get("rows"):
             rejected = {tuple(pair) for pair in old.get("rejected", [])}
             if d["stage"] == "admission" and len(old["plans"]) < len(old["rows"]):
                 failed = old["rows"][len(old["plans"])]
                 rejected.add((failed["point"], failed["source"]))
-            rows = [r for r in old["rows"] if (r["point"], r["source"]) not in rejected]
+            changed = {rule for rule, card in zip(d["criteria"], d.get("acceptance", []))
+                       if delta and card["id"] in delta["affected"]}
+            rows = [r for r in old["rows"] if (r["point"], r["source"]) not in rejected
+                    and not any(rule in r["source"] or r["source"] in rule for rule in changed)]
             cycle["_work"]["cache"] = {"rows": rows, "context": old["context"]}
         d.update(_initial())
         d.pop("html_probe", None)
         d.pop("exploration", None)
         d.pop("exploration_unresolved", None)
-        note = "已补充需求，将重新评估并复核覆盖"
+        note = ("已逐题保存业务决策，增量核对 " + "、".join(delta["affected"]) if delta
+                else "已补充需求，将重新评估并复核覆盖")
     elif command.action == "retry" and not d["questions"]:
         # Older versions saved only this exact error, without usage or a retry strategy.
         legacy_cut = d["issue"] == "模型输出被截断，请检查模型和网关的输出限制。" and not d.get("response_unknown")
@@ -187,6 +205,14 @@ def block(db, cycle, message, *, questions=(), unknown=False):
     d = cycle["delegation"]
     d.update(issue=message, questions=list(questions), response_unknown=unknown)
     cycle.update(status="stale" if cycle["stale_reason"] else "blocked", _active=False)
+    if (questions and "decisions" in d and not d.get("pending_decisions")
+            and not d.get("requires_new_cycle") and not can_continue(cycle)):
+        # Local admission and browser diagnostics have no model-originated choices.
+        items = decisions.candidates(d, questions)
+        d["pending_decisions"] = [decisions.waiting(item) for item in items]
+        d["questions"] = [item["question"] for item in items]
+        if d["clarification_rounds"] >= decisions.MAX_ROUNDS:
+            d["deferred_questions"] = list(d["questions"])
     rid = cycle["runs"][-1]["id"]
     kind = "activity.unknown" if unknown else "activity.blocked"
     cycle_events.finish_open(db, cycle["id"], rid, kind, message)

@@ -120,6 +120,10 @@ class _Quality(Contract):
     criteria: list[Text | _Criterion] = Field(max_length=50)
 
 
+class _Incremental(_Quality):
+    full_analysis: bool = False
+
+
 class _Decision(Contract):
     id: Text
     verdict: Literal["supported", "rewrite", "missing", "conflict"]
@@ -144,11 +148,22 @@ class _Review(Contract):
 
 
 def quality(config: ModelConfig, key: str, requirement: str, meter=None, *, feedback: str = "",
-            clarifications: list[dict] | None = None, propose=False, output_limit=None) -> dict:
-    result = agent_generation.request_result(config, key, meter, _QUALITY, {"requirement": requirement},
-                                             _Quality, delegated=True, feedback=feedback,
-                                             clarifications=clarifications, output_limit=output_limit).model_dump()
+            clarifications: list[dict] | None = None, propose=False, output_limit=None, memory=None, delta=None) -> dict:
+    inputs = {"requirement": requirement}
+    instruction = _QUALITY
+    if delta:
+        inputs["targeted_analysis"] = delta
+        instruction += (
+            "本轮为增量需求分析。按 targeted_analysis.affected 的顺序，仅返回对应验收条件，"
+            "每项一条。结合逐题回答校正原文关联，保留仍然适用的原文与补充。其他已确认项由本机合并。"
+            "若补充涉及未列出的场景或场景拆分，额外返回 full_analysis=true，以重新完整分析。"
+        )
+    result = agent_generation.request_result(config, key, meter, instruction, inputs,
+                                             _Incremental if delta else _Quality, delegated=True, feedback=feedback,
+                                             clarifications=clarifications, output_limit=output_limit, memory=memory).model_dump()
     criteria = result["criteria"]
+    if delta and (result.get("full_analysis") or len(criteria) != len(delta["affected"])):
+        return result
     if not criteria and not result["questions"]:
         raise InvalidResult("需求分析未提取到可验证的条件，也没有给出澄清问题。")
     # Standalone callers have no independent reviewer. Only the checkpointed
@@ -162,10 +177,12 @@ def quality(config: ModelConfig, key: str, requirement: str, meter=None, *, feed
     return result
 
 
-def semantic(config, key, requirement, items, questions, *, feedback="", output_limit=None):
+def semantic(config, key, requirement, items, questions, *, feedback="", output_limit=None, memory=None,
+             clarifications=None):
     result = agent_generation.request_result(
         config, key, None, _SEMANTIC, dict(requirement=requirement, conditions=items, questions=questions),
-        _Semantic, delegated=True, feedback=feedback, output_limit=output_limit)
+        _Semantic, delegated=True, feedback=feedback, output_limit=output_limit, memory=memory,
+        clarifications=clarifications)
     if (sorted(item.id for item in result.reviews) != sorted(item["id"] for item in items)
             or any(i < 1 or i > len(questions) for i in result.resolved_questions)):
         raise InvalidResult("语义复核的编号不完整、重复或越界，请对每个输入编号恰好返回一条结论。")
@@ -173,13 +190,13 @@ def semantic(config, key, requirement, items, questions, *, feedback="", output_
 
 
 def plan(config: ModelConfig, key: str, requirement: str, history: list, context: dict,
-         meter=None, *, feedback: str = "", clarifications: list[dict] | None = None, output_limit=None) -> dict:
+         meter=None, *, feedback: str = "", clarifications: list[dict] | None = None, output_limit=None, memory=None) -> dict:
     eligible = [item for item in history if item.get("confirmed") is True]
     keys = ("quality", "code", "evidence_groups", "reviewed_conditions")
     result = agent_generation.plan(config, key, meter, requirement=requirement, question="", answer="",
                                    history=eligible, context={k: context[k] for k in keys if k in context},
                                    execution_guide=_EXECUTION + _SCOPE, delegated=True, feedback=feedback,
-                                   clarifications=clarifications, output_limit=output_limit)
+                                   clarifications=clarifications, output_limit=output_limit, memory=memory)
     by_id = {item["case_id"]: item for item in eligible}
     evidence = delegate_coverage.evidence_text(requirement)
     if any(item.get("source") and item["source"] not in evidence
@@ -196,22 +213,23 @@ def plan(config: ModelConfig, key: str, requirement: str, history: list, context
 
 
 def generate(config: ModelConfig, key: str, points: list, context: dict,
-             meter=None, *, feedback: str = "", output_limit=None) -> list[list[dict]]:
+             meter=None, *, feedback: str = "", output_limit=None, memory=None) -> list[list[dict]]:
     data = {k: context[k] for k in ("requirement", "previous") if k in context}
     data["history"] = [item for item in context.get("history", []) if item.get("confirmed") is True]
     return agent_generation.generate(config, key, meter, points=points, context=data,
-                                     execution_guide=_EXECUTION, delegated=True, feedback=feedback, output_limit=output_limit,
+                                     execution_guide=_EXECUTION, delegated=True, feedback=feedback,
+                                     output_limit=output_limit, memory=memory,
                                      repair_context=context if context.get("repair_sources") else None)
 
 
 def review(config: ModelConfig, key: str, requirement: str, rows: list,
-           meter=None, *, feedback: str = "", clarifications: list[dict] | None = None, output_limit=None) -> dict:
+           meter=None, *, feedback: str = "", clarifications: list[dict] | None = None, output_limit=None, memory=None) -> dict:
     if not 1 <= len(rows) <= 50:
         raise ModelError("复核范围须包含 1 至 50 条用例。")
     cases = [{field: row[field] for field in ("point", "source", "content")} for row in rows]
     result = agent_generation.request_result(config, key, meter, _REVIEW, {"requirement": requirement, "cases": cases},
                                              _Review, delegated=True, feedback=feedback, clarifications=clarifications,
-                                             output_limit=output_limit)
+                                             output_limit=output_limit, memory=memory)
     indices = [repair.row for repair in result.repairs]
     if any(n > len(rows) for n in indices) or len(set(indices)) != len(indices):
         raise InvalidResult("修正项 row 必须是本次 cases 从 1 开始的有效序号，同一用例的问题请合并为一项。")

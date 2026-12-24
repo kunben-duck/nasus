@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import type { Action, Cycle } from './cycles'
+import { ClarificationPanel, DecisionHistory } from './ClarificationPanel'
 import {
   clarificationHistory, designChecks, designContinuation, position, sourceLines, stages, type Acceptance,
 } from './delegation'
@@ -87,17 +88,23 @@ export function DelegateProgress({ cycle, ...controls }: Controls) {
         {data.review && <p>交叉复核 · {data.review}</p>}
       </div>
     </details>
+    <DecisionHistory data={data} />
     {!!data.answers.length && <details className="dgHistory">
       <summary>已补充 {data.answers.length} 次 · 查看澄清记录</summary>
       <div className="dgBody">
-        {clarificationHistory(data).map(({ answer, questions, stage }, i) => <section key={i}>
+        {clarificationHistory(data).map(({ answer, questions, stage, replies }, i) => <section key={i}>
           <strong>第 {i + 1} 轮{stage && ' · ' + stage}</strong>
-          {!!questions?.length && <ol>{questions.map((question, j) => <li key={j}>{question}</li>)}</ol>}
-          <p>你的补充 · {answer}</p>
+          {replies?.length ? replies.map(reply => <div key={reply.id}>
+            <p>{reply.id} · {reply.question}</p>
+            <p className="dgAnswer">你的回答 · {reply.answer}</p>
+          </div>) : <>
+            {!!questions?.length && <ol>{questions.map((question, j) => <li key={j}>{question}</li>)}</ol>}
+            <p>你的补充 · {answer}</p>
+          </>}
         </section>)}
       </div>
     </details>}
-    {needsInput && <Decision key={cycle.revision} cycle={cycle} lines={lines} {...controls} />}
+    {needsInput && <Decision key={cycle.id + '/' + cycle.revision} cycle={cycle} lines={lines} {...controls} />}
   </section>
 }
 
@@ -118,8 +125,18 @@ function Decision({ cycle, disabled, send, lines }: Controls & { lines: number[]
     <p role="status" className="dgIssue">{data.issue}</p>
     <a href={'#' + data.design_id}>打开原需求</a>
   </section>
+  if (clarify && data.pending_decisions?.length) {
+    return <ClarificationPanel data={data} items={data.pending_decisions} writes={cycle.allow_writes}
+      disabled={disabled} send={send} evidence={item => {
+        const associated = data.acceptance?.filter(card => item.criteria.includes(card.id))
+        return !!associated?.length && <details className="dgContext">
+          <summary>查看关联的验收条件和原文证据</summary>
+          {associated.map(card => <Condition key={card.id} item={card} lines={lines} expanded />)}
+        </details>
+      }} />
+  }
   return <fieldset className="dgNeed" disabled={disabled}>
-    <h3>{canContinue ? '可以按已有信息继续' : clarify ? `第 ${data.answers.length + 1} 轮澄清 · ${data.questions.length} 项待核对`
+    <h3>{data.can_recheck ? '复核已有澄清记录' : canContinue ? '可以按已有信息继续' : clarify ? `第 ${data.answers.length + 1} 轮澄清 · ${data.questions.length} 项待核对`
       : '测试准备受阻，等待手动重试'}</h3>
     {data.issue && !data.questions.includes(data.issue) && <p className="dgIssue" role="status">{data.issue}</p>}
     {clarify && !canContinue && !!pending?.length && <section className="dgDisputes" aria-label="待核对的验收条件和原文证据">
@@ -139,7 +156,7 @@ function Decision({ cycle, disabled, send, lines }: Controls & { lines: number[]
     <p>{!canContinue && '校验通过后将按原授权自动执行。'}模型调用可能计费。{cycle.allow_writes && '本次任务允许写入或删除数据。'}</p>
     <div className="cyLine">
       {continuation && <button type="button" className="primary" disabled={!!note}
-        onClick={() => void send(continuation)}>{canContinue ? '按已有信息继续' : '授权重试测试准备'}</button>}
+        onClick={() => void send(continuation)}>{data.can_recheck ? '复核已有回答' : canContinue ? '按已有信息继续' : '授权重试测试准备'}</button>}
       {clarify && <button type="button" className={canContinue && !note ? '' : 'primary'} disabled={!note}
         onClick={() => void send({ action: 'clarify', note })}>提交并继续</button>}
     </div>

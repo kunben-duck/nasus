@@ -177,9 +177,14 @@ def valid(d):
         cards = d["acceptance"]
         if not cards or len(cards) != len(d["criteria"]):
             return False
-        for i, (card, rule) in enumerate(zip(cards, d["criteria"]), 1):
+        deferred = {r["card"]["id"] for r in d.get("deferred_criteria", [])}
+        sequence = [f"AC-{i:03d}" for i in range(1, len(cards) + len(deferred) + 1)
+                    if f"AC-{i:03d}" not in deferred]
+        if len(sequence) != len(cards):
+            return False
+        for identity, card, rule in zip(sequence, cards, d["criteria"]):
             spans = card["evidence"]
-            if (card["id"] != f"AC-{i:03d}" or card["status"] not in ("verified", "fallback")
+            if (card["id"] != identity or card["status"] not in ("verified", "fallback")
                     or not card["statement"] or not spans or basis(brief, spans) != rule
                     or (card["statement"] != rule and (card["status"] == "fallback"
                         or evidence.anchors_changed(card["statement"], [s["quote"] for s in spans])))

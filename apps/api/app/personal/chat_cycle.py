@@ -80,6 +80,10 @@ def _snapshot(cycle):
             parts.append("自动回归已停止，请新建测试周期并重新授权")
     elif d.get("requires_new_cycle"):
         parts.append("原授权范围不适用，请核对需求和测试环境后重新发起")
+    elif d.get("deferred_questions"):
+        parts.append(f"有 {len(d['deferred_questions'])} 项规则待核对，存在覆盖缺口，暂不能准出")
+    elif d.get("can_recheck"):
+        parts.append("可在原消息中选择“复核已有回答”")
     elif d.get("can_continue"):
         parts.append("已有信息足够，请在原消息中选择“按已有信息继续”")
     elif d["questions"]:
@@ -186,7 +190,8 @@ def refresh(db, project, proposal):
     if proposal.get("cycle_id") and proposal["status"] not in ("queued", "running", "stale", "released"):
         from . import cycle_store
         current = cycle_store.detail(db, project, proposal["cycle_id"])
-        if current["status"] == "stale" or current["delegation"].get("can_continue"):
+        if (current["status"] == "stale" or current["delegation"].get("can_continue")
+                or current["delegation"].get("can_recheck")):
             return proposal | _snapshot(current)
     return proposal
 

@@ -11,6 +11,17 @@ export type Acceptance = {
   evidence: { quote: string; start: number; end: number; source: string }[]
 }
 
+export type PendingDecision = {
+  id: string; question: string; kind: 'missing' | 'conflict'; reason: string; criteria: string[]
+  options: string[]; multiple: boolean; recommendation: string
+}
+export type BusinessDecision = {
+  id: string; question: string; answer: string; source: 'user' | 'requirement' | 'history' | 'automatic'
+  stage: string; round: number; criteria: string[]; status: 'resolved' | 'excluded' | 'superseded' | 'pending'
+  reused_count?: number
+}
+type Reply = { id: string; question: string; answer: string }
+
 export type Delegation = {
   design_id: string; design_revision: number; requirement: string
   stage: 'analysis' | 'planning' | 'generation' | 'review' | 'admission' | 'execution'
@@ -18,8 +29,13 @@ export type Delegation = {
   acceptance?: Acceptance[]
   exploration?: { entry: string; links: { name: string; path: string }[] }
   response_unknown?: boolean
-  clarifications?: { stage: string; questions: string[]; answer: string }[]
+  clarifications?: { stage: string; questions: string[]; answer: string; replies?: Reply[] }[]
+  pending_decisions?: PendingDecision[]
+  decisions?: BusinessDecision[]
+  deferred_questions?: string[]
+  clarification_rounds?: number
   can_continue?: boolean
+  can_recheck?: boolean
   requires_new_cycle?: boolean
   points: string[]; review: string; history_count: number; code_summary: string
   reused: number; generated: number; issue: string; include_code: boolean
@@ -43,22 +59,47 @@ export function sourceLines({ requirement, answers }: Pick<Delegation, 'requirem
   return lines
 }
 
-const clarificationStages: Record<string, string> = {
+export const clarificationStages: Record<string, string> = {
   analysis: '需求评估', planning: '测试设计', generation: '用例生成', review: '用例复核', admission: '执行计划核验',
 }
 
-export function clarificationHistory({ answers, clarifications }: Pick<Delegation, 'answers' | 'clarifications'>) {
+export function clarificationHistory({ answers, clarifications }: Pick<Delegation, 'answers' | 'clarifications'>):
+  { answer: string; stage?: string; questions?: string[]; replies?: Reply[] }[] {
   // Upgraded cycles only have question records for their most recent answers.
   return answers.map((answer, index) => {
     const record = clarifications?.at(index - answers.length)
     if (!record || record.answer !== answer) return { answer }
-    return { answer, stage: clarificationStages[record.stage], questions: record.questions }
+    return { answer, stage: clarificationStages[record.stage], questions: record.questions,
+      ...(record.replies?.length && { replies: record.replies }) }
+  })
+}
+
+export type ReplyDraft = { selected: string[]; text: string }
+
+export function selectReply(draft: ReplyDraft, item: PendingDecision, option: string): ReplyDraft {
+  if (!item.multiple) return { selected: [option], text: '' }
+  const selected = draft.selected.includes(option) ? draft.selected.filter(s => s !== option)
+    : [...draft.selected, option]
+  return { selected, text: draft.text }
+}
+
+// Trust the current server question IDs only. Never send prompts, generated choices
+// or a previously displayed suggestion without an explicit user selection.
+export function collectReplies(items: PendingDecision[], drafts: Map<string, ReplyDraft>) {
+  return items.map(({ id, multiple, options }) => {
+    const draft = drafts.get(id)
+    const selected = options.filter(o => draft?.selected.includes(o))
+    const custom = draft?.text.trim() ?? ''
+    const parts = multiple ? [...selected, custom] : [custom || selected[0]]
+    const answer = parts.filter(Boolean).join('\n').trim()
+    return { id, answer }
   })
 }
 
 export function designContinuation({ status, delegation }: Pick<Cycle, 'status' | 'delegation'>): Omit<Action, 'revision'> | undefined {
   if (status !== 'blocked' || !delegation || delegation.stage === 'execution' || delegation.requires_new_cycle) return
-  if (delegation.can_continue === true) return { action: 'continue_design' }
+  if (delegation.pending_decisions?.length) return
+  if (delegation.can_continue === true || delegation.can_recheck === true) return { action: 'continue_design' }
   if (!delegation.questions.length) return { action: 'retry' }
 }
 
@@ -66,9 +107,12 @@ export function preparationStatus({ status, delegation }: Pick<Cycle, 'status' |
   if (!delegation || delegation.stage === 'execution') return
   if (delegation.requires_new_cycle) return '需重新核对范围'
   if (status !== 'blocked') return
+  if (delegation.deferred_questions?.length) return '待核对规则'
   if (delegation.can_continue) return '可按已有信息继续'
   if (delegation.questions.length) {
-    return delegation.acceptance?.some(item => item.status === 'conflict') ? '待核对需求冲突' : '待补充需求'
+    const conflict = delegation.pending_decisions?.some(item => item.kind === 'conflict')
+      || delegation.acceptance?.some(item => item.status === 'conflict')
+    return conflict ? '待核对需求冲突' : '待补充需求'
   }
 }
 

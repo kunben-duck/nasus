@@ -25,6 +25,8 @@ class DelegationTests(unittest.TestCase):
             db.execute("UPDATE agent_settings SET generator='g'")
         self.service = cycle_service.CycleService(self.ws)
         self.calls = []
+        self.decision_calls = []
+        self.review_decisions = lambda user, data: None
         self.enterContext(patch.object(self.ws.model_keys, "get", return_value="temporary-key"))
         self.enterContext(patch.object(provider, "post_chat", side_effect=self.reply))
         self.visit = self.enterContext(patch.object(cycle_runner, "_evaluate", return_value=("passed", "HTTP 200")))
@@ -36,6 +38,15 @@ class DelegationTests(unittest.TestCase):
         self.assertNotIn("127.0.0.1", str(body))
         user = json.loads(body["messages"][1]["content"])
         system = body["messages"][0]["content"]
+        if "clarification_items" in user:
+            self.assertEqual(body["model"], "analyst")
+            self.decision_calls.append(user)
+            result = dict(reviews=[dict(id=i["id"], verdict=i["kind"], reason=i["reason"] or "需明确业务规则。")
+                                   for i in user["clarification_items"]])
+            self.review_decisions(user, result)
+            text = json.dumps(result, ensure_ascii=False)
+            on_delta(text)
+            return dict(choices=[dict(message=dict(role="assistant", content=text), finish_reason="stop")])
         if "需求质量评估" in system:
             phase = "analysis"
             result = dict(summary="有明确预期", criteria=[SOURCE], questions=[], risks=["结果必须为布尔值"])

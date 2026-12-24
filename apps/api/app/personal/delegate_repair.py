@@ -22,6 +22,8 @@ def note(d, node, text):
 
 def _retry_key(d, work):
     stage = d["stage"]
+    if review := work.get("clarify"):
+        return "clarify:" + review["remaining"][0]["id"]
     if work.get("semantic", {}).get("remaining"):
         return "semantic:" + work["semantic"]["remaining"][0]
     if stage == "generation" and work.get("repair"):
@@ -53,7 +55,9 @@ def compact_retry(d, work, error=None):
     """Change only the unfinished request. Keep global review and targeted repairs intact."""
     stage = d["stage"]
     split = False
-    if pending := work.get("semantic"):
+    if work.get("clarify"):
+        hint = "仅返回本批问题的复核结果，每项保留编号、证据和简短理由。"
+    elif pending := work.get("semantic"):
         if len(pending["remaining"]) > 1 and not pending.get("single_left"):
             pending["single_left"] = min(SEMANTIC_BATCH, len(pending["remaining"]))
             split = True

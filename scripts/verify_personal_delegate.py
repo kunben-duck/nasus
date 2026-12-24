@@ -17,23 +17,50 @@ def respond(url, key, body, *, on_delta=None):
     user = json.loads(body["messages"][1]["content"])
     ui = "在城市输入框输入“上海”，点击“查询”按钮，页面显示“可配送”。"
     api = "GET /availability 返回 HTTP 200，available = true。"
+    questions = {
+        "上海配送查询采用哪类客户的预置数据？": ["企业客户", "个人客户"],
+        "上海配送查询采用哪种配送方式的预置数据？": ["标准配送", "加急配送"],
+    }
+    answers = [choices[0] for choices in questions.values()]
+    ui_rule = dict(statement="上海查询应显示“可配送”", evidence=ui.split("，页面")[:1] + ["页面显示“可配送”。"])
     if user == {"test": True}:
         result = {"ok": True}
-    elif "需求质量评估" in system and user["requirement"] == ui + "\n" + api:
-        result = dict(summary="可验证", risks=[], questions=[], score=99, criteria=[
-            dict(statement="上海查询应显示“可配送”", evidence=ui.split("，页面")[:1] + ["页面显示“可配送”。"]),
-            dict(statement="配送接口应返回 HTTP 201", evidence=[api])])
+    elif "clarification_items" in user:
+        reviews = []
+        for item in user["clarification_items"]:
+            question = item["question"]
+            record = next((row for row in user["decision_memory"]
+                           if row["question"] == question and row["status"] == "resolved"), None)
+            if record:
+                assert record["answer"] == questions[question][0]
+                reviews.append(dict(id=item["id"], verdict="history", memory_id=record["id"],
+                                    reason="已确认预置数据。", criteria=["AC-001"]))
+            else:
+                reviews.append(dict(id=item["id"], verdict="missing", reason="缺少预置数据的业务范围。",
+                                    options=questions[question], criteria=["AC-001"]))
+        result = dict(reviews=reviews)
+    elif "targeted_analysis" in user:
+        assert user["targeted_analysis"]["affected"] == ["AC-001"]
+        assert all(answer in user["requirement"] for answer in answers)
+        result = dict(summary="已确认预置数据", risks=[], questions=[], criteria=[ui_rule])
+    elif "需求质量评估" in system and user["requirement"].endswith(ui + "\n" + api):
+        result = dict(summary="需核对预置数据", risks=[], questions=list(questions), score=99, criteria=[
+            ui_rule, dict(statement="配送接口应返回 HTTP 201", evidence=[api])])
     elif "conditions" in user:
-        assert [item["id"] for item in user["conditions"]] == ["AC-001", "AC-002"]
-        result = dict(reviews=[
-            dict(id="AC-001", verdict="supported", reason="操作、城市与结果一致。"),
-            dict(id="AC-002", verdict="rewrite", reason="响应状态码应按原文取 200。", evidence=[api])])
+        ids = [item["id"] for item in user["conditions"]]
+        assert ids == (["AC-001"] if answers[0] in user["requirement"] else ["AC-001", "AC-002"])
+        reviews = [dict(id="AC-001", verdict="supported", reason="操作、城市与结果一致。")]
+        if "AC-002" in ids:
+            reviews.append(dict(id="AC-002", verdict="rewrite", reason="响应状态码应按原文取 200。", evidence=[api]))
+        result = dict(reviews=reviews)
     elif "revisable_ids" in user:
         # Reproduce a planner copying a reviewed statement in place of a source quote.
         first, second = user["context"]["reviewed_conditions"]
         assert first["statement"] != ui and "feedback" not in user
-        result = dict(questions=[], points=[dict(title="配送查询", source=first["statement"]),
-                                           dict(title="配送接口", source=second["id"])],
+        # Deliberately ask again. Both answers must come from this cycle's memory.
+        assert all(answer in user["requirement"] for answer in answers)
+        result = dict(questions=list(questions), points=[dict(title="配送查询", source=first["statement"]),
+                                                        dict(title="配送接口", source=second["id"])],
                       reuse=[], revisions=[])
     elif "points" in user:
         cases = {

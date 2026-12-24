@@ -111,6 +111,11 @@ class Delegate(DelegateOptions):
     design_revision: int = Field(ge=1)
 
 
+class ClarificationReply(Contract):
+    id: str = Field(min_length=1, max_length=80)
+    answer: str = Field(min_length=1, max_length=1000)
+
+
 class Action(Contract):
     revision: int = Field(ge=1)
     action: Literal["pause", "resume", "retry", "regress", "file", "assign", "fixed",
@@ -121,6 +126,7 @@ class Action(Contract):
     owner: str = Field(default="", max_length=80)
     name: str = Field(default="", max_length=80)
     note: str = Field(default="", max_length=1000)
+    replies: list[ClarificationReply] = Field(default_factory=list, max_length=100)
     build: str = Field(default="", max_length=120)
     report_id: str = Field(default="", max_length=100)
     browser_authorized: bool = False
@@ -139,7 +145,7 @@ def fingerprint(project, identifier, command):
         del fields["browser_authorized"]
     if not fields.get("auto_cases"):
         fields.pop("auto_cases", None)
-    for name in ("login_id", "confirm_repeat"):
+    for name in ("login_id", "confirm_repeat", "replies"):
         if not fields.get(name):
             fields.pop(name, None)
     payload = json.dumps([project, identifier, fields], sort_keys=True, allow_nan=False)
@@ -242,6 +248,8 @@ def detail(db, project, identifier):
         from . import delegate_store
         if delegate_store.can_continue(cycle):
             cycle["delegation"].update(can_continue=True, issue="现有需求已明确测试操作和预期，无需继续回答下列问题。")
+        elif delegate_store.can_recheck(cycle):
+            cycle["delegation"].update(can_recheck=True, issue="检测到旧版澄清记录，可直接复核之前的回答，无需重复填写。")
     return {k: v for k, v in cycle.items() if not k.startswith("_")}
 
 
@@ -386,6 +394,8 @@ def outcome(cycle):
         return "stale"
     if report["eligible"]:
         return "awaiting_signoff"
+    if cycle.get("delegation", {}).get("deferred_questions") and not report["failed"]:
+        return "blocked"
     if any(i["state"] == "pending" for i in cycle["issues"]):
         return "awaiting_issue"
     if run["error"] or (report["unverified"] and not _can_watch_unverified(cycle, run)):
@@ -395,6 +405,8 @@ def outcome(cycle):
 
 def check_action(db, cycle, command):
     state = cycle["status"]
+    if command.replies and (command.action != "clarify" or command.note.strip()):
+        raise Conflict("逐题回答仅限当前澄清，不能和整轮补充同时提交。")
     if cycle["revision"] != command.revision or cycle["signature"]:
         raise Conflict("周期已变更或已准出，请刷新后查看。")
     if command.action != "pause" and (reason := stale(db, cycle)):

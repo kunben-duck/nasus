@@ -94,8 +94,8 @@ async function connect(url) {
   }
 }
 
-async function importRequirement(api, base, project, targetUrl) {
-  const source = await api('files?name=delivery.md', '在城市输入框输入“上海”，点击“查询”按钮，页面显示“可配送”。\n' +
+async function importRequirement(api, base, project, targetUrl, setup = '') {
+  const source = await api('files?name=delivery.md', setup + '在城市输入框输入“上海”，点击“查询”按钮，页面显示“可配送”。\n' +
     'GET /availability 返回 HTTP 200，available = true。')
   const { id } = await api('designs', { project, source_id: source.id, requirement: source.text })
   const design = await api('designs/' + id)
@@ -144,7 +144,8 @@ async function verifyGate(api, path, observed = requests) {
   assert.equal(run.report.passed, detail.delegation ? 2 : 1)
   assert.equal(detail.signature, null)
   assert.deepEqual(observed.splice(0).sort(), detail.delegation ? ['/availability', '上海'] : ['上海'])
-  const log = (await api('cycles/' + detail.id + '/output?limit=500')).filter(e => e.run_id === run.id)
+  const history = await api('cycles/' + detail.id + '/output?limit=500')
+  const log = history.filter(e => e.run_id === run.id)
   if (detail.delegation) {
     assert.equal(detail.delegation.acceptance.length, 2)
     assert.ok(run.report.markdown.includes('验收条件与需求原文'))
@@ -154,13 +155,24 @@ async function verifyGate(api, path, observed = requests) {
       assert.equal(ui.status, 'verified')
       assert.equal(http.status, 'fallback')
       assert.ok(http.statement.includes('HTTP 200'))
-      if (run.kind === 'initial') {
-        assert.ok(log.some(e => e.label === '验收条件语义复核' && e.kind === 'activity.completed'))
-        assert.ok(log.some(e => e.kind === 'progress' && e.text.includes('冗余字段')))
-        assert.ok(log.some(e => e.kind === 'progress' && e.text.includes('AC-001 · 已将条件引用还原')))
-        assert.equal(log.filter(e => e.label === '测试点设计与历史复用' && e.kind === 'activity.started').length, 1)
-      }
+      // Login verification reaches the gate only after automatic regression.
+      // Design events and both replies belong to the original run, even after restart.
+      const initial = history.filter(e => e.run_id === detail.runs[0].id)
+      assert.ok(initial.some(e => e.label === '验收条件语义复核' && e.kind === 'activity.completed'))
+      assert.ok(initial.some(e => e.kind === 'progress' && e.text.includes('冗余字段')))
+      assert.ok(initial.some(e => e.kind === 'progress' && e.text.includes('AC-001 · 已将条件引用还原')))
+      assert.equal(initial.filter(e => e.label === '测试点设计与历史复用' && e.kind === 'activity.started').length, 1)
       console.log('Passed', process.platform, mode, 'P7 independent review, multi-quote evidence, source fallback and report')
+      const { decisions, clarifications, questions } = detail.delegation
+      assert.equal(clarifications.length, 1, 'Repeated planner questions must not start another round')
+      assert.deepEqual(questions, [])
+      assert.equal(clarifications[0].replies.length, 2)
+      const confirmed = decisions.filter(row => row.source === 'user' && row.status === 'resolved')
+      assert.equal(confirmed.length, 2)
+      assert.equal(confirmed.find(row => row.question.includes('客户'))?.answer, '企业客户')
+      assert.equal(confirmed.find(row => row.question.includes('配送方式'))?.answer, '标准配送')
+      assert.ok(initial.some(e => e.label === '独立澄清复核' && e.kind === 'activity.completed'))
+      console.log('Passed', process.platform, mode, 'P13 per-question replies, independent review, decision reuse and persistence')
     }
   }
   assert.ok(log.some(e => e.kind === 'activity.dependencies'))

@@ -62,6 +62,7 @@ export type Action = {
     | 'fixed' | 'sign' | 'return' | 'supplement' | 'clarify' | 'continue_design' | 'reauth'
   login_id?: string; confirm_repeat?: boolean
   issue_id?: string; owner?: string; note?: string; build?: string; name?: string
+  replies?: { id: string; answer: string }[]
   report_id?: string; cases?: Binding[]; browser_authorized?: boolean; auto_cases?: CaseRef[]
 }
 

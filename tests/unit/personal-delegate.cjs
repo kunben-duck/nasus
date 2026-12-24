@@ -2,7 +2,7 @@ const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const {
   fromDefaults, changeAddress, requestFor, position, latestActivities, stages, designChecks,
-  clarificationHistory, designContinuation, preparationStatus, sourceLines,
+  clarificationHistory, collectReplies, selectReply, designContinuation, preparationStatus, sourceLines,
 } = require('../../apps/portal/src/personal/delegation.ts')
 const { supportsBrowser, reportCoverage } = require('../../apps/portal/src/personal/cycles.ts')
 
@@ -120,6 +120,80 @@ async function progressRenderer(t) {
   return cycle => renderToStaticMarkup(createElement(DelegateProgress, { cycle, disabled: false }))
 }
 
+const pending = [
+  { id: 'Q-001', question: '保存成功以什么为准？', kind: 'conflict', reason: '请求成功与更新成功并不等价。',
+    options: ['请求成功', '更新成功'], multiple: false, recommendation: '更新成功', criteria: ['AC-003'] },
+  { id: 'Q-002', question: '哪些范围需要覆盖？', kind: 'missing', reason: '缺少验收范围。',
+    options: ['新建', '已有会话'], multiple: true, recommendation: '', criteria: [] },
+  { id: 'Q-003', question: '标题上限为多少？', kind: 'missing', reason: '缺少标题长度上限。',
+    options: [], multiple: false, recommendation: '', criteria: [] },
+]
+
+test('P13 sends only explicit answers to the current question IDs, independently of input order', () => {
+  const drafts = new Map([['old', { selected: [], text: '上一轮内容' }]])
+  assert.deepEqual(collectReplies(pending, drafts), pending.map(({ id }) => ({ id, answer: '' })))
+  drafts.set('Q-003', { selected: [], text: ' 50 个字符 ' })
+  const multi = pending[1]
+  let choices = selectReply({ selected: [], text: '不含临时会话' }, multi, '已有会话')
+  choices = selectReply(choices, multi, '新建')
+  drafts.set(multi.id, choices)
+  drafts.set('Q-001', selectReply({ selected: [], text: '' }, pending[0], pending[0].recommendation))
+  assert.deepEqual(collectReplies(pending, drafts), [
+    { id: 'Q-001', answer: '更新成功' }, { id: 'Q-002', answer: '新建\n已有会话\n不含临时会话' },
+    { id: 'Q-003', answer: '50 个字符' },
+  ])
+  drafts.set(multi.id, selectReply(choices, multi, '新建'))
+  drafts.set('Q-001', selectReply(drafts.get('Q-001'), pending[0], '请求成功'))
+  assert.deepEqual(collectReplies([multi, pending[0]], drafts), [
+    { id: 'Q-002', answer: '已有会话\n不含临时会话' }, { id: 'Q-001', answer: '请求成功' },
+  ])
+})
+
+test('P13 asks only unresolved questions, preserves decisions and surfaces coverage gaps after two rounds', async t => {
+  const panel = await progressRenderer(t)
+  const history = [
+    { id: 'Q-100', question: '是否隐藏号码？', answer: '本轮排除隐藏能力' },
+    { id: 'Q-200', question: '使用哪种语言？', answer: '中文' },
+  ]
+  const combined = history.map(r => r.answer).join('\n')
+  const record = { stage: 'planning', questions: history.map(r => r.question), answer: combined, replies: history }
+  const rule = { stage: 'planning', round: 1, criteria: [] }
+  const data = {
+    stage: 'analysis', design_revision: 1, requirement: '自动更新标题', criteria: [], risks: [], points: [],
+    acceptance: [{ id: 'AC-003', status: 'conflict', statement: '标题需更新', reason: '更新成功的定义不清楚。', evidence: [] }],
+    pending_decisions: pending, questions: pending.map(r => r.question), clarification_rounds: 1,
+    answers: [combined], clarifications: [record], decisions: [
+      { ...rule, ...history[0], source: 'user', status: 'excluded', reused_count: 2 },
+      { ...rule, ...history[1], source: 'history', status: 'resolved' },
+      { ...rule, ...history[1], source: 'automatic', status: 'superseded', answer: '英文', reused_count: 5 },
+    ],
+  }
+  const cycle = { status: 'blocked', revision: 4, cases: [], delegation: data }
+  assert.equal(preparationStatus(cycle), '待核对需求冲突')
+  assert.equal(designContinuation({ ...cycle, delegation: { ...data, can_continue: true } }), undefined)
+  assert.deepEqual(clarificationHistory(data)[0].replies, history)
+  const markup = panel(cycle)
+  assert.match(markup, /业务决策 · 已解决 1 项 · 已排除 1 项 · 复用历史澄清 3 次/)
+  assert.match(markup, /你的回答 · 测试设计 · 第 1 轮 · 已复用 2 次/)
+  assert.match(markup, /已被替代.*英文.*查看澄清记录.*Q-100 · 是否隐藏号码？.*你的回答 · 本轮排除隐藏能力.*Q-200.*你的回答 · 中文/s)
+  const form = markup.slice(markup.indexOf('<fieldset'))
+  assert.match(form, /第 2 轮澄清.*已回答 0 \/ 3.*Q-001.*需求冲突.*AC-003.*保存成功以什么为准？.*请求成功与更新成功并不等价。/s)
+  assert.match(form, /查看关联的验收条件和原文证据.*标题需更新.*nasus 建议 · 更新成功.*采用建议.*多选.*自定义补充/s)
+  assert.equal(form.match(/type="radio"/g).length, 2)
+  assert.equal(form.match(/type="checkbox"/g).length, 2)
+  assert.equal(form.match(/<textarea/g).length, 3)
+  assert.doesNotMatch(form, /checked=|Q-100|Q-200|授权重试测试准备|按已有信息继续/)
+  assert.match(form, /disabled="">提交并继续/)
+  const deferred = { ...data, clarification_rounds: 2, deferred_questions: ['缺少标题长度上限'] }
+  assert.equal(preparationStatus({ ...cycle, delegation: deferred }), '待核对规则')
+  const followUp = panel({ ...cycle, delegation: deferred })
+  assert.match(followUp, /存在覆盖缺口，不能准出.*补充待核对规则/s)
+  assert.doesNotMatch(followUp, /第 3 轮澄清/)
+  const partial = panel({ ...cycle, status: 'running', delegation: { ...deferred, stage: 'execution' } })
+  assert.match(partial, /查看未覆盖的规则.*缺少标题长度上限/s)
+  assert.doesNotMatch(partial, /提交并继续|textarea/)
+})
+
 test('the shared progress panel presents current questions, prior replies and optional continuation separately', async t => {
   const panel = await progressRenderer(t)
   const data = {
@@ -134,6 +208,7 @@ test('the shared progress panel presents current questions, prior replies and op
     return panel(cycle)
   }
   const offered = render({ can_continue: true })
+  assert.match(render({ can_recheck: true }), /复核已有澄清记录.*复核已有回答/s)
   assert.match(offered, /已补充 2 次/)
   assert.match(offered, /上海.*第 2 轮.*需求评估.*检查哪些业务？.*仅检查配送/s)
   assert.equal(offered.match(/仅检查配送/g).length, 1)

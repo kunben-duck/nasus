@@ -100,7 +100,8 @@ function LiveTest({ id, projectId, chat, busy, refresh }: Pick<Props, 'projectId
       {cycle.login_required && <CycleLogin key={cycle.status} cycle={cycle} {...controls} />}
       {!preparing && run && <RunSummary run={run} total={cycle.cases.length} />}
       {problem && <p className="cyWarn">{problem}</p>}
-      {cycle.status === 'awaiting_signoff' && <p className="cyHint">请在周期详情中审阅报告并人工签署或退回补测。</p>}
+      {cycle.status === 'awaiting_signoff' && !cycle.delegation.deferred_questions?.length &&
+        <p className="cyHint">请在周期详情中审阅报告并人工签署或退回补测。</p>}
       {cycle.status === 'waiting_fix' && <p className="cyHint">{cycle.auto_regress
         ? cycle.watch_message || '正在等待新构建，检测到后自动回归。' : '修复后可在这里发起新构建回归。'}</p>}
       <div className="cyLine cyActions">

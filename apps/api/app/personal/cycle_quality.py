@@ -273,6 +273,8 @@ def _coverage(cycle, assessed, blockers):
     rules = d.get("criteria") or []
     brief = "\n".join([d.get("requirement", ""), *d["answers"]])
     rows = [dict(source=c.get("basis", ""), content=c["content"]) for c in cases]
+    if d.get("deferred_questions") or d.get("deferred_criteria"):
+        blockers.append("存在待核对的业务规则和覆盖缺口，不能准出")
     bindings = delegate_coverage.links(rules, rows)
     if "exploration" in d:
         try:
@@ -286,7 +288,8 @@ def _coverage(cycle, assessed, blockers):
         probe = delegate_html.probe(cycle)
         complete = bool(probe and len(cases) == 1 and rules == [probe["source"]])
     else:
-        complete = delegate_coverage.checklist(brief, rules, answers=d["answers"]) == rules
+        full = [*rules, *(item["rule"] for item in d.get("deferred_criteria", []))]
+        complete = delegate_coverage.checklist(brief, full, answers=d["answers"]) == full
     expected = [dict(criterion=rule, checks=[dict(case_id=cases[v["row"]]["case_id"], step=v["step"])
                                              for v in bound]) for rule, bound in zip(rules, bindings)]
     grounded = (delegate_acceptance.valid(d) if d.get("p7") else
@@ -323,6 +326,18 @@ def _delegated_scope(cycle, coverage):
     if d["code_summary"]:
         lines.append("- 代码影响 " + _md(d["code_summary"]))
     lines.extend("- 风险 " + _md(item) for item in d["risks"])
+    if d.get("decisions"):
+        lines.extend(["", "### 业务决策与澄清记录", "",
+                      "| 编号 | 业务问题 | 决策 | 来源 | 状态 |", "| --- | --- | --- | --- | --- |"])
+        for r in d["decisions"]:
+            source = dict(user="用户确认", requirement="需求原文", history="历史澄清", automatic="自主处理")
+            status = dict(resolved="已解决", excluded="已排除", superseded="已更新", pending="待核对")
+            lines.append(_row(r["id"], r["question"], r["answer"], source[r["source"]], status[r["status"]]))
+    if d.get("deferred_questions"):
+        lines.extend(["", "### 待核对规则与覆盖缺口", ""])
+        lines.extend("- " + _md(question) for question in d["deferred_questions"])
+        lines.extend("- 未执行 " + _md(item["card"]["id"] + " · " + item["rule"])
+                     for item in d.get("deferred_criteria", []))
     explored = "exploration" in d
     if explored:
         lines.extend(["", "### 自主探索范围", "", "- 原始目标 " + _md(d["requirement"]),

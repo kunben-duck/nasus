@@ -94,7 +94,13 @@ jobs:
             apps.api.personal_tests.test_delegate_autonomy apps.api.personal_tests.test_delegate_flow
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --test tests/unit/personal-delegate.cjs tests/unit/personal-dependencies.cjs tests/unit/personal-chat-test.cjs
-      - name: Test Windows startup, browser self-check, login, automatic regression and signoff
+      - name: Check P13 clarification review, decision memory and incremental analysis
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+        run: python -m unittest discover -v -s apps/api/personal_tests -p 'test_delegate_decision*.py'
+      - name: Test Windows startup, browser self-check, login, clarification, automatic regression and signoff
         if: runner.os == 'Windows'
         env:
           NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}
@@ -105,7 +111,7 @@ jobs:
         env:
           NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}
         run: node scripts/personal.mjs package
-      - name: Test Windows executable startup, browser self-check, login renewal, retest and signoff
+      - name: Test Windows executable startup, browser self-check, decision persistence, login renewal, retest and signoff
         if: runner.os == 'Windows'
         env:
           NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}

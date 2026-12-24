@@ -139,6 +139,10 @@ test('chat offers JSON-only models a separate proposal, restores attached cycles
   const run = { id: 'run', build: '1', report }
   const view = { cycle: { status: 'awaiting_signoff', build: '1', history: [] }, run, latest: true }
   assert.match(render(element(ReportView, view)), /签署准出/)
+  const incomplete = render(element(ReportView, { ...view,
+    cycle: { ...view.cycle, delegation: { deferred_questions: ['未确定计数规则'] } } }))
+  assert.match(incomplete, /存在覆盖缺口，不能准出/)
+  assert.doesNotMatch(incomplete, /签署准出/)
   assert.doesNotMatch(render(element(ReportView, { ...view, readOnly: true })), /签署准出|退回补测/)
   const coverage = [{ criterion: '搜索订单', status: 'passed', checks: [] }]
   const cycle = { ...view.cycle, cases: [], delegation: {

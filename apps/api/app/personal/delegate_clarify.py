@@ -111,6 +111,10 @@ def pending(d, questions, brief, node):
 
 
 def reason(d, questions):
+    if d.get("deferred_questions"):
+        return "已完成两轮澄清，仍有待核对规则，暂时无法分离可独立执行的场景。已有决定保留，可按需补充。"
+    if d.get("pending_decisions") and any(r.get("replies") for r in d.get("clarifications", [])):
+        return "已保留逐题回答，仅列出仍影响执行或判断的业务信息和冲突。"
     answered = {key(q) for turn in d.get("clarifications", []) for q in turn["questions"]}
     if any(key(q) in answered for q in questions):
         return "已核对之前的回答，仍无法确定以下规则。请直接写出完整的操作、数据和预期，避免重复提交相同回答。"
