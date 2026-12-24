@@ -5,8 +5,9 @@ import asyncio
 from collections.abc import Callable
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from io import BytesIO
-import ssl
+import json
 from time import monotonic
+from urllib.parse import quote_plus
 
 import httpx
 from PIL import Image, ImageDraw
@@ -19,28 +20,17 @@ ACTION_SECONDS = 8.0
 REPLY_SECONDS = 30.0
 TITLE_SECONDS = 15.0
 LIVE_INTERVAL = 0.35
-_MAX_RESOURCE = 8 * 1024 * 1024
-_READ = {"GET", "HEAD", "OPTIONS"}
+_OBSERVATION_SECONDS = 0.8
 _WRITE = {"POST", "PUT", "PATCH", "DELETE"}
-_OPTIONAL = {"image", "font"}
-_RESOURCES = _OPTIONAL | {"script", "stylesheet", "xhr", "fetch", "eventsource", "media", "manifest", "texttrack"}
-_SCOPE_ERROR = "页面请求超出授权的测试环境，已阻止访问。"
-_MAX_DIAGNOSTICS = 32
-_DISCOVERY_SECONDS = 1.2
-# A dependency grant is not a grant to share the login tab's identity. In
-# particular, never copy application-specific headers or a Referer URL.
-_DEPENDENCY_HEADERS = {"accept", "accept-language", "content-type", "origin",
-                       "access-control-request-method", "access-control-request-headers"}
-_SIMPLE_TYPES = {"application/x-www-form-urlencoded", "multipart/form-data", "text/plain"}
-_CORS_ERROR = "额外服务未通过跨源访问检查，请核对服务的 CORS 配置。"
 _MASK = "input,textarea,select,[contenteditable],[data-nasus-mask],iframe"
 # Inspect the exact element to be acted on, including controls wrapped by a label.
 # Neither selectors nor values are interpolated into script.
 _SENSITIVE = r"""element => {
   const field = element.control || element.closest('label')?.control || element;
-  return field.matches('input[type=password],input[type=file],input[type=hidden]') ||
-    /password|passcode|credential|secret|token|one-time-code|cc-number|cc-csc|密码|验证码/i.test(
-      [field.id, field.name, field.autocomplete, field.placeholder].join(' '));
+  return !!field.closest('[data-nasus-mask]') || field.matches('input[type=password],input[type=file],input[type=hidden]') ||
+    /password|passcode|credential|secret|token|one-time-code|\botp\b|api[ _-]?key|cc-number|cc-csc|密码|验证码/i.test(
+      [field.id, field.name, field.autocomplete, field.placeholder, field.title, field.getAttribute('aria-label'),
+       ...Array.from(field.labels || [], label => label.innerText)].join(' '));
 }"""
 
 
@@ -57,107 +47,37 @@ class _AnchorMismatch(_AssertionMismatch):
 
 
 class _Traffic:
-    """Forward each permitted request exactly once to its pinned test server.
+    """Observe the active tab. No routing, replay or grants for page requests.
 
-    Chromium never follows a server redirect unobserved. Playwright does not
-    re-dispatch a route handler on all redirects, so never fulfill a redirect.
+    Only Agent actions are scoped. A page may make its own writes even when
+    the Agent is read-only. Never wait for global network idle on a live app.
     """
-    observe_reads = frozenset()
     explored_path = ""
 
     def __init__(self, origin, writes, stopping):
         self.url = httpx.URL(origin)
-        self.methods = _READ | _WRITE if writes else _READ
-        self.page = None
-        self.origins = frozenset()
-        self.transports = AsyncExitStack()
-        self._servers = {}
-        self._connecting = asyncio.Lock()
-        self.network = []
+        self.allow_writes = writes
+        self.stopping = stopping
+        self.page = self.anchor = self.dynamic = self.environment = None
+        self.problem = self.composing = ""
+        self.write_count = 0
         self.step = 1
         self.phase = "open"
-        self.sent_write = False
-        self.pending = 0
-        self.write_count = 0
-        self.stopping = stopping
-        self.problem = ""
-        self.closing = False
-        self.anchor = None
-        self.dynamic = None
-        self.environment = None
-
-    async def start(self, stack):
-        stack.push_async_callback(self.transports.aclose)
-        await self._server(self.url)
-
-    async def _server(self, url):
-        # Separate pools even when distinct hosts resolve to the same IP. The
-        # destination, HTTP Host and TLS SNI must stay bound to one grant.
-        key = url.scheme, url.raw_host, url.port
-        if key in self._servers:
-            return self._servers[key]
-        async with self._connecting:
-            if key not in self._servers:
-                secure = url.scheme == "https"
-                ip = await asyncio.to_thread(cycle_runner._resolve, url.raw_host.decode("ascii"),
-                                             url.port or (443 if secure else 80), monotonic() + ACTION_SECONDS)
-                if self.problem or self.inactive():
-                    raise _Unavailable("浏览器任务已中止。")
-                verify = True
-                if secure:
-                    import truststore
-                    verify = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-                transport = await self.transports.enter_async_context(httpx.AsyncHTTPTransport(
-                    verify=verify, trust_env=False, retries=0))
-                self._servers[key] = ip, transport
-            return self._servers[key]
+        self._pending = set()
+        self._deadline = 0.
+        self._observed_step = None
+        self.sending = ""
+        self.reply_requests = set()
 
     def permitted(self, url):
-        """Page navigation, actions, captures and downloads stay on the entry origin."""
         return (not url.userinfo and (url.scheme, url.raw_host, url.port)
                 == (self.url.scheme, self.url.raw_host, self.url.port))
 
-    def _resource(self, req, url):
-        """Check scope before resolution. Never retain paths, request bodies or credentials."""
-        if self.permitted(url):
-            return True
-        from . import browser_scope
-        origin = browser_scope.candidate(url)
-        kind = req.resource_type
-        method = req.method
-        grantable = bool(origin and kind in _RESOURCES and method in self.methods)
-        if grantable:
-            # A grant can never legalize an unsafe path. Do not offer a
-            # futile authorization prompt for a request that would still fail.
-            try:
-                cycle_runner.validate_path(url.raw_path.decode("ascii"))
-            except ValueError:
-                grantable = False
-        if grantable and origin in self.origins:
-            return True
-        optional = kind in _OPTIONAL and method in {"GET", "HEAD"}
-        item = dict(origin=origin, resource_type=kind if kind in _RESOURCES or kind == "document" else "other",
-                    method=method if method in _READ or method in _WRITE else "OTHER", phase=self.phase,
-                    severity="warning" if optional else "blocked", step=self.step, grantable=grantable)
-        if item not in self.network:
-            if len(self.network) == _MAX_DIAGNOSTICS and not optional:
-                for old in reversed(self.network):
-                    if old["severity"] == "warning":
-                        self.network.remove(old)
-                        break
-            if len(self.network) < _MAX_DIAGNOSTICS:
-                self.network.append(item)
-        if optional:
+    def on_target(self, value):
+        try:
+            return self.permitted(httpx.URL(value))
+        except (httpx.InvalidURL, ValueError):
             return False
-        raise _Unavailable(_SCOPE_ERROR)
-
-    def diagnostics(self):
-        if not self.network:
-            return {}
-        # Only an interrupted initial load before interaction can be replayed
-        # without risking a duplicate click, message, setup mutation or upload.
-        safe = self.problem == _SCOPE_ERROR and self.phase == "open" and self.step == 1 and not self.sent_write
-        return dict(network=self.network, network_replay_safe=safe)
 
     def check(self):
         if self.stopping():
@@ -165,176 +85,85 @@ class _Traffic:
         if self.problem:
             raise _Unavailable(self.problem)
 
-    def inactive(self):
-        return self.closing or self.stopping()
+    def navigation(self, frame):
+        if frame == self.page.main_frame and not self.on_target(frame.url):
+            self.problem = "测试已离开授权页面，未继续操作或记录画面。"
 
     async def check_page(self, page):
-        """Dedicated login windows additionally validate the current page."""
-
-    async def deny_socket(self, route):
-        self.problem = "浏览器用例不支持 WebSocket，已阻止连接。"
-        await route.close()
-
-    def request_seconds(self, req):
-        # Bound model-backed requests separately from ordinary navigation. A
-        # longer assertion wait alone cannot save a request aborted by routing.
-        if self.dynamic and self.dynamic.chat_started and req.resource_type in {"xhr", "fetch", "eventsource"}:
-            return REPLY_SECONDS
-        return ACTION_SECONDS
-
-    async def handle(self, route):
-        from playwright.async_api import Error
-        write = route.request.method not in _READ
-        self.write_count += int(write)
-        kind = route.request.resource_type
-        observed = write or kind in self.observe_reads or (self.phase == "open" and kind in {"xhr", "fetch"})
-        self.pending += int(observed)
-        try:
-            if self.inactive():
-                await route.abort()
-                return
-            if self.problem:
-                # Chromium may already have dispatched several dependencies.
-                # Gather their origins together, but never send another request.
-                if self.problem == _SCOPE_ERROR:
-                    with suppress(_Unavailable, ValueError, httpx.InvalidURL):
-                        self._resource(route.request, httpx.URL(route.request.url))
-                await route.abort()
-                return
-            if self.page and route.request.frame.page != self.page:
-                self.problem = "不允许执行其他窗口的请求。"
-                await route.abort()
-                return
-            await self._forward(route)
-        except Error:
-            # The browser can cancel route delivery when a page is replaced.
-            if write:
-                self.problem = self.problem or "未确认页面写入结果，请检查测试数据。"
-        finally:
-            self.pending -= int(observed)
-
-    async def settle(self, snapshot):
-        # An optimistic update can appear before the server has accepted the
-        # change. Never finish the step while its mutation is still in flight.
-        end = monotonic() + ACTION_SECONDS
-        while self.pending:
-            self.check()
-            if monotonic() >= end:
-                raise _Unavailable("页面仍有请求未完成，请核实结果后再操作。")
-            await asyncio.sleep(LIVE_INTERVAL)
-            if self.pending:
-                await snapshot("live")
+        if page.url != "about:blank" and not self.on_target(page.url):
+            self.navigation(page.main_frame)
         self.check()
 
-    def validate(self, req, url):
-        if not self.permitted(url):
-            return self._resource(req, url)
-        if req.method not in self.methods:
-            raise _Unavailable("页面尝试发送未授权的请求，已阻止写入。")
-        cycle_runner.validate_path(url.raw_path.decode("ascii"))
-        return True
-
-    @staticmethod
-    async def _preflight(request, ip, transport):
-        """Routing can consume Chromium's OPTIONS. Check non-simple requests before sending them."""
-        media = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-        content_header = bool(media and media not in _SIMPLE_TYPES)
-        non_simple = request.method not in {"GET", "POST", "HEAD", "OPTIONS"}
-        if not non_simple and not content_header:
-            return
-        origin = request.headers["origin"]
-        headers = {"Origin": origin, "Access-Control-Request-Method": request.method, "Accept-Encoding": "identity"}
-        if content_header:
-            headers["Access-Control-Request-Headers"] = "content-type"
-        options = httpx.Request("OPTIONS", request.url, headers=headers, extensions=request.extensions.copy())
-        options.url = request.url.copy_with(host=ip)
-        response = await transport.handle_async_request(options)
-        try:
-            methods = {m.strip() for m in response.headers.get("access-control-allow-methods", "").split(",")}
-            allowed = {k.strip().lower() for k in response.headers.get("access-control-allow-headers", "").split(",")}
-            if (not 200 <= response.status_code < 300
-                    or response.headers.get("access-control-allow-origin") not in {origin, "*"}
-                    or non_simple and not methods.intersection({request.method, "*"})
-                    or content_header and not allowed.intersection({"content-type", "*"})):
-                raise _Unavailable(_CORS_ERROR)
-        finally:
-            await response.aclose()
-
-    async def _forward(self, route):
-        req = route.request
-        try:
-            url = httpx.URL(req.url)
-            if not self.validate(req, url):
-                await route.abort()
-                return
-            # No browser profile, saved identities, cookies or ambient HTTP credentials.
-            dependency = not self.permitted(url)
-            if not dependency:
-                headers = {k: v for k, v in req.headers.items() if k not in {
-                    "host", "cookie", "authorization", "proxy-authorization", "connection",
-                    "content-length", "transfer-encoding", "accept-encoding"}}
-            else:
-                headers = {k: v for k, v in req.headers.items() if k in _DEPENDENCY_HEADERS}
-                if req.resource_type in {"xhr", "fetch", "eventsource"} or "origin" in headers:
-                    if headers.get("origin") != str(self.url):
-                        raise _Unavailable(_CORS_ERROR)
-            headers["accept-encoding"] = "identity"
-            request = httpx.Request(req.method, url, headers=headers, content=req.post_data_buffer,
-                                    extensions={"sni_hostname": url.raw_host.decode("ascii")})
-            async with asyncio.timeout(self.request_seconds(req)):
-                ip, transport = await self._server(url)
-                if dependency and "origin" in headers and not (self.problem or self.inactive()):
-                    await self._preflight(request, ip, transport)
-                if self.problem or self.inactive():
-                    await route.abort()
-                    return
-                request.url = url.copy_with(host=ip)
-                self.sent_write |= req.method not in _READ
-                response = await transport.handle_async_request(request)
-                try:
-                    status = response.status_code
-                    if dependency and status in (401, 403, 419, 440):
-                        raise _Unavailable("额外来源要求身份验证。未转发登录凭据，请使用同源业务入口。")
-                    if 300 <= status < 400:
-                        raise _Unavailable("测试页面发生重定向，请直接配置最终页面路径。")
-                    # route.fulfill may inject permissive CORS headers. Require
-                    # the upstream response to allow the real app origin first.
-                    if (dependency and "origin" in headers
-                            and response.headers.get("access-control-allow-origin") not in {headers["origin"], "*"}):
-                        raise _Unavailable(_CORS_ERROR)
-                    if (req.resource_type == "document" and not 200 <= status < 300
-                            or req.resource_type in ("xhr", "fetch", "script") and cycle_runner._indeterminate(status)):
-                        raise _Unavailable(f"测试环境返回 HTTP {status}，无法确认页面结果。")
-                    body = bytearray()
-                    async for chunk in response.aiter_bytes():
-                        if len(body) + len(chunk) > _MAX_RESOURCE:
-                            raise _Unavailable("页面单项资源超过 8 MiB，已停止加载。")
-                        body.extend(chunk)
-                    reply = {k: v for k, v in response.headers.items() if k not in {
-                        "content-encoding", "content-length", "transfer-encoding", "connection",
-                        "set-cookie", "set-cookie2", "alt-svc", "refresh"}}
-                finally:
-                    await response.aclose()
-            if self.problem or self.inactive():
-                await route.abort()
-            else:
-                await route.fulfill(status=status, headers=reply, body=bytes(body))
-            return
-        except _Unavailable as error:
-            self.problem = self.problem or str(error)
-        except (TimeoutError, OSError, ValueError, httpx.HTTPError, httpx.InvalidURL, cycle_runner._Unverified):
-            self.problem = self.problem or "浏览器请求无法完成，请检查测试环境、网络和请求路径。"
-        await route.abort()
-
     def popup(self, page):
-        self.problem = "页面尝试打开新窗口，请使用单页测试流程。"
+        if page != self.page:
+            self.problem = "页面打开了新窗口，未在其他窗口执行操作。"
+
+    def requested(self, request):
+        # Correlate a native form or JSON send without retaining any body.
+        # The same question during composition means auto-submit is possible.
+        text = self.composing or self.sending
+        if text and request.method in _WRITE:
+            body = request.post_data_buffer or b""
+            if any(candidate.encode() in body for candidate in (
+                    text, quote_plus(text), json.dumps(text)[1:-1], json.dumps(text, ensure_ascii=False)[1:-1])):
+                if self.composing:
+                    self.write_count += 1
+                elif request.resource_type in {"fetch", "xhr"}:
+                    self.reply_requests.add(request)
+        if self.watch(request):
+            # At most one short observation window per step. Continuous
+            # polling must not prevent the Agent from inspecting the UI.
+            if self._observed_step != (self.step, self.phase):
+                self._observed_step = self.step, self.phase
+                self._deadline = monotonic() + _OBSERVATION_SECONDS
+            self._pending.add(request)
+
+    def watch(self, request):
+        return (self.phase != "open" and request.method in _WRITE
+                and request.resource_type in {"fetch", "xhr"})
+
+    def finished(self, request):
+        self._pending.discard(request)
+        self.reply_requests.discard(request)
+
+    def response(self, response):
+        req = response.request
+        if req.resource_type == "document" and req.frame == self.page.main_frame and response.status >= 400:
+            self.problem = f"业务页面返回 HTTP {response.status}，无法确认页面结果。"
+
+    @property
+    def pending(self):
+        # Ignore long polls and streams. UI evidence and assertion timeouts
+        # determine completion, never the lifetime of a background connection.
+        return bool(self._pending) and monotonic() < self._deadline
+
+    async def settle(self):
+        end = monotonic() + _OBSERVATION_SECONDS
+        while self.pending and monotonic() < end:
+            self.check()
+            await asyncio.sleep(.05)
+        self.check()
+
+    @asynccontextmanager
+    async def observe(self, page):
+        self.page = page
+        listeners = [(page.context, "page", self.popup), (page, "framenavigated", self.navigation),
+                     (page, "request", self.requested), (page, "response", self.response),
+                     (page, "requestfinished", self.finished), (page, "requestfailed", self.finished)]
+        for emitter, name, callback in listeners:
+            emitter.on(name, callback)
+        try:
+            yield
+        finally:
+            for emitter, name, callback in listeners:
+                emitter.remove_listener(name, callback)
+            self._pending.clear()
+            self.reply_requests.clear()
+            self.composing = self.sending = ""
 
 
-async def _launch(playwright, manual="", *, stack=None, configure=None):
-    opened = await browser_runtime.launch(
-        playwright, manual=manual, stack=stack, configure=configure, headless=True,
-        args=["--no-proxy-server", "--disable-background-networking", "--dns-prefetch-disable",
-              "--host-resolver-rules=MAP * ~NOTFOUND", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"])
+async def _launch(playwright, manual="", *, stack=None):
+    opened = await browser_runtime.launch(playwright, manual=manual, stack=stack, headless=True)
     return opened.page if stack is not None else opened.browser
 
 
@@ -342,7 +171,7 @@ async def _capture(page, target, scope):
     """Mark the target on the masked screenshot without changing page state."""
     from playwright.async_api import Error
     await scope.check_page(page)
-    if not scope.permitted(httpx.URL(page.url)):
+    if not scope.on_target(page.url):
         return None
     try:
         box = None
@@ -371,7 +200,7 @@ async def _capture(page, target, scope):
         return None
 
 
-async def _perform(page, origin, step, target):
+async def _perform(page, origin, step, target, *, writes):
     from playwright.async_api import TimeoutError as BrowserTimeout, expect
     action = step.action
     if action == "open":
@@ -396,7 +225,9 @@ async def _perform(page, origin, step, target):
     # Missing/ambiguous targets are execution problems, not evidence of a
     # product defect. Only an explicit browser assertion may open a bug.
     await target.wait_for(state="visible")
+    from . import cycle_targets
     element = await target.element_handle()
+    await cycle_targets.check_origin(element, origin)
     if await element.evaluate(_SENSITIVE):
         raise _Unavailable("无法操作敏感字段或文件控件，请使用普通测试数据。")
     if action == "expect_text":
@@ -406,8 +237,7 @@ async def _perform(page, origin, step, target):
             raise _Unavailable("目标控件不支持值断言，请核对选择器。")
         await expect(target).to_have_value(step.value, timeout=ASSERT_SECONDS * 1000)
     elif action == "click":
-        from . import cycle_targets
-        return await cycle_targets.click(element)
+        return await cycle_targets.click(element, writes=writes)
     elif action == "fill":
         await element.fill(step.value)
     elif action == "select":
@@ -431,6 +261,7 @@ async def _drive(page, origin, step, target, scope, live):
     assertion = step.action.startswith("expect_")
 
     async def action():
+        writes = scope.allow_writes
         if scope.environment:
             await cycle_environment.verify(page, scope)
         if automatic and scope.dynamic and assertion:
@@ -441,11 +272,13 @@ async def _drive(page, origin, step, target, scope, live):
         if scope.anchor and step.action == "expect_text":
             return await cycle_targets.anchor_assertion(page, scope.anchor, step, target, automatic=automatic)
         if automatic and scope.explored_path and step.action == "click":
-            result = await cycle_targets.perform(page, origin, step.model_dump(), target, explored_path=scope.explored_path)
+            result = await cycle_targets.perform(page, origin, step.model_dump(), target, writes=writes,
+                                                 explored_path=scope.explored_path)
         elif automatic:
-            result = await cycle_targets.perform(page, origin, step.model_dump(), target, dialogue=scope.dynamic)
+            result = await cycle_targets.perform(page, origin, step.model_dump(), target, writes=writes,
+                                                 dialogue=scope.dynamic)
         else:
-            result = await _perform(page, origin, step, target)
+            result = await _perform(page, origin, step, target, writes=writes)
         if not assertion:
             scope.anchor = result if step.action == "click" else None
         elif scope.anchor:
@@ -461,9 +294,10 @@ async def _drive(page, origin, step, target, scope, live):
                 if not job.done():
                     await live()
             message = await job
+        await scope.check_page(page)
         if scope.environment:
             await cycle_environment.verify(page, scope)
-        if not scope.permitted(httpx.URL(page.url)):
+        if not scope.on_target(page.url):
             raise _Unavailable("测试已离开授权页面，未继续执行。")
         if dynamic:
             return "passed", message
@@ -512,7 +346,7 @@ async def _discover(page, step, scope, snapshot):
     from playwright.async_api import Error
     from . import cycle_business, cycle_dynamic, cycle_targets
     scope.check()
-    if cycle_business.requires_write([step]) and "POST" not in scope.methods:
+    if cycle_business.requires_write([step]) and not scope.allow_writes:
         raise _Unavailable("此操作需要写入授权，未操作页面。")
     action = scope.dynamic.action if scope.dynamic else step.action
     if scope.dynamic and action == "click" and scope.dynamic.agent_name == step.selector:
@@ -541,46 +375,31 @@ async def _discover(page, step, scope, snapshot):
 async def isolated_page(origin, allow_writes, stopping, browser_path):
     scope = _Traffic(origin, allow_writes, stopping)
 
-    async def configure(context):
-        await context.route("**/*", scope.handle)
-        await context.route_web_socket("**/*", scope.deny_socket)
-
     async with AsyncExitStack() as stack:
         try:
-            await scope.start(stack)
             pw = await browser_runtime.driver(stack)
-            page = await _launch(pw, browser_path, stack=stack, configure=configure)
-            scope.page = page
+            page = await _launch(pw, browser_path, stack=stack)
             page.set_default_timeout(ACTION_SECONDS * 1000)
-            page.context.on("page", scope.popup)
         except browser_runtime.Failure as exc:
             raise _Unavailable(str(exc)) from None
-        except (OSError, cycle_runner._Unverified) as exc:
-            raise _Unavailable("浏览器或测试环境不可用，请检查本机安装和网络。") from exc
-        yield page, scope
+        async with scope.observe(page):
+            yield page, scope
 
 
 async def _run(origin, steps, allow_writes, progress, frame, stopping, browser_path, case):
     async with isolated_page(origin, allow_writes, stopping, browser_path) as (page, scope):
         scope.explored_path = case.get("explored_path", "")
-        evidence = await _run_steps(page, scope, origin, steps, progress, frame, case=case)
-        return evidence, scope.diagnostics()
+        return await _run_steps(page, scope, origin, steps, progress, frame, case=case)
 
 
 async def _run_steps(page, scope, origin, steps, progress, frame, *, case=None):
     """One plan, one set of evidence rules for both browser modes."""
     from . import cycle_business, cycle_dynamic
-    scope.origins = frozenset((case or {}).get("_browser_origins", ()))
     scope.dynamic = cycle_dynamic.State() if cycle_business.dynamic(steps) else None
     if not any(step.action == "upload" for step in steps):
         return await _execute_steps(page, scope, origin, steps, progress, frame, case)
-    observed = scope.dynamic.observe_upload
-    page.on("response", observed)
-    try:
+    async with scope.dynamic.observe_uploads(page):
         return await _execute_steps(page, scope, origin, steps, progress, frame, case)
-    finally:
-        page.remove_listener("response", observed)
-        scope.dynamic.pending_files.clear()
 
 
 async def _prepare(page, scope, steps, case, snapshot):
@@ -588,7 +407,7 @@ async def _prepare(page, scope, steps, case, snapshot):
     from playwright.async_api import Error
     from . import cycle_environment
 
-    scope.environment = cycle_environment.Environment(case, steps, "POST" in scope.methods)
+    scope.environment = cycle_environment.Environment(case, steps, scope.allow_writes)
     env = scope.environment
     emit = env.emit
 
@@ -628,7 +447,7 @@ async def _execute_steps(page, scope, origin, steps, progress, frame, case=None)
         scope.step = index
         scope.phase = "open" if index == 1 else "action"
         if announce and index in (1, 2):
-            announce("入口加载 · 打开业务页面并检查请求来源。" if index == 1 else
+            announce("入口加载 · 浏览器加载页面，核对 Agent 操作目标。" if index == 1 else
                      "业务操作 · 已核对会话，开始执行测试步骤。")
         target = None
         if scope.dynamic:
@@ -657,23 +476,15 @@ async def _execute_steps(page, scope, origin, steps, progress, frame, case=None)
                     pass
                 except Error:
                     raise _Unavailable("页面加载中断，未开始准备会话。") from None
-                await scope.settle(lambda: snapshot("live"))
+                await scope.settle()
                 scope.phase = "prepare"
                 if announce:
                     announce("会话准备 · 入口已打开，开始核对会话。")
                 actual = await _prepare(page, scope, steps, case, snapshot)
+            await scope.settle()
             image = await _capture(page, target, scope)
-            if scope.pending:
-                await scope.settle(snapshot)
-                image = await _capture(page, target, scope)
             scope.check()
         except _Unavailable as exc:
-            if scope.problem == _SCOPE_ERROR:
-                # An abort can finish the action before other requests from the
-                # same render arrive. Drain that burst under the deny-only
-                # handler. Never require network idle for normal execution.
-                with suppress(Error):
-                    await page.wait_for_load_state("networkidle", timeout=_DISCOVERY_SECONDS * 1000)
             status, actual = "unverified", str(exc)
             image = None if scope.problem else await _capture(page, target, scope)
         frame(_meta(step, index, "after", status, actual), image)
@@ -681,7 +492,6 @@ async def _execute_steps(page, scope, origin, steps, progress, frame, case=None)
         progress(evidence[-1].copy())
         if status != "passed":
             break
-    scope.closing = True
     return evidence
 
 
@@ -714,12 +524,11 @@ def execute(origin: str, case: dict, progress: Callable[[dict], None], *, allow_
     if stopping():
         raise InterruptedError("cycle stopped")
     try:
-        evidence, diagnostics = asyncio.run(_run(origin, steps, allow_writes, progress, frame, stopping,
-                                                 browser_path, case))
+        evidence = asyncio.run(_run(origin, steps, allow_writes, progress, frame, stopping, browser_path, case))
     except (ImportError, _Unavailable) as error:
         message = str(error) if isinstance(error, _Unavailable) else "请在个人版环境中安装 Playwright 浏览器依赖。"
         evidence = [_evidence(steps[0], 1, "unverified", message, start)]
         frame(_meta(steps[0], 1, "after", "unverified", message), None)
         progress(evidence[0].copy())
         return {**_result(case, evidence, start), "runtime_unavailable": True}
-    return {**_result(case, evidence, start), **diagnostics}
+    return _result(case, evidence, start)

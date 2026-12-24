@@ -59,17 +59,14 @@ export function uiStepText(step: UIStep) {
 export type Start = {
   title: string; environment: string; build: string; origin: string
   build_path?: string; build_field?: string; auto_regress: boolean; auto_bug: boolean
-  browser_origins?: string[]
   allow_writes: boolean; browser_authorized?: boolean; parallel_review: boolean; authorized: true; cases: Binding[]
 }
 
 export type Action = {
   revision: number; action: 'pause' | 'resume' | 'retry' | 'regress' | 'file' | 'assign'
     | 'fixed' | 'sign' | 'return' | 'supplement' | 'clarify' | 'continue_design' | 'reauth' | 'grant_writes'
-    | 'authorize_origins'
-  browser_origins?: string[]
   write_scope?: { run_id: string; origin: string; entry_path: string; design_id: string; design_revision: number
-    build: string; confirm: true; prepare_sessions: boolean; browser_origins?: string[] }
+    build: string; confirm: true; prepare_sessions: boolean }
   login_id?: string; confirm_repeat?: boolean
   issue_id?: string; owner?: string; note?: string; build?: string; name?: string
   replies?: { id: string; answer: string }[]
@@ -148,8 +145,7 @@ export type PreparationReport = {
 }
 export type Cycle = CycleSummary & {
   preparation_report?: PreparationReport
-  browser_origins?: string[]; pending_origins?: string[]
-  can_authorize_origins?: boolean; origin_confirm_repeat?: boolean
+  browser_origins?: string[]
   can_grant_writes?: boolean; write_grant_pending?: boolean
   chat?: { task_id: string; turn_id: string }
   delegation?: Delegation
@@ -184,6 +180,14 @@ export function cycleReadDelay({ status, auto_regress }: Pick<Cycle, 'status' | 
   if (status === 'released') return
   if (status === 'queued' || status === 'running') return 1300
   if (!inline || (status === 'waiting_fix' && auto_regress)) return 5000
+}
+
+// A chat can have several proposals. Its latest status belongs to the server,
+// so signal an update on transitions instead of copying an older cycle into it.
+export function historyStatus(cycle: Cycle | undefined, projectId: string, id: string) {
+  if (cycle?.id === id && cycle.project_id === projectId && (cycle.chat?.task_id || cycle.batch_id)) {
+    return cycle.status
+  }
 }
 
 export function latestProblem(cycle: Cycle) {

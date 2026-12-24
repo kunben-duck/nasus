@@ -28,6 +28,11 @@ _IDLE = """<!doctype html><meta charset="utf-8"><title>nasus · 测试专用窗�
 <h2>nasus · 已确认登录</h2>请保留此窗口，回到 nasus 继续。<p>关闭窗口将结束本次登录。</p></body>"""
 
 
+async def _parked(route):
+    """The dedicated tab must remain blank between uses by its owner."""
+    await route.abort()
+
+
 class LoginRequired(Exception):
     """A recoverable human decision, never a product failure or an automatic retry."""
 
@@ -145,10 +150,7 @@ class _Window:
             except Exception:
                 raise Conflict(_CHECK) from None
             try:
-                # After human handoff, only the scoped test runner may service
-                # network requests. Keep this same tab alive between test cases.
-                await page.context.route("**/*", lambda route: route.abort())
-                await page.context.route_web_socket("**/*", lambda route: route.close())
+                await page.context.route("**/*", _parked)
                 await page.goto("about:blank", timeout=5000)
                 await page.set_content(_IDLE, timeout=3000)
                 if self.state != "pending" or page.is_closed():
@@ -238,12 +240,8 @@ class LoginManager:
         from . import cycle_login_ui
 
         async def run(page):
-            result = await cycle_login_ui.execute(page, cycle["origin"], case, progress,
-                                                  allow_writes=cycle["allow_writes"], frame=frame, stopping=stopping)
-            if not page.is_closed() and page.url == "about:blank":
-                with suppress(Exception):
-                    await page.set_content(_IDLE, timeout=3000)
-            return result
+            return await cycle_login_ui.execute(page, cycle["origin"], case, progress,
+                                                allow_writes=cycle["allow_writes"], frame=frame, stopping=stopping)
         return self._submit(self._use, cycle, run)
 
     def _fetch(self, cycle, step):

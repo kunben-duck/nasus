@@ -53,32 +53,6 @@ export function startAddress(value: string) {
   return url
 }
 
-export const maxBrowserOrigins = 16
-
-// Match exact origins. Never silently turn a pasted page, wildcard or callback URL into a broader grant.
-export function browserAuthorization(entry: string, text = ''): { browser_origins?: string[] } {
-  const lines = text.split('\n').map(line => line.trim()).filter(Boolean)
-  if (!lines.length) return {}
-  const originOf = (input: string) => {
-    const url = new URL(startAddress(input))
-    if (url.hostname === 'localhost') url.hostname = '127.0.0.1'
-    return url.origin
-  }
-  const primary = originOf(entry)
-  const origins = new Set<string>()
-  for (const line of lines) {
-    if (!/^https?:\/\/[^\s\\/?#@*%]+\/?$/i.test(line) || line.length > 500) {
-      throw new Error('每行请填写一个 HTTP 或 HTTPS 服务来源，不含路径、通配符、参数或登录信息。')
-    }
-    const origin = originOf(line)
-    if (origin === primary) throw new Error('被测系统入口已在授权范围内，请移除相同来源。')
-    if (origins.has(origin)) throw new Error('额外服务来源不能重复。')
-    origins.add(origin)
-  }
-  if (origins.size > maxBrowserOrigins) throw new Error('最多授权 ' + maxBrowserOrigins + ' 个额外服务来源。')
-  return { browser_origins: [...origins] }
-}
-
 export type Target = Pick<Start, 'title' | 'environment' | 'build' | 'origin' | 'auto_bug' | 'auto_regress' | 'parallel_review'>
   & { build_path: string; build_field: string }
 

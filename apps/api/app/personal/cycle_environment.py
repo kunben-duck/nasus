@@ -118,6 +118,7 @@ async def verify_before_send(page, scope):
 
 async def _click(page, scope, handle):
     await _check_page(page, scope)
+    await cycle_targets.check_origin(handle, scope.url)
     if not await handle.evaluate("""el => {
         if (el.closest('[data-nasus-mask],[download]') || el.matches(':disabled,[aria-disabled=true]') ||
             (el.form && el.type !== 'button')) return false;
@@ -125,7 +126,7 @@ async def _click(page, scope, handle):
         return !link || (link.origin === location.origin && (!link.target || link.target === '_self'));
     }"""):
         raise runner._Unavailable("会话入口不是可安全操作的同页控件，未点击。")
-    await handle.click()
+    await cycle_targets.click(handle, writes=scope.allow_writes)
 
 
 class Environment:

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+from base64 import b64decode
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 import re
 from time import monotonic
@@ -12,6 +14,7 @@ _TITLES = {"capture", "expect_title", "expect_changed", "expect_unchanged", "exp
            "expect_topic"}
 _AT_REPLY = {"expect_changed", "expect_topic"}
 ACTIONS = _TITLES | {"send", "expect_reply", "press", "drag", "upload", "download", "expect_download"}
+_MAX_DOWNLOAD_BYTES = 8 * 1024 * 1024
 _TITLE = ('[data-testid="conversation-title"],[data-testid="chat-title"],[data-nasus-title],'
           '[data-conversation-title],[data-chat-title],#conversation-title,#chat-title,.conversation-title,.chat-title')
 _REPLIES = ('[data-message-author-role=assistant],[data-role=assistant],[data-nasus-reply],'
@@ -122,17 +125,71 @@ class State:
             return runner.TITLE_SECONDS
         return runner.ASSERT_SECONDS
 
-    def observe_upload(self, response):
-        """Correlate the exact synthetic bytes with a guarded same-page write, never a background poll."""
-        if not self.pending_files or response.request.method not in {"POST", "PUT", "PATCH"}:
-            return
-        body = response.request.post_data_buffer or b""
+    def _upload_result(self, body, ok):
         for data in self.pending_files:
             if data in body:
-                if not response.ok:
+                if not ok:
                     self.rejected = True
                 self.pending_files.remove(data)
                 break
+
+    @asynccontextmanager
+    async def observe_uploads(self, page):
+        """Passively correlate a response with the generated file, without routing or resending.
+
+        Chromium may omit File bytes from Playwright's post_data_buffer for
+        both raw files and FormData. Read only pending upload candidates.
+        """
+        from playwright.async_api import Error
+        cdp = None
+        uploads = {}
+        tasks = set()
+
+        def observe(response):
+            req = response.request
+            if self.pending_files and req.method in {"POST", "PUT", "PATCH"}:
+                self._upload_result(req.post_data_buffer or b"", response.ok)
+
+        def requested(event):
+            req = event["request"]
+            if (self.pending_files and req["method"] in {"POST", "PUT", "PATCH"}
+                    and any(k.lower() == "content-type" and cycle_files.upload_media_type(v)
+                            for k, v in req["headers"].items())):
+                uploads[event["requestId"]] = self.source
+
+        async def receipt(key, source, status):
+            with suppress(Error, TimeoutError, ValueError):
+                async with asyncio.timeout(1):
+                    payload = await cdp.send("Network.getRequestPostData", {"requestId": key})
+                if self.source == source and self.pending_files:
+                    body = payload.get("postData", "")
+                    raw = b64decode(body, validate=True) if payload.get("base64Encoded") else body.encode()
+                    self._upload_result(raw, 200 <= status < 300)
+
+        def responded(event):
+            key = event["requestId"]
+            if uploads.pop(key, None) == self.source and self.pending_files:
+                task = asyncio.create_task(receipt(key, self.source, event["response"]["status"]))
+                tasks.add(task)
+                task.add_done_callback(tasks.discard)
+
+        try:
+            # Keep the original event-only proof on browsers without CDP.
+            # A missing payload can never satisfy a required receipt.
+            with suppress(Error):
+                cdp = await page.context.new_cdp_session(page)
+                await cdp.send("Network.enable")
+                cdp.on("Network.requestWillBeSent", requested)
+                cdp.on("Network.responseReceived", responded)
+            page.on("response", observe)
+            yield
+        finally:
+            page.remove_listener("response", observe)
+            self.pending_files.clear()
+            if cdp:
+                with suppress(Error):
+                    await cdp.detach()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def check_upload(self, scope):
         end = monotonic() + min(runner.ASSERT_SECONDS, targets.RESOLVE_SECONDS)
@@ -407,18 +464,9 @@ async def _verify_agent(page, scope):
         await asyncio.sleep(0.1)
 
 
-async def _send(page, control, scope, message):
+async def _compose(page, control, scope, message):
     from . import cycle_environment
     state = scope.dynamic
-    if state.immediate_topic:
-        env = scope.environment
-        if (not env or env.mode != "fresh" or env.initial_title != "" or state.turns
-                or state.before.get("会话标题", state.before.get("对话标题")) != "" or "POST" not in scope.methods):
-            raise runner._Unavailable("未确认独立新会话、空标题基准及写入授权，未发送消息。")
-        await _same_document(state)
-    state.reply = ""
-    state.status = f"正在准备第 {state.turns + 1} 轮消息。"
-    before = scope.write_count
     await _verify_agent(page, scope)
     if not await control.evaluate("""(el, multiline) =>
         !el.closest('[data-nasus-mask]') && (!multiline || el.matches('textarea,[contenteditable=true]'))
@@ -453,14 +501,48 @@ async def _send(page, control, scope, message):
     prior = await _latest(page)
     await scope.check_page(page)
     scope.check()
-    if before != scope.write_count:
-        raise runner._Unavailable("填写期间已出现写入请求，无法确定是否已提交，未重复发送。")
     if scope.environment:
         await cycle_environment.verify_before_send(page, scope)
     if state.immediate_topic:
         await _same_document(state)
         state.query = message
+    await targets.check_origin(button or control, scope.url)
+    await targets.activation(button or control, writes=True, action="click" if button else "enter")
+    return button, prior
+
+
+async def _send(page, control, scope, message):
+    if not scope.allow_writes:
+        raise runner._Unavailable("发送消息需要写入授权，未操作页面。")
+    state = scope.dynamic
+    if state.immediate_topic:
+        env = scope.environment
+        if (not env or env.mode != "fresh" or env.initial_title != "" or state.turns
+                or state.before.get("会话标题", state.before.get("对话标题")) != ""):
+            raise runner._Unavailable("未确认独立新会话、空标题基准及写入授权，未发送消息。")
+        await _same_document(state)
+    state.reply = ""
+    state.status = f"正在准备第 {state.turns + 1} 轮消息。"
+    scope.composing = message
+    before = scope.write_count
+    try:
+        button, prior = await _compose(page, control, scope, message)
+    finally:
+        scope.composing = ""
+    scope.check()
+    if before != scope.write_count:
+        raise runner._Unavailable("填写期间已出现包含本轮问题的写入请求，无法确认是否已提交，未重复发送。")
     state.chat_started = True
+    scope.sending = message
+    try:
+        return await _await_reply(page, scope, state, button, control, prior, message)
+    finally:
+        scope.sending = ""
+        scope.reply_requests.clear()
+
+
+async def _await_reply(page, scope, state, button, control, prior, message):
+    from . import cycle_environment
     if button:
         await button.click()
     else:
@@ -471,10 +553,12 @@ async def _send(page, control, scope, message):
     seen, since = None, monotonic()
     while monotonic() < end:
         scope.check()
-        # The reply deadline is independent of pending title/background requests.
-        # The runner still settles all writes before accepting this step.
+        # A streaming response can pause between tokens even when the
+        # application exposes no busy indicator. Only a request carrying
+        # this question should delay a stable reply, never a background poll.
         latest = await _latest(page, require_complete=state.immediate_topic)
-        busy = (not state.immediate_topic and (scope.pending or await page.locator(_BUSY).filter(visible=True).count())
+        busy = (scope.reply_requests or (not state.immediate_topic and
+                await page.locator(_BUSY).filter(visible=True).count())
                 or await page.get_by_role("button", name=_STOP).count())
         if latest != seen or busy:
             seen, since = latest, monotonic()
@@ -509,14 +593,16 @@ async def _upload(page, scope, target, name):
                 state.require_receipt = True
                 break
     control = await target.element_handle(timeout=800)
+    await targets.check_origin(control, scope.url)
     if not await control.evaluate("el => el.matches('input[type=file]')"):
         if await control.evaluate(runner._SENSITIVE):
             raise runner._Unavailable("文件入口关联敏感字段，未点击。")
         scope.dynamic.status = "正在等待指定上传按钮打开文件选择器。"
         try:
             async with page.expect_file_chooser(timeout=2500) as event:
-                await control.click()
+                await targets.click(control, writes=scope.allow_writes)
             control = (await event.value).element
+            await targets.check_origin(control, scope.url)
         except BrowserTimeout:
             raise runner._Unavailable("上传入口未打开文件选择器，未重复点击。") from None
     await scope.check_page(page)
@@ -569,27 +655,31 @@ async def perform(page, scope, step):
     if action == "upload":
         return await _upload(page, scope, target, step.value)
     control = await targets._control(target)
+    await targets.check_origin(control, scope.url)
     if action == "send":
         return await _send(page, control, scope, step.value)
     if action == "download":
         state.download = None
+        await targets.activation(control, writes=scope.allow_writes, action="download")
         name, size = await cycle_files.download(page, control, scope)
         try:
             cycle_files.validate_name(name, download=True)
         except ValueError:
             raise runner._Unavailable("下载名称或文件格式不受支持。") from None
-        if size > runner._MAX_RESOURCE:
+        if size > _MAX_DOWNLOAD_BYTES:
             raise runner._Unavailable("下载文件超过 8 MiB，未验证。")
         state.download = (name, size)
         return "已观察到同源下载，未保留下载文件。"
     if action == "press":
         if step.value not in {"Enter", "Tab", "Escape", "ArrowDown", "ArrowUp"}:
             raise runner._Unavailable("按键不在允许范围内。")
+        if step.value == "Enter":
+            await targets.activation(control, writes=scope.allow_writes, action="enter")
         await control.press(step.value)
         return "已在目标控件执行指定按键。"
     if action == "drag":
         destination = await resolve(page, "drop", step.value)
-        await targets._control(destination)
+        await targets.check_origin(await targets._control(destination), scope.url)
         await target.drag_to(destination)
         return "已将目标拖至指定位置。"
     raise runner._Unavailable("未识别到可执行的页面操作。")

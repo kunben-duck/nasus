@@ -6,7 +6,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from apps.api.app.personal import cycle_login_ui as login_ui, cycle_ui_runner as runner
+from apps.api.app.personal import cycle_login, cycle_login_ui as login_ui, cycle_ui_runner as runner
 from apps.api.app.personal.cycle_login import LoginRequired
 
 
@@ -83,8 +83,8 @@ class ApprovedTabTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(runner, "ASSERT_SECONDS", .55))
 
     async def open_tab(self):
-        self.page = await self.browser.new_page(service_workers="block", accept_downloads=False)
-        await self.page.context.route("**/*", lambda route: route.abort())
+        self.page = await self.browser.new_page(accept_downloads=False)
+        await self.page.context.route("**/*", cycle_login._parked)
 
     async def execute(self, path="/catalog", writes=False, expected="Ready"):
         def step(action, number=1, selector="", value=""):
@@ -121,7 +121,7 @@ class ApprovedTabTests(unittest.IsolatedAsyncioTestCase):
             await self.open_tab()
         self.assertFalse(self.events)
         self.assertFalse(any(image for _, image in self.frames))
-        self.assertFalse(self.other.calls)
+        self.assertTrue(any(path.startswith('/signin') for path in self.other.calls))
         self.assertNotIn("/unexpected", self.qa.calls)
         self.assertNotIn("/signin", self.qa.calls)
 
@@ -131,17 +131,20 @@ class ApprovedTabTests(unittest.IsolatedAsyncioTestCase):
                 await self.execute(path)
             await self.page.close()
             await self.open_tab()
-        self.assertEqual(self.qa.calls, ["/check", "/denied", "/ajax", "/form", "/jump", "/ajax-redirect", "/expired"])
-        self.assertFalse(self.other.calls)
+        self.assertEqual([path for path in self.qa.calls if path != "/unexpected"],
+                         ["/check", "/denied", "/ajax", "/form", "/jump", "/ajax-redirect", "/expired"])
+        self.assertIn("/choose", self.other.calls)
+        self.assertFalse(any("private" in str(m) for m, _ in self.frames))
         self.assertFalse(any(row["status"] == "failed" for row in self.events))
 
-    async def test_scope_limits_and_unambiguous_business_failures(self):
+    async def test_native_dependencies_and_query_requests_do_not_grant_additional_actions(self):
         self.assertEqual((await self.execute("/outside"))["status"], "unverified")
-        self.assertFalse(self.other.calls)
-        self.assertEqual((await self.execute("/write"))["status"], "unverified")
-        self.assertNotIn("/update", self.qa.calls)
-        self.assertEqual((await self.execute("/write", writes=True))["status"], "passed")
+        self.assertIn("/asset", self.other.calls)
+        # An approved read-only Search action can use POST in the page's JS.
+        self.assertEqual((await self.execute("/write"))["status"], "passed")
         self.assertEqual(self.qa.calls.count("/update"), 1)
+        self.assertEqual((await self.execute("/write", writes=True))["status"], "passed")
+        self.assertEqual(self.qa.calls.count("/update"), 2)
         self.assertEqual((await self.execute(expected="Wrong"))["status"], "failed")
 
     async def test_never_take_over_an_unparked_or_closed_login_page(self):

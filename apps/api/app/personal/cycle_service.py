@@ -158,7 +158,7 @@ class CycleService:
                     store.act(db, cycle, command, logins=self.logins)
                     if command.action == "resume" and cycle.get("_active"):
                         cycle["status"] = "running"
-                    if (command.action in {"grant_writes", "authorize_origins"} and cycle.get("login_required")
+                    if (command.action == "grant_writes" and cycle.get("login_required")
                             and cycle["status"] == "queued" and not cycle.get("_active")):
                         # A stopped cycle can outlive its dedicated browser window.
                         # Rebind through the ordinary login gate before any billable replan.

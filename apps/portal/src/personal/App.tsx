@@ -417,6 +417,7 @@ export function App() {
           enabled={enabled} designs={space.designs.filter(d => d.project_id === taskProjectId && d.mode !== 'imported' && d.mode !== 'delegated')}
           {...configProps} settings={() => setSettings(true)}
           importDocument={() => setImporting('requirement')}
+          syncHistory={() => { if (path === location.hash.slice(1)) void reload() }}
           onAsk={text => void navigate(workspacePath(project, 'task'), { prefill: text })} />
       </Suspense> : library ? <ProjectLibrary page={library} projectId={taskProjectId} project={project} version={version}
         open={id => void navigate(id)} attach={attach} busy={busy} delegate={delegate}

@@ -156,7 +156,7 @@ async def launch(pw, *, headless, manual="", args=(), stack=None, configure=None
                     attempt.push_async_callback(browser.close)
                     _record(rows, stage, f"{name} 已启动。")
                     stage = "context"
-                    context = await browser.new_context(accept_downloads=False, service_workers="block",
+                    context = await browser.new_context(accept_downloads=False,
                                                         viewport={"width": 1280, "height": 800})
                     attempt.push_async_callback(context.close)
                     if configure:

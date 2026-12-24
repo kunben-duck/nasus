@@ -10,11 +10,8 @@ from .storage import Conflict, new_id
 
 def _scope(cycle):
     d = cycle["delegation"]
-    scope = dict(run_id=cycle["runs"][-1]["id"], origin=cycle["origin"], entry_path=cycle["entry_path"],
+    return dict(run_id=cycle["runs"][-1]["id"], origin=cycle["origin"], entry_path=cycle["entry_path"],
                  design_id=d["design_id"], design_revision=d["design_revision"], build=cycle["build"])
-    if cycle.get("browser_origins"):
-        scope["browser_origins"] = list(cycle["browser_origins"])
-    return scope
 
 
 def _read_only(case):
@@ -153,8 +150,7 @@ def _apply(db, cycle, prepare):
             controller_plan.reset(cycle, "保留需求分析、原文与业务决策，按补充授权重新核验测试设计")
         if cycle["status"] == "blocked":
             cycle.update(status="queued", _active=False)
-    target = "主站和已授权浏览器服务" if cycle.get("browser_origins") else "同源"
-    text = f"用户已确认本周期{target}写入和删除，仅限当前需求及其回归。"
+    text = "用户已确认本周期 Agent 写入和删除，仅限当前需求及其回归。"
     if prepare:
         text += "已允许新建独立测试会话和必要的合成准备消息。"
     if cycle.get("_grant_reads"):

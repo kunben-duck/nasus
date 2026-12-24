@@ -8,7 +8,7 @@ from threading import Lock, Thread
 import unittest
 from unittest.mock import patch
 
-from apps.api.app.personal import cycle_environment, cycle_intent, cycle_login_ui, cycle_ui_runner as runner
+from apps.api.app.personal import cycle_login, cycle_environment, cycle_intent, cycle_login_ui, cycle_ui_runner as runner
 
 
 _PAGE = """<!doctype html><meta charset=utf-8><link rel=icon href="data:,">
@@ -171,8 +171,8 @@ class Browser(unittest.TestCase):
             async with async_playwright() as pw:
                 browser = await runner._launch(pw)
                 try:
-                    page = await browser.new_page(service_workers="block", accept_downloads=False)
-                    await page.context.route("**/*", lambda route: route.abort())
+                    page = await browser.new_page(accept_downloads=False)
+                    await page.context.route("**/*", cycle_login._parked)
                     for row, mode in ((_CHAT, "fresh"), (_FOLLOW, "continue")):
                         result = await cycle_login_ui.execute(page, **self.options(row, mode=mode))
                         self.assertEqual(result["status"], "passed", result)

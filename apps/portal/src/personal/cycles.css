@@ -64,11 +64,6 @@
 .cyNetwork { padding:10px 14px; border-radius:12px; color:var(--cyWaiting); background:var(--cyAlert);
   font-size:13px; max-height:220px; overflow:auto; margin:8px 0 }
 .cyNetwork p:last-child { margin-bottom:0 }
-.cyOrigins .cyCheck { margin:10px 0; font-size:14px }
-.cyOrigins .cyCheck code { overflow-wrap:anywhere; min-width:0 }
-.cyOrigins textarea { display:block; width:100%; margin:6px 0; padding:9px; border:1px solid var(--line);
-  border-radius:10px; background:var(--panel); color:var(--ink); font:13px/1.5 ui-monospace,monospace }
-.cyOrigins button { margin-top:6px }
 .cyRuns { margin:14px 0 10px }
 .cyRuns select { cursor:pointer; max-width:100% }
 .cyStats { gap:8px 20px; font-variant-numeric:tabular-nums; margin:12px 0 }

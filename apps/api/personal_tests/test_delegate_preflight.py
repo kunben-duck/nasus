@@ -112,11 +112,11 @@ class BrowserTests(_Fixture):
             self.assertNotIn(private, str(self.node.mock_calls))
         self.f.visit.assert_not_called()
 
-    def test_delayed_labels_only_no_click_navigation_or_write(self):
+    def test_only_agent_controls_are_read_while_native_requests_continue(self):
         self.check("/catalog", self.expected)
-        self.check("/write", [])
+        self.check("/write", [self.expected[1]])
         self.check("/jump", [])
-        self.assertEqual(self.server.calls, ["/catalog", "/write", "/jump"])
+        self.assertEqual(self.server.calls, ["/catalog", "/write", "POST", "/jump", "/other"])
 
     def test_confirmed_tab_reuse_is_read_only_and_parked_after_each_pass(self):
         self.enterContext(patch.object(cycle_login, "_HEADLESS", True))
@@ -130,10 +130,10 @@ class BrowserTests(_Fixture):
         self.assertEqual(current["state"], "pending", current)
         identifier = current["login_id"]
         manager.command(args[0], "confirm", args[1], identifier)
-        self.check("/write", [], identifier)
+        self.check("/write", [self.expected[1]], identifier)
         self.check("/catalog", self.expected, identifier)
         manager.require(self.f.pid, self.origin, identifier)
         self.check("/expired", [], identifier)
         with self.assertRaises(cycle_login.LoginRequired):
             manager.require(self.f.pid, self.origin, identifier)
-        self.assertEqual(self.server.calls, ["/welcome", "/write", "/catalog", "/expired"])
+        self.assertEqual(self.server.calls, ["/welcome", "/write", "POST", "/catalog", "/expired"])

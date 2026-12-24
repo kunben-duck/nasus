@@ -3,7 +3,7 @@ const assert = require('node:assert/strict')
 const path = require('node:path')
 const { createRequire } = require('node:module')
 const { fromDefaults, requestFor, matchesChat } = require('../../apps/portal/src/personal/delegation.ts')
-const { cycleReadDelay, latestProblem } = require('../../apps/portal/src/personal/cycles.ts')
+const { cycleReadDelay, latestProblem, historyStatus } = require('../../apps/portal/src/personal/cycles.ts')
 const { testInputError } = require('../../apps/portal/src/personal/tasks.ts')
 
 const proposal = { design_id: 'd1', design_revision: 3 }
@@ -58,6 +58,20 @@ test('the card surfaces a failure before unverified results and clears earlier r
   assert.equal(latestProblem(cycle), '未验证 · a · 未找到控件')
   cycle.runs.push({ results: [{ case_id: 'b', status: 'passed' }] })
   assert.equal(latestProblem(cycle), undefined)
+})
+
+test('P24 detail retry syncs sidebar on linked status changes without reacting to progress polling', () => {
+  const cycle = { id: 'c1', project_id: 'p', chat, status: 'blocked' }
+  const observed = value => historyStatus(value, 'p', 'c1')
+  assert.equal(observed(undefined), undefined)
+  assert.equal(observed({ ...cycle, chat: undefined }), undefined)
+  assert.equal(observed({ ...cycle, project_id: 'different' }), undefined)
+  assert.equal(observed({ ...cycle, id: 'old' }), undefined)
+  assert.equal(observed({ ...cycle, chat: undefined, batch_id: 'group' }), 'blocked')
+  const changes = ['blocked', 'blocked', 'queued', 'running', 'running', 'awaiting_signoff', 'awaiting_signoff']
+    .map((status, revision) => observed({ ...cycle, status, revision }))
+    .filter((status, i, rows) => !i || status !== rows[i - 1])
+  assert.deepEqual(changes, ['blocked', 'queued', 'running', 'awaiting_signoff'])
 })
 
 test('inline cycle reads continue for active work and automatic regression only', () => {

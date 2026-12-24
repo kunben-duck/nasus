@@ -70,7 +70,7 @@ def _evaluate(cycle, run):
     assessed = []
     if run.get("network_source_run") and not browser_scope.matches_evidence(cycle, run):
         blockers.append("服务补授权前的执行证据与原运行不一致")
-    if run.get("browser_origins", []) != cycle.get("browser_origins", []):
+    if not run.get("native_page_network") and run.get("browser_origins", []) != cycle.get("browser_origins", []):
         blockers.append("本轮浏览器服务范围与当前授权不一致")
     if run.get("read_source_run"):
         from . import delegate_grant
@@ -191,6 +191,8 @@ def _row(*fields):
 
 
 def _network(run, assessed):
+    if run.get("native_page_network") and any(cycle_ui.browser_case(case) for case, *_ in assessed):
+        return ["", "页面请求由浏览器原生处理。读写授权仅约束 Agent 操作，页面脚本仍可能自行提交数据。"]
     lines = []
     if run.get("browser_origins"):
         lines.extend(["", "已授权的额外浏览器服务 · " + "、".join(map(_md, run["browser_origins"]))])

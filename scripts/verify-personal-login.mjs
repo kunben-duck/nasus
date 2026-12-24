@@ -35,7 +35,11 @@ function site(page) {
     } else if (req.url === '/decision') {
       // Hold the mock provider page until the test acts as the user. The
       // application may not accept this different origin as a logged-in page.
-      state.approve = () => res.writeHead(204).end()
+      const approve = () => res.writeHead(204).end()
+      state.approve = approve
+      res.on('close', () => {
+        if (state.approve === approve) state.approve = undefined
+      })
     } else res.writeHead(404).end()
   })
   const app = createServer((req, res) => {
@@ -173,6 +177,7 @@ async function supplement(api, fixture, { base, path }, handoff, verifyGate, sig
   assert.equal(detail.status, 'awaiting_signoff')
   if (handoff) assert.equal((await api(base + '/login', { action: 'status', url: fixture.origin + '/delivery' })).state, 'none')
   else fixture.expired = true
+  const priorReady = fixture.ready
   await api(path + '/actions', { revision: detail.revision, action: 'return', note: '补测原范围', report_id })
   const returned = await api(path)
   await api(path + '/actions', { revision: returned.revision, action: 'supplement', browser_authorized: true, note: '重新核对' })
@@ -181,19 +186,26 @@ async function supplement(api, fixture, { base, path }, handoff, verifyGate, sig
   assert.equal(blocked.login_resume, 'queued')
   assert.equal(blocked.signature, null)
   assert.deepEqual(blocked.issues, detail.issues)
-  assert.equal(fixture.count, 1, 'The test may not follow the redirect to the identity provider')
+  // A live browser follows the site's redirect. The Agent must hand off
+  // without operating the provider or reaching the application again.
+  const visits = handoff ? 1 : 2
+  assert.equal(fixture.count, visits)
+  assert.equal(fixture.ready, priorReady)
+  assert.equal(blocked.runs.at(-1).results.some(row => row.steps.some(step => step.method === 'UI')), false)
+  await waitFor(() => fixture.approve, callback => !callback, 'Expired login page must be retired')
   const outputPath = 'cycles/' + blocked.id + '/output?limit=500'
   const before = await api(outputPath)
   assert.ok(before.some(event => event.run_id === blocked.runs.at(-1).id &&
     event.kind === 'activity.waiting' && event.text.includes('登录')))
   const login_id = await authorize(api, base, fixture)
+  assert.ok(!JSON.stringify(before).includes(fixture.provider), 'Provider URL appeared in the execution trace')
   assert.deepEqual(await api(outputPath), before, 'No output or screenshots during manual login')
   await api(path + '/actions', { revision: blocked.revision, action: 'reauth', login_id })
   const fresh = await verifyGate(api, path, fixture.checks)
   assert.equal(fresh.runs.at(-1).id, blocked.runs.at(-1).id)
   assert.equal(fresh.runs.length, 3)
   assert.deepEqual(fresh.issues, detail.issues)
-  assert.equal(fixture.count, 2)
+  assert.equal(fixture.count, visits + 1)
   await sign(api, path, fresh)
   await forget(api, base, fixture, login_id)
   console.log('Passed', process.platform, handoff ? 'executable restart' : 'expired browser login',

@@ -21,6 +21,12 @@ _EXPORTS = {"pdf", "zip", "jpeg", "jpg", "xls", "json"}
 _DEVICE = re.compile(r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9]|LPT[0-9])", re.I)
 
 
+def upload_media_type(content_type):
+    """The page may upload the generated File directly or wrap it in FormData."""
+    media = content_type.partition(";")[0].strip().lower()
+    return media in _TYPES.values() or media in {"application/octet-stream", "multipart/form-data"}
+
+
 def validate_name(name: str, *, download=False) -> str:
     """Accept portable basenames only, including Chinese and multi-dot names."""
     if not isinstance(name, str):
@@ -74,8 +80,8 @@ async def download(page, control, scope):
     from playwright.async_api import Error
     from . import cycle_ui_runner as runner
 
-    # Chromium's native <a download> request can bypass context.route. Use a
-    # single same-origin fetch through the normal guarded route for this form.
+    # For an Agent-initiated direct download, verify one same-origin fetch
+    # with redirects disabled and retain only metadata.
     # Do not click the link as well. Never copy response bytes to the report.
     link = await control.evaluate("""el => {
         const a = el.closest('a[href]');
@@ -107,8 +113,8 @@ async def download(page, control, scope):
         return name, size
 
     # Keep accept_downloads=False. Chromium reports the byte count of the
-    # resolved blob (even after immediate revokeObjectURL) or the complete
-    # bounded response fulfilled by our route before discarding the transfer.
+    # resolved blob (even after immediate revokeObjectURL) or the native
+    # response before discarding the transfer.
     session = await page.context.new_cdp_session(page)
     items, sizes, urls = [], {}, set()
 

@@ -128,7 +128,7 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual([s["action"] for s in detail["cases"][0]["steps"]], ["open", "click", "expect_text"])
 
     @unittest.skipUnless(os.environ.get("NASUS_PERSONAL_CHROMIUM"), "Requires local Chromium")
-    def test_discover_navigation_service_before_design_then_continue_original_run(self):
+    def test_navigation_service_loads_natively_during_design_and_execution(self):
         def serve(pages):
             site = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), test_cycle_anchors.Pages))
             site.calls, site.pages = [], pages
@@ -140,14 +140,9 @@ class DispatchTests(unittest.TestCase):
         _, origin = serve({"/login": f'<link rel="stylesheet" href="{dep}/base.css"><a href="/register">创建账号</a>',
                            "/register": "<h1>账号</h1>"})
         self.f.start(url=origin + "/login")
-        before = self.f.run_once("blocked")
-        self.assertEqual(before["pending_origins"], [dep])
-        self.assertFalse(before["cases"] or before["runs"][0]["results"] or assets.calls or self.f.calls)
-        self.assertEqual(before["runs"][0]["exploration_network"][0]["resource_type"], "stylesheet")
-        self.f.action("authorize_origins", browser_origins=[dep])
-        resumed = self.f.run_once("awaiting_signoff")
-        run, = resumed["runs"]
-        self.assertEqual(run["id"], before["runs"][0]["id"])
+        detail = self.f.run_once("awaiting_signoff")
+        self.assertNotIn("pending_origins", detail)
+        run, = detail["runs"]
         self.assertNotIn("exploration_network", run)
         self.assertEqual(run["report"]["passed"], 1)
         self.assertEqual(assets.calls, ["/base.css", "/base.css"])

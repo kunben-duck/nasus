@@ -98,15 +98,76 @@ async def _discover(page, step):
     return target
 
 
-async def click(control):
-    """Read the actual link on the same handle we click. Never copy the query or report its URL."""
-    destination = await control.evaluate(r"""element => {
-      const link = element.closest('a[href]');
+async def check_origin(control, origin):
+    """A wait may have resolved after navigation. Check the handle in its own document."""
+    if not await control.evaluate("""(el, expected) => el.isConnected && window === window.top &&
+        (expected === 'about:blank' ? location.href === expected : location.origin === expected)
+    """, str(origin)):
+        raise runner._Unavailable("控件已离开授权页面，未继续操作。")
+
+
+async def activation(control, *, writes, action="click"):
+    """Check the actual target before activation, including label and submitter overrides.
+
+    These checks apply to the Agent's own input. They do not inspect or intercept
+    network requests made by the page. Never return form values or target URLs.
+    """
+    result = await control.evaluate(r"""(element, {writes, action}) => {
+      const sensitive = """ + runner._SENSITIVE + r""";
+      const button = element.closest('button,input,textarea,select,label') ||
+        element.closest('[role=button]') || element;
+      const field = button.control || button;
+      if (!field.isConnected || sensitive(field)) return 'protected';
+      const baseTarget = document.querySelector('base[target]')?.getAttribute('target');
+      function allowed(raw, target) {
+        if (target && target.toLowerCase() !== '_self') return false;
+        try {
+          const url = new URL(raw, document.baseURI);
+          return url.origin === location.origin && !url.username && !url.password &&
+            (/^https?:$/.test(url.protocol) || (action === 'download' && url.protocol === 'blob:'));
+        } catch { return false; }
+      }
+      const link = element.closest('a[href],area[href]') || field.closest('a[href],area[href]');
+      if (link && (!allowed(link.getAttribute('href'), link.getAttribute('target') ?? baseTarget) ||
+          (link.hasAttribute('download') && action !== 'download'))) return 'destination';
+      const form = field.form;
+      const submit = el => el.matches('button,input') && ['submit', 'image'].includes(el.type);
+      // Enter in an input may activate the first associated submit button.
+      if (form && (submit(field) || action === 'enter')) {
+        const sender = submit(field) ? field : [...document.querySelectorAll('button,input')]
+          .find(el => el.form === form && submit(el));
+        const target = sender?.getAttribute('formtarget') ?? form.getAttribute('target') ?? baseTarget;
+        const url = sender?.getAttribute('formaction') ?? form.getAttribute('action');
+        if (!allowed(url || location.href, target)) return 'destination';
+        const method = sender?.getAttribute('formmethod') ?? form.getAttribute('method') ?? 'get';
+        if (!writes && method.toLowerCase() !== 'get') return 'write';
+      }
+      if (!writes) {
+        const labels = [field.getAttribute('aria-label'), field.innerText, field.title,
+          field.matches('input[type=submit],input[type=button]') ? field.value : ''];
+        const mutates = /删除|保存|提交|支付|发送|注销|清空|\b(?:delete|save|submit|pay|send|logout|remove)\b/i;
+        const reads = /^(?:查询|搜索|检索|查找|查看|预览|刷新|search|find|preview|refresh)$/i;
+        if (mutates.test(labels.join(' '))) return 'write';
+        if (!link && action !== 'download' && !field.matches('summary,[role=tab]') &&
+            !labels.some(label => reads.test(label?.trim())))
+          return 'write';
+      }
       if (!link) return null;
       const url = new URL(link.getAttribute('href'), document.baseURI);
-      if (url.origin !== location.origin || !url.hash || /^#!?\//.test(url.hash)) return null;
+      if (!url.hash || /^#!?\//.test(url.hash)) return null;
       return {path: url.pathname, hash: url.hash};
-    }""")
+    }""", dict(writes=writes, action=action))
+    if result == "protected":
+        raise runner._Unavailable("操作目标已失效或关联敏感字段，未激活控件。")
+    if result == "destination":
+        raise runner._Unavailable("控件指向授权页面以外的目标、其他窗口或计划外下载，未激活控件。")
+    if result == "write":
+        raise runner._Unavailable("无法确认该控件为只读操作，需要写入授权，未激活控件。")
+    return result
+
+
+async def click(control, *, writes=False):
+    destination = await activation(control, writes=writes)
     await control.click()
     return destination
 
@@ -297,7 +358,7 @@ async def _control(target):
     return control
 
 
-async def perform(page, origin: str, step: dict, target, *, explored_path="", dialogue=None):
+async def perform(page, origin: str, step: dict, target, *, explored_path="", dialogue=None, writes=False):
     """Apply exactly one bounded intent. Only objective assertion mismatches fail."""
     from playwright.async_api import Error
     action = step["action"]
@@ -307,7 +368,10 @@ async def perform(page, origin: str, step: dict, target, *, explored_path="", di
         elif action.startswith("expect_"):
             await _assertion(page, origin, step, target)
         else:
+            # Offline matching also supports a standalone, networkless document.
+            expected = "about:blank" if page.url == "about:blank" else origin
             control = await _control(target)
+            await check_origin(control, expected)
             if action == "click":
                 if explored_path and not await control.evaluate(r"""(el, [expected, name]) =>
                     el.matches('a[href]:not([download])') && el.href === expected &&
@@ -315,7 +379,7 @@ async def perform(page, origin: str, step: dict, target, *, explored_path="", di
                     (!el.target || el.target === '_self') && !el.closest('[data-nasus-mask]')
                 """, [origin + explored_path, step["selector"]]):
                     raise runner._Unavailable("入口链接已变化，未点击未核对的目标。")
-                destination = await click(control)
+                destination = await click(control, writes=writes)
                 if dialogue and step["selector"] == dialogue.agent_trigger:
                     dialogue.agent_button = control
                 return destination

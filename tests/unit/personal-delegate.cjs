@@ -58,21 +58,17 @@ test('changing the target drops write permission and requires a new build probe'
   assert.throws(() => requestFor('p1', design, updated), /构建检查路径/)
 })
 
-test('P23 additional services require explicit exact origins and never come from a previous template', () => {
-  const settings = fromDefaults({ url, browser_origins: ['https://old.example.org'] })
+test('P24 never submits retired origin grants from templates or old form state', () => {
+  const legacy = { browser_origins: ['https://old.example.org'], browserServices: 'https://old.example.org' }
+  const settings = fromDefaults({ url, ...legacy })
   const request = data => requestFor('p1', design, data)
-  assert(!('browser_origins' in request(settings)))
-  const configured = { ...settings, browserServices: '  https://API.example.org:443/\r\n\nhttps://api.example.org:8080 ' }
-  assert.deepEqual(request(configured).browser_origins, ['https://api.example.org', 'https://api.example.org:8080'])
-  assert(!request(configured).allow_writes)
-  assert(!('browser_origins' in request(changeAddress(configured, 'https://new.example.org'))))
-  assert(!('browser_origins' in request(withProjectSkills(configured, [{ id: 'ui-automation', enabled: false }]).data)))
-  for (const browserServices of [
-    'https://qa.example.org:443', 'https://api.example.org/new', 'https://*.example.org',
-    'https://account@test.example.org', 'ftp://files.example.org', 'https://api.example.org#/',
-    'https://api.example.org?lang=zh', 'https://api.example.org\nhttps://API.example.org/',
-    Array.from({ length: 17 }, (_, i) => 'https://api' + i + '.example.org').join('\n'),
-  ]) assert.throws(() => request({ ...settings, browserServices }))
+  const stale = { ...settings, ...legacy }
+  const simple = request(fromDefaults({ url }))
+  assert.deepEqual(request(stale), simple)
+  assert.deepEqual(request(withProjectSkills(stale, [{ id: 'ui-automation', enabled: false }]).data), simple)
+  assert(!request(stale).allow_writes)
+  assert(!('browser_origins' in request(changeAddress(stale, 'https://new.example.org'))))
+  assert.throws(() => request({ ...stale, url: 'https://account@test.example.org' }))
 })
 
 test('P23 retained browser evidence follows the original activity after successive origin grants', () => {
@@ -155,33 +151,52 @@ async function progressRenderer(t) {
   return cycle => render({ cycle, disabled: false })
 }
 
-test('P23 scope diagnostics distinguish optional resources, blocked phases and replay consent', async t => {
+test('P24 preserves P23 mixed network diagnostics and offers a normal retry with no new origin grants', async t => {
   const render = await componentRenderer(t, 'BrowserOrigins')
   const origin = 'https://api.example.org'
   const denied = { step: 1, origin, resource_type: 'fetch', method: 'POST', severity: 'blocked', phase: 'prepare', grantable: true }
+  const other = { ...denied, grantable: false, resource_type: 'other', method: 'GET', phase: 'open' }
   const image = { ...denied, origin: 'https://images.example.org', method: 'GET', resource_type: 'image', severity: 'warning', phase: 'open' }
   const cases = [{ case_id: 'a', number: 'TC-01' }, { case_id: 'b', number: 'TC-02' }]
   const cycle = {
     status: 'blocked', revision: 3, cases, allow_writes: true, origin: 'https://app.example.org',
-    runs: [{ id: 'run1', results: cases.map(item => ({ ...item, status: 'unverified', network: [denied, image] })) }],
+    runs: [{ id: 'run1', results: cases.map(item => ({ ...item, status: 'unverified', network: [denied, other, image] })) }],
     pending_origins: [origin], origin_confirm_repeat: true, can_authorize_origins: true,
     browser_origins: ['https://static.example.org'],
   }
   const html = render({ cycle })
-  assert.match(html, /允许写入和删除 · https:\/\/static.example.org/)
+  assert.match(html, /旧版额外服务授权记录 · https:\/\/static.example.org（仅供查阅）/)
   assert.match(html, /第 1 步 · 准备会话 · POST · 接口 · Fetch · TC-01、TC-02/)
-  assert.match(html, /已跳过非关键资源 · 1 项.*第 1 步 · 打开页面 · GET · 图片/s)
-  assert.match(html, /补充浏览器访问授权.*允许重跑受阻场景.*disabled=""[^>]*>授权所选来源并继续测试/s)
-  assert.equal(html.match(/type="checkbox"/g).length, 2)
-  assert.doesNotMatch(html, /checked=|<textarea|href=/)
-  const readOnly = render({ cycle: { ...cycle, origin_confirm_repeat: false, allow_writes: false } })
-  assert.match(readOnly, /仅限只读请求/)
-  assert.doesNotMatch(readOnly, /允许重跑|允许写入和删除/)
-  for (const change of [{ status: 'released' }, { stale_reason: '需求已变更' }, { can_authorize_origins: false }]) {
-    assert.doesNotMatch(render({ cycle: { ...cycle, ...change } }), /补充浏览器访问授权|<textarea/)
+  assert.match(html, /第 1 步 · 打开页面 · GET · 其他资源 · TC-01、TC-02/)
+  assert.match(html, /已跳过非关键资源 · https:\/\/images.example.org · 第 1 步 · 打开页面 · GET · 图片/)
+  assert.match(html, /旧版浏览器请求曾受阻.*无需补充服务授权.*重试当前构建.*重新执行全部已纳入用例.*可能重复写入/s)
+  assert.doesNotMatch(html, /不可追加授权|补充浏览器访问授权|<input|<textarea|href=/)
+  const readOnly = render({ cycle: { ...cycle, allow_writes: false } })
+  assert.match(readOnly, /重试当前构建/)
+  assert.doesNotMatch(readOnly, /可能重复写入/)
+  for (const change of [{ status: 'released' }, { stale_reason: '需求已变更' }, { signature: {} }]) {
+    assert.doesNotMatch(render({ cycle: { ...cycle, ...change } }), /重试当前构建|补充浏览器访问授权|<textarea/)
   }
-  const legacy = render({ cycle: { ...cycle, pending_origins: [], runs: [{ id: 'legacy', results: [] }] } })
-  assert.match(legacy, /旧版记录未保存.*<textarea.*允许重跑受阻场景/s)
+  const discovery = render({ cycle: { ...cycle, runs: [{ results: [], exploration_network: [other] }] } })
+  assert.match(discovery, /可在本周期继续测试准备.*GET · 其他资源/s)
+  assert.doesNotMatch(discovery, /重试当前构建|可能重复写入/)
+  const original = { ...cases[0], status: 'unverified', steps: [
+    { method: 'UI', actual: '页面请求超出授权的测试环境，已阻止访问。' },
+  ] }
+  const legacy = render({ cycle: { ...cycle, runs: [{ results: [original] }] } })
+  assert.match(legacy, /重试当前构建.*旧版未记录请求来源 · TC-01/s)
+  const fresh = { cases, runs: [...cycle.runs, { results: [] }] }
+  assert.equal(render({ cycle: fresh }), '')
+})
+
+test('P24 autonomous setup explains native page requests independently of the write grant', async t => {
+  global.document = { querySelector: () => ({ content: '' }) }
+  t.after(() => { delete global.document })
+  const render = await componentRenderer(t, 'AutoCycleSetup')
+  const html = render({ projectId: 'test' })
+  assert.match(html, /允许 Agent 在当前测试环境执行写入或删除操作/)
+  assert.match(html, /页面发起的请求由浏览器按原生规则处理.*即使 Agent 只读，页面也可能自动提交数据/s)
+  assert.doesNotMatch(html, /额外服务来源|仅允许 GET|仅限只读请求/)
 })
 
 test('P14 shows independent design batches and retries, retaining every batch and its original condition IDs', async t => {
@@ -493,11 +508,11 @@ test('P18 confirmation is scoped to a current cycle, disabled by default, and co
   assert.doesNotMatch(render(cycle), /补充写入授权/)
   const shown = { ...cycle, can_grant_writes: true }
   const panel = render(shown)
-  assert.match(panel, /补充写入授权.*需求 v4.*构建 qa-v6.*qa\.example\/chat.*合成测试消息.*同源范围内写入和删除数据/s)
+  assert.match(panel, /补充写入授权.*需求 v4.*构建 qa-v6.*qa\.example\/chat.*合成测试消息.*授权 Agent 在本需求及其回归中写入和删除数据/s)
   assert.match(panel, /disabled="">确认补充授权并继续/)
   const extended = render({ ...shown, browser_origins: ['https://api.example.org'] })
-  assert.match(extended, /写入和删除授权也将适用于额外服务来源 · https:\/\/api.example.org.*入口及以上额外来源写入和删除数据/s)
-  assert.doesNotMatch(extended, /此同源范围内/)
+  assert.match(extended, /页面发起的请求由浏览器按原生规则处理.*授权 Agent 在本需求及其回归中写入和删除数据/s)
+  assert.doesNotMatch(extended, /同源范围内|额外来源|api.example.org/)
   assert.doesNotMatch(render({ ...shown, stale_reason: '已变化' }), /确认补充授权并继续/)
   assert.doesNotMatch(render({ ...shown, signature: {} }), /确认补充授权并继续/)
   const waiting = render({ ...shown, write_grant_pending: true })
@@ -729,7 +744,7 @@ test('P19 preparation diagnostics stay separate from execution and preserve retr
   const running = render({ ...cycle, status: 'running', browser_authorized: true, prepare_sessions: true,
     delegation: { ...cycle.delegation, stage: 'execution' },
     preparation_report: { ...preparation_report, current: false, markdown: '只读授权' } })
-  assert.match(running, /同源写入已授权 · 独立会话准备已授权.*历史快照/s)
+  assert.match(running, /Agent 写入已授权 · 独立会话准备已授权.*历史快照/s)
   assert.doesNotMatch(running, /只读授权/)
 })
 
@@ -752,7 +767,7 @@ test('a preparation stop names the rejected expectations beside retry without su
   const html = render({ cycle, inspect() {} })
   const decision = html.slice(html.indexOf('<fieldset class="dgNeed"'))
   assert.match(decision, /AC-001、AC-002、AC-003 · 第 1 步预期未能在需求依据中定位。.*expected_evidence.*AC-001 已尝试 2 次.*查看 AC-001 策略节点输出/s)
-  assert.match(decision, /同源写入已授权 · 独立会话准备已授权.*对照验收原文.*已保留验收条件和已有回答.*按原授权自动执行.*从断点继续设计/s)
+  assert.match(decision, /Agent 写入已授权 · 独立会话准备已授权.*对照验收原文.*已保留验收条件和已有回答.*按原授权自动执行.*从断点继续设计/s)
   assert.doesNotMatch(html, /补充写入授权|补充独立会话准备授权|请先处理直接原因|<textarea|重新评估需求|授权重试/)
   assert.match(decision, /测试设计受限 · 用例预期未匹配验收原文/)
   assert.doesNotMatch(decision, /当前没有可独立执行的场景/)
@@ -771,7 +786,7 @@ test('legacy stops identify a direct cause before dependent rows and honor grant
   }
   const cycle = { status: 'blocked', cases: [], runs: [{ id: 'run' }], entry_path: '/chat', allow_writes: false, delegation }
   const decision = value => render(value).split('<fieldset class="dgNeed"').at(-1)
-  assert.match(decision(cycle), /AC-002 · 未授权写入。.*连带影响 AC-001.*同源写入未授权 · 独立会话准备未授权/s)
+  assert.match(decision(cycle), /AC-002 · 未授权写入。.*连带影响 AC-001.*Agent 写入未授权 · 独立会话准备未授权/s)
   assert.doesNotMatch(decision(cycle), /补充写入授权|AC-002 · AC-002/)
   assert.match(decision({ ...cycle, can_grant_writes: true }), /核对上方“补充写入授权”/)
   assert.doesNotMatch(decision({ ...cycle, can_grant_writes: true, write_grant_pending: true }), /核对上方/)
@@ -812,7 +827,7 @@ test('P20 stops identical retries but preserves the cause, model billing warning
   assert.deepEqual(designContinuation(resumed), { action: 'retry' })
   assert.match(render(resumed), /从断点继续设计/)
   const running = render({ ...resumed, status: 'running' })
-  assert.match(running, /本周期权限 · 浏览器已授权 · 同源写入已授权 · 独立会话准备已授权/)
+  assert.match(running, /本周期权限 · 浏览器已授权 · Agent 写入已授权 · 独立会话准备已授权/)
   assert.doesNotMatch(running, /从断点继续设计|确认补充授权|继续测试准备|授权重试/)
   assert.doesNotMatch(render(resumed), /已停止重复尝试|授权重试|重新评估需求/)
 })

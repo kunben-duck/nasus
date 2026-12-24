@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from apps.api.app.personal import (controller_actions, controller_plan, cycle_events, cycle_execution,
-                                   cycle_schedule, cycle_store, cycle_ui_runner)
+                                   cycle_schedule, cycle_store, cycle_ui_runner, delegate_store)
 from apps.api.app.personal.storage import Conflict
 from apps.api.personal_tests import test_delegate_p14 as flow
 from apps.api.personal_tests.test_p16_isolation import CHAT
@@ -132,29 +132,44 @@ class InstanceSchedule(unittest.TestCase):
         self.assertEqual(done["runs"][0]["report"]["passed"], 4)
         self.assertFalse(self.f.service._paused_instances)
 
-    def test_service_grant_keeps_verified_predecessor_without_replaying_its_write(self):
+    def test_legacy_service_block_can_retry_on_native_network_without_additional_grant(self):
         self.start(linked=True)
-        origin = "https://chat.test"
+        # Persist the old signed scope and a mixed P23 denial. Neither the
+        # stored grant nor the ungrantable event can revive interception.
+        with self.f.ws.transaction(write=True) as db:
+            legacy = cycle_store.get(db, self.f.pid, self.f.id)
+            legacy["browser_origins"] = ["https://old.example"]
+            legacy["_authorization"] = delegate_store.authorization(legacy)
+            run = legacy["runs"][-1]
+            run.pop("native_page_network", None)
+            run["browser_origins"] = list(legacy["browser_origins"])
+            cycle_store.save(db, legacy)
 
         def interrupted(*args, **kwargs):
             case = args[1]
-            if case["environment"]["mode"] != "continue" or case.get("_browser_origins") == [origin]:
+            if case["environment"]["mode"] != "continue":
                 return self.browser(*args, **kwargs)
             result = self.browser(*args, **kwargs)
             result["steps"][-1]["status"] = "unverified"
             return dict(result, status="unverified", summary="接口访问受阻", network_replay_safe=False,
-                        network=[dict(severity="blocked", grantable=True, phase="action", origin=origin,
-                                      method="POST", resource_type="fetch", step=len(result["steps"]))])
+                        network=[dict(severity="blocked", grantable=ok, phase="open", origin=origin,
+                                      method="GET", resource_type=kind, step=1) for origin, kind, ok in (
+                                          ("https://config.example", "fetch", True),
+                                          ("https://assets.example", "other", False))])
 
         with patch.object(cycle_ui_runner, "execute", side_effect=interrupted):
             blocked = self.f.run_once("blocked")
-            self.assertEqual(blocked["pending_origins"], [origin])
+            self.assertNotIn("pending_origins", blocked)
             self.assertNotIn("ephemeral-", str(blocked))
-            self.f.action("authorize_origins", browser_origins=[origin], confirm_repeat=True)
-            done = self.f.run_once("awaiting_signoff")
+        self.f.action("retry")
+        done = self.f.run_once("awaiting_signoff")
+        self.assertTrue(done["runs"][-1]["native_page_network"])
+        self.assertNotIn("browser_origins", done["runs"][-1])
+        self.assertIn("页面请求由浏览器原生处理", done["runs"][-1]["report"]["markdown"])
+        self.assertIn("受阻，不可扩展授权", done["runs"][0]["report"]["markdown"])
         self.assertEqual(done["runs"][-1]["report"]["passed"], 4)
-        self.assertEqual(len(done["runs"][-1]["retained_case_ids"]), 3)
-        self.assertEqual(self.visits.count(("AC-004", "fresh")), 1)
+        self.assertEqual(done["runs"][0]["report"], blocked["runs"][0]["report"])
+        self.assertEqual(self.visits.count(("AC-004", "fresh")), 2)
         self.assertEqual(self.visits.count(("AC-004", "continue")), 2)
         self.assertNotIn("ephemeral-", str(done))
         self.assertFalse(self.f.service._paused_instances)

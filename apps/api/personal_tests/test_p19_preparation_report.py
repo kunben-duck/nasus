@@ -110,7 +110,7 @@ class PreparationReport(unittest.TestCase):
         self.assertEqual((report["direct"], report["dependent"]), (2, 3))
         self.assertIn("补充独立会话准备授权", report["next_step"])
         text = report["markdown"]
-        self.assertIn("同源写入已授权 · 独立会话准备未授权", text)
+        self.assertIn("Agent 写入已授权 · 独立会话准备未授权", text)
         self.assertIn("AC-003、AC-004、AC-005", text)
         self.assertNotIn("hidden-payload", text)
         self.assertNotIn("<script>", text)

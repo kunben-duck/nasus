@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from apps.api.app.personal import cycle_files, cycle_intent, cycle_login_ui, cycle_ui_runner as runner
+from apps.api.app.personal import cycle_login, cycle_files, cycle_intent, cycle_login_ui, cycle_ui_runner as runner
 
 
 class SyntheticFiles(unittest.TestCase):
@@ -210,8 +210,8 @@ class Browser(unittest.TestCase):
             async with async_playwright() as pw:
                 browser = await runner._launch(pw)
                 try:
-                    page = await browser.new_page(service_workers="block", accept_downloads=False)
-                    await page.context.route("**/*", lambda route: route.abort())
+                    page = await browser.new_page(accept_downloads=False)
+                    await page.context.route("**/*", cycle_login._parked)
                     rows = [dict(action="在“附件”上传文件“预算.v2.xlsx”", expected="页面显示“上传完成”"),
                             dict(action="点击“导出”", expected="下载文件“result.csv”")]
                     content = dict(title="test", precondition="", steps=rows)

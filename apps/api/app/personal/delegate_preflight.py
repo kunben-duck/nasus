@@ -3,12 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import re
-from time import monotonic
 
-import httpx
-
-from . import (browser_environment, browser_scope, controller_plan, cycle_execution, cycle_login, cycle_login_ui,
-               cycle_runner, cycle_targets, cycle_ui_runner as runner)
+from . import (browser_environment, controller_plan, cycle_execution, cycle_login, cycle_login_ui,
+               cycle_targets, cycle_ui_runner as runner)
 from .storage import Conflict
 
 _ROLES = {"button", "link", "textbox", "combobox", "checkbox", "radio", "switch", "tab", "menuitem",
@@ -57,85 +54,39 @@ def _match(labels, rules):
 
 
 async def _scan(page, scope, entry, rules):
-    """Restrict even automatic document navigations to the one approved entry."""
-    opened = False
-    document = httpx.URL(entry.split("#")[0])
-
-    async def guard(route):
-        nonlocal opened
-        req = route.request
-        if req.resource_type == "document":
-            if opened or httpx.URL(req.url) != document or req.frame != page.main_frame:
-                scope.problem = "探索期间入口发生变更。"
-                await route.abort()
-                return
-            opened = True
-        await route.fallback()
-
-    scope.observe_reads = cycle_login_ui._Traffic.observe_reads
-    await page.context.route("**/*", guard)
-    try:
-        await page.goto(entry, wait_until="domcontentloaded", timeout=runner.ACTION_SECONDS * 1000)
-        await scope.check_page(page)
-        controls = page.locator(cycle_targets._CONTROLS + ",input[type=file]").filter(visible=True)
-        previous = []
-        stable = 0
-        for _ in range(16):
+    """Read only controls from the exact entry, leaving its network to Chromium."""
+    await page.goto(entry, wait_until="domcontentloaded", timeout=runner.ACTION_SECONDS * 1000)
+    await scope.check_page(page)
+    controls = page.locator(cycle_targets._CONTROLS + ",input[type=file]").filter(visible=True)
+    previous = []
+    stable = 0
+    for _ in range(16):
+        scope.check()
+        if page.url != entry:
+            return []
+        labels = await controls.evaluate_all(_LABELS)
+        current = _match(labels, rules)
+        stable = stable + 1 if current and current == previous and not scope.pending else 0
+        if stable >= 3:
+            await scope.check_page(page)
             scope.check()
-            if page.url != entry:
-                return []
-            labels = await controls.evaluate_all(_LABELS)
-            current = _match(labels, rules)
-            stable = stable + 1 if current and current == previous and not scope.pending else 0
-            if stable >= 3:
-                await scope.check_page(page)
-                scope.check()
-                return current if page.url == entry and not scope.pending else []
-            previous = current
-            await asyncio.sleep(.12)
-        await scope.check_page(page)
-        return []
-    finally:
-        scope.closing = True
-        await page.context.unroute("**/*", guard)
+            return current if page.url == entry and not scope.pending else []
+        previous = current
+        await asyncio.sleep(.12)
+    await scope.check_page(page)
+    return []
 
 
 async def _anonymous(cycle, stopping, path, rules):
     async with runner.isolated_page(cycle["origin"], False, stopping, path) as (page, scope):
-        scope.origins = frozenset(browser_scope.authorized(cycle))
         async with asyncio.timeout(runner.ACTION_SECONDS + 4):
             return await _scan(page, scope, cycle["origin"] + cycle["entry_path"], rules)
 
 
 async def _confirmed(page, cycle, stopping, rules):
-    """Run on the login owner's loop, under its per-window lock and permanent deny route."""
-    from playwright.async_api import Error
-    url = httpx.URL(cycle["origin"])
-    await asyncio.to_thread(cycle_runner._resolve, url.raw_host.decode("ascii"),
-                            url.port or (443 if url.scheme == "https" else 80),
-                            monotonic() + runner.ACTION_SECONDS)
-    scope = cycle_login_ui._Traffic(page, cycle["origin"], False, stopping)
-    scope.origins = frozenset(browser_scope.authorized(cycle))
-    context, handler = page.context, scope.handle
-    await context.route("**/*", handler)
-    context.on("page", scope.popup)
-    page.on("websocket", scope.socket)
-    try:
+    async with cycle_login_ui.active_tab(page, cycle["origin"], False, stopping) as scope:
         async with asyncio.timeout(runner.ACTION_SECONDS + 4):
             return await _scan(page, scope, cycle["origin"] + cycle["entry_path"], rules)
-    finally:
-        scope.closing = True
-        await scope.transports.aclose()
-        context.remove_listener("page", scope.popup)
-        page.remove_listener("websocket", scope.socket)
-        try:
-            await page.goto("about:blank", timeout=5000)
-            await context.unroute("**/*", handler)
-            if scope.expired or page.url != "about:blank" or len(context.pages) != 1:
-                raise cycle_login.LoginRequired()
-            await page.set_content(cycle_login._IDLE, timeout=3000)
-        except Error:
-            raise cycle_login.LoginRequired() from None
 
 
 def inspect(service, cycle, rules, node) -> list[dict]:

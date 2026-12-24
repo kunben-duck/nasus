@@ -403,7 +403,7 @@ def _candidate(cycle, scene, brief, drafts, derive, plans):
         if not content:
             if not writes and scene["access"] == "write":
                 return _blocked(scene, "write_denied", "当前周期未授权这项写入操作。",
-                                "如有补充授权入口，可确认本周期同源写入后继续。其他情况请重新发起测试。")
+                                "如有补充授权入口，可确认本周期 Agent 写入后继续。其他情况请重新发起测试。")
             if gap := delegate_strategy._rule_gap(source, allow_writes=writes):
                 return _blocked(scene, gap["code"], gap["reason"], gap["suggestion"])
             raise ValueError
@@ -420,7 +420,7 @@ def _candidate(cycle, scene, brief, drafts, derive, plans):
         scene["access"] = access
         if access == "write" and not writes:
             return _blocked(scene, "write_denied", "当前周期未授权这项写入操作。",
-                            "如有补充授权入口，可确认本周期同源写入后继续。其他情况请重新发起测试。")
+                            "如有补充授权入口，可确认本周期 Agent 写入后继续。其他情况请重新发起测试。")
         prior_reads = cycle.get("_granted_read_runs", [])
         if access == "write" and (cycle.get("cases") or any(
                 run.get("case_ids") or run.get("results") or run.get("activities")

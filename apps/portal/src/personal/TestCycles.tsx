@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState } from 'react'
+import { lazy, Suspense, useEffect, useEffectEvent, useState } from 'react'
 import { downloadReport } from './api'
 import { useCycle, useReading } from './useCycle'
 import { CycleSetup, SupplementSetup } from './CycleSetup'
@@ -10,19 +10,19 @@ import { DelegateSetup, type DelegateProps } from './DelegateSetup'
 import { DelegateProgress, DelegateSupplement } from './DelegateProgress'
 import { MasterPlan } from './MasterPlan'
 import { CycleLogin } from './LoginPanel'
-import { BrowserOrigins, NetworkEvidence, OriginSummary } from './BrowserOrigins'
+import { BrowserOrigins, LegacyOrigins, NetworkEvidence, PageNetworkNotice } from './BrowserOrigins'
 import { hasCoverageGap, position, preparationStatus, stages } from './delegation'
 import type { BrowserTarget } from './browserTracks'
 import {
   cycleLabels, cyclePath, issueLabels, resultLabels, runLabels, supportsBrowser, browserLabels, uiStepText, reportCoverage,
-  evidenceRun, type Action, type Cycle,
+  evidenceRun, historyStatus, type Action, type Cycle,
   type CycleStatus, type CycleSummary, type Issue, type Report, type Run,
 } from './cycles'
 import './cycles.css'
 
 const MarkdownRenderer = lazy(() => import('../shared/ui/MarkdownRenderer'))
 type Props = DelegateProps & {
-  projectId?: string; project: string; onAsk: (text: string) => void
+  projectId?: string; project: string; onAsk: (text: string) => void; syncHistory: () => void
   route: string; navigate: (route: string) => void; enabled: boolean
 }
 type Command = Omit<Action, 'revision'>
@@ -52,7 +52,7 @@ export function Cycles(props: Props) {
   </section>
 }
 
-function ProjectCycles({ projectId, project, onAsk, route, navigate, enabled, ...delegation }: Props & { projectId: string }) {
+function ProjectCycles({ projectId, project, onAsk, route, navigate, enabled, syncHistory, ...delegation }: Props & { projectId: string }) {
   const [creating, create] = useState<'manual' | 'auto'>()
   const [mode, designId] = route.split('/')
   if (mode === 'start-batch' && enabled) return <DelegateSetup {...delegation} project={project} projectId={projectId}
@@ -66,7 +66,7 @@ function ProjectCycles({ projectId, project, onAsk, route, navigate, enabled, ..
   if (creating) return <div className="cySetup"><CycleSetup projectId={projectId}
     onDone={navigate} onCancel={() => create(undefined)} /></div>
   if (route && !['start', 'start-batch'].includes(mode)) return <CyclePage id={mode} projectId={projectId}
-    onAsk={onAsk} tab={designId === 'report' ? 'report' : 'results'} navigate={navigate}
+    syncHistory={syncHistory} onAsk={onAsk} tab={designId === 'report' ? 'report' : 'results'} navigate={navigate}
     start={create} delegate={id => navigate('start/' + id)} enabled={enabled} />
   return <CycleList projectId={projectId} project={project} open={navigate} start={create} enabled={enabled} />
 }
@@ -119,13 +119,20 @@ function CycleList({ projectId, project, open, start, enabled }: {
   </>
 }
 
-function CyclePage({ id, projectId, onAsk, navigate, start, delegate, enabled, tab }: {
-  delegate: (id: string) => void; enabled: boolean
+function CyclePage({ id, projectId, onAsk, navigate, start, delegate, enabled, tab, syncHistory }: {
+  delegate: (id: string) => void; enabled: boolean; syncHistory: Props['syncHistory']
   id: string; projectId: string; onAsk: Props['onAsk']; navigate: Props['navigate']; tab: Tab
   start: (mode: 'manual' | 'auto') => void
 }) {
   const [supplement, edit] = useState(false)
   const { cycle, path, refresh, refreshing, writing, warning, error, disabled, send } = useCycle(id, projectId, enabled)
+  // The sidebar stops polling blocked tests. Wake it when a retry changes
+  // status, without remounting this view or refreshing on each progress frame.
+  const status = historyStatus(cycle, projectId, id)
+  const sync = useEffectEvent(syncHistory)
+  useEffect(() => {
+    if (status) sync()
+  }, [status])
   return <>
     <div className="cyLine">
       <button className="cyLink" disabled={writing} onClick={() => navigate('')}><i aria-hidden="true">arrow_back</i>返回周期列表</button>
@@ -194,7 +201,7 @@ function CycleDetails({ cycle, path, onAsk, start, supplement, initialTab, ...co
       <button className="cyLink" onClick={() => onAsk(reference(cycle, run))}>引用到对话</button>
     </header>
     <div className="cyOverview">
-      <BrowserOrigins cycle={cycle} {...controls} />
+      <BrowserOrigins cycle={cycle} />
       <DelegateProgress cycle={cycle} inspect={activityId => setTarget({ activityId })} {...controls} />
       <MasterPlan cycle={cycle} run={run} />
       {!preparing && <div className="cyLine">
@@ -247,9 +254,7 @@ function CycleDetails({ cycle, path, onAsk, start, supplement, initialTab, ...co
           {run.finished_at && ' 至 ' + time(run.finished_at)}</small>}
       </div>
       {!run && <p className="cyEmpty">已保存测试范围，等待执行器开始。</p>}
-      {run && run !== latest && !!cycle.browser_origins?.length && <p className="cyHint">
-        所选历史运行的额外服务来源 · {run.browser_origins?.join('、') || '未授权额外来源'}
-      </p>}
+      {run && run !== latest && <LegacyOrigins origins={run.browser_origins} />}
       {run && <RunSummary run={run} total={run.case_ids?.length ?? (run === latest ? cycle.cases.length : run.results.length)} />}
       {run && tab === 'results' && <Results key={run.id + focus} cycle={cycle} run={run} focus={focus} inspect={setTarget} />}
       {run && tab === 'report' && <ReportView key={run.id + (run.report?.id ?? '')} path={path}
@@ -293,8 +298,7 @@ export function RunControls({ cycle, send, disabled }: Controls & { cycle: Cycle
       </label>}
       {action === 'regress' && !!build.trim() && !validBuild && <p className="cyWarn">该构建已有运行记录，请使用新构建。</p>}
       <p>目标 {cycle.environment} · {cycle.origin}{cycle.entry_path} · {cycle.cases.length} 条用例。请先核对测试范围。</p>
-      <OriginSummary origins={cycle.browser_origins} writes={cycle.allow_writes} />
-      {action === 'retry' && cycle.can_authorize_origins && <p className="cyWarn">普通重试不会扩大服务授权。若需访问新服务，请先核对上方的补充授权。</p>}
+      {browser && <PageNetworkNotice />}
       {hasCoverageGap(cycle.delegation) && <p className="cyWarn">本次仅复测已纳入的用例。未覆盖的场景仍会阻止准出。</p>}
       {cycle.login_required && <p>本次将复用专用窗口的登录，登录失效时暂停并等待你重新登录。</p>}
       {browser && <p>本次将{cycle.login_required ? '使用专用浏览器' : '重新启动隔离浏览器'}，并在本机保存新的操作画面。</p>}
@@ -325,7 +329,7 @@ export function RunSummary({ run, total }: { run: Run; total: number }) {
         <span key={s} data-state={s}>{resultLabels[s]} <b>{report?.[s] ?? run.results.filter(r => r.status === s).length}</b></span>)}
     </div>
     {run.reason && <p className="cyHint">{run.reason}</p>}
-    {run.network_source_run && <p className="cyHint">补充授权后继续执行 · 保留 {run.retained_case_ids?.length ?? 0} 条原有结果</p>}
+    {run.network_source_run && <p className="cyHint">旧版补充授权后继续执行 · 保留 {run.retained_case_ids?.length ?? 0} 条原有结果</p>}
     {run.error && <p className="cyWarn">{run.error}</p>}
   </>
 }
@@ -379,8 +383,8 @@ function Plan({ cycle }: { cycle: Cycle }) {
       {cycle.delegation && <p>全程测试 · 本次需求 v{cycle.delegation.design_revision} · nasus 自动纳入 {cycle.delegation.generated} 条 · 复用 {cycle.delegation.reused} 条</p>}
       {cycle.auto_ui && supportsBrowser(cycle) && <p>浏览器步骤 · {cycle.model_planning ? '允许分析模型辅助理解用例' : '仅在本地解析用例'} · 回归时沿用已生成步骤并重新识别页面元素</p>}
       {supportsBrowser(cycle) && <p>本机隔离浏览器 · 已授权操作与画面记录</p>}
-      <OriginSummary origins={cycle.browser_origins} writes={cycle.allow_writes} />
-      <p>{cycle.allow_writes ? '已授权计划中的写入步骤' : '仅允许只读请求'} · {cycle.parallel_review ? '已授权并行评审' : '未启用并行评审'}</p>
+      {supportsBrowser(cycle) && <PageNetworkNotice />}
+      <p>{cycle.allow_writes ? '已授权计划中的写入步骤' : 'Agent 仅执行只读操作'} · {cycle.parallel_review ? '已授权并行评审' : '未启用并行评审'}</p>
     </div>
     {cycle.cases.map(item => <details className="cyFold" key={item.case_id}>
       <summary>{item.number} {item.content.title} <small>

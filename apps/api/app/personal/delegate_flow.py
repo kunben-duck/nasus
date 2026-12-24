@@ -748,7 +748,7 @@ def _compile(service, cycle, d, work, brief):
             if any(s["action"] == "upload" for s in plan["steps"]):
                 node.output("执行时生成合成测试文件，仅使用需求中的文件名，不读取本机文件。")
         if d.get("deferred_criteria") and not plan.get("environment"):
-            node.output("独立场景 · " + ("已复核同源写入授权，串行执行" if access else "仅允许只读请求"))
+            node.output("独立场景 · " + ("已复核 Agent 写入授权，串行执行" if access else "Agent 仅执行只读操作"))
     work["plans"].append(plan)
     label = "浏览器" if plan["auto_ui"] else "接口"
     work.setdefault("compiled", []).append(node.done(f"{label} · {len(plan['steps'])} 步 · " + row["point"]))
@@ -969,8 +969,6 @@ def advance(service, snapshot):
             current["stale_reason"] = store.stale(db, current)
             if isinstance(exc, checks.RequiresNewCycle):
                 current["delegation"]["requires_new_cycle"] = True
-            if isinstance(exc, delegate_explore.BlockedServices):
-                current["runs"][-1]["exploration_network"] = exc.network
             state.block(db, current, current["stale_reason"] or message, unknown=unknown,
                         questions=[message] if isinstance(exc, checks.RequiresNewCycle) else [])
         return None

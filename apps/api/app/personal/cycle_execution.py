@@ -4,7 +4,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 
-from . import (browser_scope, case_output, controller_actions, controller_loop, controller_plan, cycle_events, cycle_frames, cycle_quality, cycle_schedule,
+from . import (case_output, controller_actions, controller_loop, controller_plan, cycle_events, cycle_frames, cycle_quality, cycle_schedule,
                cycle_store as store, cycle_ui, delegate_runtime, node_output)
 from .storage import Conflict, new_id
 
@@ -178,10 +178,6 @@ def _record_result(db, cycle, node, result, status):
     run.setdefault("activities", {})[result["case_id"]] = node[0]
     if "_skills" in current:
         controller_plan.observe(current, result)
-    for item in result.get("network", []):
-        reason = "非关键资源已拦截，继续核验" if item["severity"] == "warning" else "访问受阻"
-        event(db, current, *node, "progress", f"第 {item['step']} 步 · {browser_scope.PHASES[item['phase']]} · "
-              f"{item['method']} {item['resource_type']} · {item['origin'] or '来源不可用'} · {reason}")
     event(db, current, *node, "execution.result", result["summary"])
     event(db, current, *node, "activity." + status, result["summary"])
     store.save(db, current, bump=False)
@@ -415,7 +411,5 @@ def execute(service, cycle, check_build):
             current["_paused_from"] = status
         else:
             current["status"] = status
-        if not error and instances is not None and browser_scope.options(current):
-            cycle_schedule.suspend(service, current, instances)
         store.record(current, summary + " · " + text, run_id=latest["id"])
         store.save(db, current)

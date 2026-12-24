@@ -1,8 +1,7 @@
-"""Service grants are versioned separately from design, case scope and write consent."""
+"""P23 receipts remain verifiable after the P24 switch to native browser networking."""
 import os
 import unittest
 
-import httpx
 from pydantic import ValidationError
 
 from apps.api.app.personal import (browser_scope, cycle_store, delegate_acceptance,
@@ -42,57 +41,24 @@ class ServiceGrants(unittest.TestCase):
             browser_scope.normalize([A, "HTTPS://API.test:443/"], MAIN)
         with self.assertRaises(ValidationError):
             cycle_store.Action(revision=1, action="authorize_origins", browser_origins=[A] * 17)
-        self.assertEqual(browser_scope.candidate(httpx.URL(A + "/private?q=hidden")), A)
-        self.assertEqual(browser_scope.candidate(httpx.URL("https://a@api.test/login")), "")
 
-    def test_partial_grants_old_receipts_and_retained_evidence(self):
+    def test_new_commands_do_not_accept_a_network_allowlist(self):
+        with self.assertRaises(ValidationError):
+            cycle_store.Action(revision=1, action="authorize_origins", browser_origins=[A])
+        with self.assertRaises(ValidationError):
+            cycle_store.Delegate(design_id="d", design_revision=1, url=MAIN, authorized=True,
+                                 browser_authorized=True, browser_origins=[A])
+
+    def test_legacy_retained_evidence_is_still_checked(self):
+        from copy import deepcopy
         cycle = sealed([blocked("one", A), blocked("two", A, B)])
-        self.assertEqual(browser_scope.options(cycle)["pending_origins"], [A, B])
-
-        def grant(*origins, **options):
-            cmd = cycle_store.Action(revision=1, action="authorize_origins", browser_origins=list(origins),
-                                     confirm_repeat=True, **options)
-            browser_scope.grant(None, cycle, cmd)
-
-        for invalid in ((), (B,), ("https://new.test",), (A, A)):
-            with self.subTest(invalid=invalid), self.assertRaises(Conflict):
-                grant(*invalid)
-        with self.assertRaises(Conflict):
-            grant(A, note="change target")
-        grant(A)
-        first = cycle["runs"][-1]
-        self.assertEqual(first["retained_case_ids"], ["two"])
-        self.assertTrue(browser_scope.matches_evidence(cycle, first))
-        self.assertFalse(browser_scope.options(cycle))
-        first.update(finished_at="12:01", report={"id": "r2"})
-        first["results"].append(dict(case_id="one", status="passed", steps=[]))
-        cycle["status"] = "blocked"
-        self.assertEqual(browser_scope.options(cycle)["pending_origins"], [B])
-        grant(B)
-        last = cycle["runs"][-1]
-        self.assertEqual(last["retained_case_ids"], ["one"])
-        self.assertEqual(browser_scope.authorized(cycle), [A, B])
-        self.assertTrue(browser_scope.matches_evidence(cycle, last))
-        last["results"][0]["steps"].append({"edited": True})
-        self.assertFalse(browser_scope.matches_evidence(cycle, last))
-        self.assertFalse(first["results"][-1]["steps"])
-        cycle["browser_origins"].append("https://unknown.test")
-        with self.assertRaises(Conflict):
-            browser_scope.authorized(cycle)
-
-    def test_legacy_scope_error_requires_explicit_consent_without_replanning(self):
-        row = blocked("old")
-        row.pop("network")
-        row["steps"][0]["actual"] = "页面请求超出授权的测试环境，已阻止访问。"
-        cycle = sealed([row])
-        self.assertEqual(browser_scope.options(cycle), dict(can_authorize_origins=True, pending_origins=[],
-                                                             origin_confirm_repeat=True))
-        command = cycle_store.Action(revision=1, action="authorize_origins", browser_origins=[A])
-        with self.assertRaises(Conflict):
-            browser_scope.grant(None, cycle, command)
-        browser_scope.grant(None, cycle, command.model_copy(update={"confirm_repeat": True}))
-        self.assertEqual(cycle["status"], "queued")
-        self.assertEqual(cycle["runs"][-1]["results"], [])
+        old = cycle["runs"][-1]
+        run = dict(kind="retry", network_source_run=old["id"], build=old["build"], case_ids=old["case_ids"],
+                   results=[deepcopy(old["results"][1])], retained_case_ids=["two"], browser_origins=[A])
+        cycle["runs"].append(run)
+        self.assertTrue(browser_scope.matches_evidence(cycle, run))
+        run["results"][0]["steps"].append({"edited": True})
+        self.assertFalse(browser_scope.matches_evidence(cycle, run))
 
     def test_downstream_recovery_excludes_unrelated_cases(self):
         rows = [blocked("a", A), dict(case_id="b", status="unverified", steps=[], summary="前置场景 AC-001 未验证"),
@@ -108,22 +74,18 @@ class ServiceGrants(unittest.TestCase):
         grant = test_p18_grant.GrantFlow()
         self.addCleanup(grant.doCleanups)
         grant.setUp()
-        grant.plan.start(browser_origins=[A])
+        grant.plan.start()
         f = grant.f
+        with f.ws.transaction(write=True) as db:
+            old = cycle_store.get(db, f.pid, f.id)
+            old["browser_origins"] = [A]
+            old["_authorization"] = delegate_store.authorization(old)
+            cycle_store.save(db, old)
+            old["browser_origins"] = [B]
+            self.assertTrue(cycle_store.stale(db, old))
         before = f.read()
         self.assertEqual(before["browser_origins"], [A])
-        with f.ws.transaction() as db:
-            self.assertNotIn("browser_origins", delegate_store.defaults(db, f.pid))
-            edited = cycle_store.get(db, f.pid, f.id)
-            edited["browser_origins"] = [B]
-            self.assertTrue(cycle_store.stale(db, edited))
-        with self.assertRaises(Conflict):
-            grant.authorize(before)
-        with self.assertRaises(Conflict):
-            grant.authorize(before, browser_origins=[B])
-        with self.assertRaises(Conflict):
-            f.action("pause", browser_origins=[B])
-        grant.authorize(before, browser_origins=[A])
+        grant.authorize(before)
         self.assertTrue(f.read()["allow_writes"])
 
 
@@ -152,7 +114,7 @@ class ReadOnlyDialogue(unittest.TestCase):
         self.assertTrue(sessions["allow_writes"])
         self.assertFalse(sessions["prepare_sessions"] or sessions["cases"] or f.calls)
         self.assertEqual([s["code"] for s in sessions["delegation"]["scenarios"]], ["shared_target"] * 2)
-        self.assertIn("同源写入已授权", sessions["preparation_report"]["markdown"])
+        self.assertIn("Agent 写入已授权", sessions["preparation_report"]["markdown"])
 
     @unittest.skipUnless(os.environ.get("NASUS_PERSONAL_CHROMIUM"), "Requires local Chromium.")
     def test_legacy_three_item_read_only_report_to_multi_origin_execution(self):
@@ -160,7 +122,7 @@ class ReadOnlyDialogue(unittest.TestCase):
         site = test_p23_exweb.MultiOriginExWeb()
         self.addCleanup(site.doCleanups)
         site.setUp()
-        f.start(url=site.url, browser_origins=[site.api.origin])
+        f.start(url=site.url)
         with f.ws.transaction(write=True) as db:
             old = cycle_store.get(db, f.pid, f.id)
             rules = [original.FIRST, original.SECOND, "根据首次提问的内容自动生成会话标题"]
@@ -176,7 +138,7 @@ class ReadOnlyDialogue(unittest.TestCase):
         stopped = f.read()
         self.assertTrue(stopped["preparation_report"]["current"])
         self.assertEqual(stopped["preparation_report"]["direct"], 3)
-        self.grant.authorize(stopped, browser_origins=[site.api.origin])
+        self.grant.authorize(stopped)
         result = f.run_once("awaiting_signoff")
         self.assertFalse(result["preparation_report"]["current"])
         self.assertEqual(stopped["preparation_report"]["markdown"], result["preparation_report"]["markdown"])

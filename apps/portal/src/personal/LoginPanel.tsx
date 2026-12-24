@@ -3,6 +3,7 @@ import { api, errorText } from './api'
 import { cyclePath, type Action, type Cycle } from './cycles'
 import { loginEntry, loginStatus, repeatsWrites, type LoginChoice, type LoginWindow } from './cycleLogin'
 import { BrowserEnvironment } from './BrowserEnvironment'
+import { PageNetworkNotice } from './BrowserOrigins'
 import { browserStage } from './browserOptions'
 
 type Selection = {
@@ -166,6 +167,7 @@ export function CycleLogin({ cycle, send, disabled }: {
   return <fieldset id="cycle-reauth" className="cyConfirm cyReauth" disabled={disabled}>
     <legend>等待登录</legend>
     <p>{cycle.login_message || '请登录被测系统并重新授权。'}</p>
+    {cycle.browser_authorized && <PageNetworkNotice />}
     {cycle.login_resume === 'waiting_fix' && <p>重新授权后将恢复构建检查，检测到新构建时自动回归。</p>}
     <LoginArea projectId={projectId} url={url} onChange={onChange} />
     {writes && <label className="cyCheck"><input type="checkbox" checked={repeat} disabled={!id}

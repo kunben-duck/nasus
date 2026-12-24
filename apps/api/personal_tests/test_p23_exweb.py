@@ -1,4 +1,4 @@
-"""End-to-end multi-origin Ex-Web cycles using local HTTP servers and a real Chromium."""
+"""Run the original Ex-Web task with Chromium's own multi-origin network stack."""
 from http.server import ThreadingHTTPServer
 import os
 from threading import Thread
@@ -6,8 +6,9 @@ from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
 
-from apps.api.app.personal import agent_service, agent_store, cycle_events, cycle_login, cycle_store
-from apps.api.app.personal.storage import Conflict, new_id
+from apps.api.app.personal import (agent_service, agent_store, browser_runtime, cycle_events,
+                                   cycle_login, cycle_store)
+from apps.api.app.personal.storage import new_id
 from apps.api.personal_tests import test_delegate_flow, test_p19_dialogue as original
 
 PATH = "/eureka/aiassistant/#/home"
@@ -17,44 +18,58 @@ KNOWLEDGE = [("true", "太阳系中最大的行星是哪一颗？请只回答中
 
 
 class ExWeb(original.ChatPage):
-    """Split the two original flows across a UI, two APIs and optional assets."""
+    """Four local origins for the UI, bootstrap configuration, sessions and answers."""
     def end_headers(self):
-        self.send_header("Access-Control-Allow-Origin", self.server.ui.origin)
+        if self.path != "/optional":
+            self.send_header("Access-Control-Allow-Origin", self.server.ui.origin)
         super().end_headers()
 
     def do_GET(self):
         self.server.calls.append(("GET", self.path))
         if self.path == "/welcome":
             return self.reply('<!doctype html><link rel=icon href="data:,">Ready')
-        if self.path.startswith("/intranet-only.js"):
-            self.send_response(200)
-            self.send_header("Content-Type", "application/javascript")
+        if self.path.startswith("/intranet-only?"):
+            self.send_response(302)
+            self.send_header("Location", "/config")
             self.end_headers()
-            self.wfile.write(b"window.ready = true;")
             return
+        if self.path in {"/config", "/theme", "/optional"}:
+            return self.reply("ok")
         if self.path != PATH.split("#")[0]:
             return self.send_error(404)
         super().do_GET()
 
+    def do_OPTIONS(self):
+        self.server.calls.append(("OPTIONS", self.path))
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Methods", "POST")
+        self.send_header("Access-Control-Allow-Headers", "X-Chat-Mode")
+        self.end_headers()
+
     def do_POST(self):
         self.server.calls.append(("POST", self.path))
+        if self.path.startswith("/ask/") and self.headers.get("X-Chat-Mode") != "qa":
+            return self.send_error(400)
         super().do_POST()
 
     def reply(self, text):
         if self.path == PATH.split("#")[0]:
             ui = self.server.ui
-            extra = ""
-            if ui.boot:
-                extra += f'<script src="{ui.boot}/intranet-only.js?trace=private-value"></script>'
-            if ui.assets:
-                extra += f"""<img src="{ui.assets}/intranet-only.png?trace=private-value">
-                    <style>@font-face {{font-family:qa;src:url("{ui.assets}/qa.woff2")}}</style>
-                    <span style="font-family:qa">QA</span>"""
+            # Chromium classifies the preload as 'other'. The app needs the redirected
+            # configuration and handles the expected CORS failure of an optional service.
+            extra = f"""<link rel="preload" as="fetch" crossorigin href="{ui.answers}/theme">
+              <script>
+                const boot = Promise.all([
+                  fetch("{ui.assets}/intranet-only?trace=private-value").then(r=>r.text()),
+                  fetch("{ui.assets}/optional").then(()=>"unexpected", ()=>"denied")
+                ]);
+              </script>"""
             text = text.replace("<main ", extra + "<main ")
+            text = text.replace("create.onclick=async()=>{", """create.onclick=async()=>{
+              if (location.hash!=="#/home" || (await boot).join()!=="ok,denied") return;""")
             text = text.replace('fetch("/new"', f'fetch("{ui.create}/new"')
-            endpoint = f'(choice.getAttribute("aria-pressed")==="true"?"{ui.agent}":"{ui.chat}")'
-            text = text.replace('fetch("/ask/"', 'fetch(' + endpoint + '+"/ask/"')
-            text += '<script>if(location.hash!=="#/home") document.querySelector("main").remove()</script>'
+            text = text.replace('fetch("/ask/"', f'fetch("{ui.answers}/ask/"')
+            text = text.replace('body:query.value', 'headers:{"X-Chat-Mode":"qa"},body:query.value')
         super().reply(text)
 
 
@@ -69,8 +84,9 @@ class MultiOriginExWeb(unittest.TestCase):
         self.ui, self.api, self.answers, self.assets = [self.server() for _ in range(4)]
         for server in (self.ui, self.api, self.answers, self.assets):
             server.ui = self.ui
-        self.ui.boot = self.ui.assets = ""
-        self.ui.create = self.ui.chat = self.ui.agent = self.api.origin
+        self.ui.assets = self.assets.origin
+        self.ui.create = self.api.origin
+        self.ui.answers = self.answers.origin
         self.url = self.ui.origin + PATH
 
     def server(self):
@@ -84,7 +100,7 @@ class MultiOriginExWeb(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return server
 
-    def start(self, *, login=False, origins=()):
+    def start(self, *, login=False):
         f = self.f
         identifier = ""
         if login:
@@ -106,9 +122,9 @@ class MultiOriginExWeb(unittest.TestCase):
             proposal = agent_store.detail(db, chat["id"])["messages"][1]["test_proposal"]
         link = dict(task_id=chat["id"], turn_id=chat["turn_id"])
         command = cycle_store.Delegate(**proposal, chat=link, url=self.url, login_id=identifier,
-                                       title="Ex-Web 普通对话与知识问答 · P23", environment=ENVIRONMENT,
+                                       title="Ex-Web 普通对话与知识问答 · P24", environment=ENVIRONMENT,
                                        authorized=True, browser_authorized=True, allow_writes=True,
-                                       prepare_sessions=True, browser_origins=list(origins))
+                                       prepare_sessions=True)
         f.id = f.service.dispatch(f.pid, command, new_id())["id"]
 
     def run_cycle(self, expected):
@@ -127,8 +143,10 @@ class MultiOriginExWeb(unittest.TestCase):
         self.assertEqual(detail["delegation"]["clarification_rounds"], 0)
         self.assertEqual(f.calls, ["review"])
         self.assertFalse(f.decision_calls)
-        self.assertEqual(sorted(filter(None, self.chats.values())), [ORDINARY, KNOWLEDGE])
-        run = detail["runs"][-1]
+        self.assertEqual(sorted(self.chats.values()), [ORDINARY, KNOWLEDGE])
+        run, = detail["runs"]
+        self.assertFalse(detail.get("browser_origins") or detail.get("can_authorize_origins"))
+        self.assertFalse(any(row.get("network") for row in run["results"]))
         report = run["report"]
         self.assertTrue(report["eligible"])
         self.assertEqual((report["passed"], report["failed"], report["unverified"]), (2, 0, 0))
@@ -153,103 +171,45 @@ class MultiOriginExWeb(unittest.TestCase):
         started = [e["label"] for e in events if e["kind"] == "activity.started"]
         for stage in ("需求质量与风险评估", "测试点设计与历史复用"):
             self.assertLessEqual(started.count(stage), 1)
-        self.assertEqual(sum(e["kind"] == "report.created" for e in events), len(detail["runs"]))
+        self.assertEqual(sum(e["kind"] == "report.created" for e in events), 1)
         for phase in ("入口加载", "会话准备", "业务操作"):
             self.assertTrue(any(phase in e["text"] for e in events if e["kind"] == "progress"))
         self.assertNotIn("private-value", str(events))
         self.assertNotIn("intranet-only", str(events))
         return detail
 
-    def resume(self, blocked, origin, *, repeat):
-        f = self.f
-        self.assertTrue(blocked["can_authorize_origins"])
-        self.assertEqual(blocked["pending_origins"], [origin])
-        self.assertEqual(blocked["origin_confirm_repeat"], repeat)
-        self.assertIn(origin, blocked["runs"][0]["report"]["markdown"])
-        with self.assertRaises(Conflict):
-            f.action("authorize_origins", browser_origins=[self.assets.origin], confirm_repeat=repeat)
-        if repeat:
-            with self.assertRaises(Conflict):
-                f.action("authorize_origins", browser_origins=[origin])
-        command = cycle_store.Action(revision=blocked["revision"], action="authorize_origins",
-                                     browser_origins=[origin], confirm_repeat=repeat)
-        request = (f.pid, command, new_id(), f.id)
-        f.service.dispatch(*request)
-        detail = self.complete()
-        self.assertEqual(detail["delegation"]["acceptance"], blocked["delegation"]["acceptance"])
-        self.assertEqual(detail["cases"], blocked["cases"])
-        first, second = detail["runs"]
-        self.assertEqual(first["report"], blocked["runs"][0]["report"])
-        self.assertEqual(second["network_source_run"], first["id"])
-        self.assertIn(first["id"], second["report"]["markdown"])
-        self.assertIn(origin, second["report"]["markdown"])
-        self.assertEqual(second["kind"], "retry")
-        self.assertIn(origin, detail["browser_origins"])
-        self.assertFalse(detail.get("pending_origins"))
-        self.assertEqual(f.service.dispatch(*request)["id"], f.id)
-        self.assertFalse(f.service.run_next())
-        self.assertEqual(f.read()["revision"], detail["revision"])
-        return second
+    def exercise(self, login):
+        launch = browser_runtime.launch
+        self.requests = []
 
-    def test_anonymous_preapproved_business_services_with_optional_resources(self):
-        self.ui.agent = self.ui.chat = self.answers.origin
-        self.ui.assets = self.assets.origin
-        self.start(origins=[self.api.origin, self.answers.origin])
-        detail = self.complete()
-        run, = detail["runs"]
+        def observe(request):
+            if request.url == self.answers.origin + "/theme":
+                self.requests.append(("preload", request.resource_type))
+            if request.url.startswith(self.assets.origin + "/intranet-only?"):
+                self.requests.append(("config", request.resource_type))
+
+        async def observed_launch(*args, **kwargs):
+            opened = await launch(*args, **kwargs)
+            opened.page.on("request", observe)
+            return opened
+
+        with patch.object(browser_runtime, "launch", observed_launch):
+            self.start(login=login)
+            detail = self.complete()
+        self.assertEqual(bool(detail.get("login_required")), login)
+        self.assertIn(("config", "fetch"), self.requests)
+        self.assertIn(("preload", "other"), self.requests)
+        self.assertIn(("GET", "/theme"), self.answers.calls)
+        self.assertIn(("GET", "/config"), self.assets.calls)
+        self.assertIn(("GET", "/optional"), self.assets.calls)
         self.assertEqual(self.api.calls, [("POST", "/new")] * 2)
-        self.assertEqual(len(self.answers.calls), 2)
-        self.assertFalse(self.assets.calls)
-        self.assertIn(self.assets.origin, run["report"]["markdown"])
-        self.assertIn("非关键资源告警", run["report"]["markdown"])
-        for result in run["results"]:
-            warnings = [row for row in result["network"] if row["severity"] == "warning"]
-            self.assertEqual({row["origin"] for row in warnings}, {self.assets.origin})
-            self.assertEqual({row["resource_type"] for row in warnings}, {"image", "font"})
+        for key in self.chats:
+            path = f"/ask/{key}/{self.chats[key][0][0]}"
+            self.assertIn(("OPTIONS", path), self.answers.calls)
+            self.assertEqual(self.answers.calls.count(("POST", path)), 1)
 
-    def test_confirmed_tab_detects_session_dependency_and_resumes_both_cases(self):
-        self.ui.assets = self.assets.origin
-        self.start(login=True)
-        blocked = self.run_cycle("blocked")
-        self.assertTrue(blocked["login_required"])
-        self.assertFalse(self.chats or self.api.calls or self.assets.calls)
-        run, = blocked["runs"]
-        self.assertEqual(run["report"]["unverified"], 2)
-        for result in run["results"]:
-            hit, = [row for row in result["network"] if row["severity"] == "blocked"]
-            self.assertEqual((hit["step"], hit["phase"], hit["method"], hit["resource_type"]),
-                             (1, "prepare", "POST", "fetch"))
-            self.assertEqual(hit["origin"], self.api.origin)
-            self.assertTrue(hit["grantable"])
-        self.resume(blocked, self.api.origin, repeat=True)
-        self.assertEqual(len(self.chats), 2)
-        self.assertFalse(self.assets.calls)
+    def test_anonymous_native_network(self):
+        self.exercise(login=False)
 
-    def test_confirmed_tab_only_replays_the_blocked_agent_case(self):
-        self.ui.agent = self.answers.origin
-        self.start(login=True, origins=[self.api.origin])
-        blocked = self.run_cycle("blocked")
-        self.assertEqual(sorted(filter(None, self.chats.values())), [ORDINARY])
-        self.assertFalse(self.answers.calls)
-        first, = blocked["runs"]
-        passed, = [r for r in first["results"] if r["status"] == "passed"]
-        failed, = [r for r in first["results"] if r["status"] == "unverified"]
-        hit, = failed["network"]
-        self.assertEqual((hit["step"], hit["phase"], hit["method"]), (5, "action", "POST"))
-        second = self.resume(blocked, self.answers.origin, repeat=True)
-        self.assertEqual(second["retained_case_ids"], [passed["case_id"]])
-        self.assertIn(passed, second["results"])
-        self.assertEqual(len(self.answers.calls), 1)
-        self.assertEqual(len(self.chats), 3)  # One empty session preceded the blocked send.
-
-    def test_early_dependency_before_any_write_needs_no_repeat_consent(self):
-        self.ui.boot = self.answers.origin
-        self.start(origins=[self.api.origin])
-        blocked = self.run_cycle("blocked")
-        self.assertFalse(self.chats or self.api.calls or self.answers.calls)
-        for result in blocked["runs"][0]["results"]:
-            hit, = result["network"]
-            self.assertEqual((hit["step"], hit["phase"], hit["resource_type"]), (1, "open", "script"))
-            self.assertTrue(result["network_replay_safe"])
-        self.resume(blocked, self.answers.origin, repeat=False)
-        self.assertEqual(len(self.chats), 2)
+    def test_confirmed_native_network(self):
+        self.exercise(login=True)

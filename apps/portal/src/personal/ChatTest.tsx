@@ -96,7 +96,7 @@ function LiveTest({ id, projectId, chat, busy, refresh }: Pick<Props, 'projectId
     {(error || warning) && <p role="alert" className="cyWarn">{error || warning}</p>}
     {cycle && !matching && <p role="alert" className="cyWarn">周期与本轮需求不符，请核对周期详情。</p>}
     {matching && <>
-      <BrowserOrigins cycle={cycle} {...controls} />
+      <BrowserOrigins cycle={cycle} />
       <DelegateProgress cycle={cycle} inspect={activityId => setTarget({ activityId })} {...controls} />
       <MasterPlan cycle={cycle} run={run} />
       {cycle.stale_reason && <p className="cyWarn">{cycle.stale_reason}</p>}

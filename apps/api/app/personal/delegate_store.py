@@ -92,7 +92,7 @@ def start(db, cycle, command):
                                   login_required=bool(command.login_id))
     store.queue(cycle, "initial", cycle["build"], "已授权 nasus 全程测试 · 需求 v" + str(command.design_revision))
     store.record(cycle, "仅纳入本需求复核通过的用例 · 隔离浏览器与同源接口 · " +
-                 ("允许写入" if command.allow_writes else "只读请求") + " · 最终由人工准出")
+                 ("允许 Agent 写入" if command.allow_writes else "Agent 仅做只读操作") + " · 最终由人工准出")
     if command.prepare_sessions:
         store.record(cycle, "已授权按需新建独立测试会话，并在需要已有会话时发送合成测试消息。")
 
@@ -213,7 +213,8 @@ def continue_design(cycle, command):
         # Older versions saved only this exact error, without usage or a retry strategy.
         legacy_cut = d["issue"] == "模型输出被截断，请检查模型和网关的输出限制。" and not d.get("response_unknown")
         d["issue"] = ""
-        cycle["runs"][-1].pop("exploration_network", None)
+        if cycle["runs"][-1].pop("exploration_network", None):
+            cycle["runs"][-1]["native_page_network"] = True
         note = "已确认重试，从未完成的设计节点继续"
         work = cycle["_work"]
         if work.get("design_stop"):
