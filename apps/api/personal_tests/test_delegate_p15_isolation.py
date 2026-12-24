@@ -86,6 +86,19 @@ class ScenarioDependencies(unittest.TestCase):
             "dependency_cycle", "dependency_cycle", "dependency_unknown", "dependency_blocked", "ready"])
         self.assertEqual(isolate(item, "AC-001", "AC-002", "AC-003"), [GET])
 
+    def test_dependency_notes_in_original_or_answers_are_not_blanket_exclusions(self):
+        note = "AC-002 依赖 AC-001，前置失败时不执行。"
+        item = cycle(GET, ANOTHER, UPLOAD, header=note)
+        self.assertEqual(isolate(item, "AC-003"), [GET, ANOTHER])
+        self.assertEqual(item["delegation"]["scenarios"][1]["depends_on"], ["AC-001"])
+        item = cycle(GET, ANOTHER, QUERY)
+        item["delegation"]["answers"] = ["仅在 AC-001 通过后才执行 AC-002。"]
+        self.assertEqual(isolate(item, "AC-001"), [QUERY])
+        self.assertEqual(item["delegation"]["scenarios"][1]["status"], "dependent")
+        for other in ("示例：" + note, "示例：\n" + note, "“" + note + "”", "AC-002 不依赖 AC-001。"):
+            scenes = delegate_dependencies.analyze(cycle(GET, ANOTHER, header=other + "\n验收条件："))
+            self.assertEqual([s["depends_on"] for s in scenes], [[], []])
+
     def test_ordered_read_keeps_full_basis_and_only_survives_with_its_prerequisite(self):
         sequence = "仅在AC-001 验证通过后，" + ANOTHER
         item = cycle(GET, sequence, UPLOAD)

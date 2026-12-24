@@ -192,8 +192,11 @@ def bind(cycle):
     parents = delegate_runtime.prerequisites(cycle)
     if parents:
         # An advisory model order cannot put a dependent before its prerequisite.
-        # Preserve the operator's serial order when login or writes are enabled.
-        if not serial(cycle):
+        # Login limits concurrency, not business order. Preserve the approved
+        # order only when something in the scope can actually mutate state.
+        read_only = not cycle["allow_writes"] or all(
+            not c["auto_ui"] and all(s["method"] == "GET" for s in c["steps"]) for c in cases)
+        if read_only:
             cases = delegate_runtime.order(cases, parents)
         strategy = "按场景前置关系核对本轮证据，依赖未通过时仅隔离相关场景"
     data["strategy"] = strategy

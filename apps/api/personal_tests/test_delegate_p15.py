@@ -2,7 +2,7 @@
 import unittest
 from unittest.mock import patch
 
-from apps.api.app.personal import (cycle_events, cycle_quality, delegate_checks, delegate_http,
+from apps.api.app.personal import (cycle_events, cycle_quality, cycle_store, delegate_checks, delegate_http,
                                     delegate_runtime, provider)
 from apps.api.app.personal.storage import Conflict
 from apps.api.personal_tests import test_delegate_p14 as fixture
@@ -34,6 +34,18 @@ class ScenarioFlow(unittest.TestCase):
     def events(self):
         with self.f.ws.transaction() as db:
             return cycle_events.events(db, self.f.id)
+
+    def test_upgrading_queued_cycle_without_strategy_or_scenario_fields(self):
+        self.start([READ, fixture.UPLOAD])
+        with self.f.ws.transaction(write=True) as db:
+            cycle = cycle_store.get(db, self.f.pid, self.f.id)
+            for field in ("strategies", "scenarios"):
+                cycle["delegation"].pop(field, None)
+            cycle_store.save(db, cycle)
+        detail = self.f.run_once("blocked")
+        self.assertEqual(detail["delegation"]["strategies"][0]["id"], "AC-002")
+        self.assertEqual(detail["delegation"]["scenarios"][0]["execution_status"], "passed")
+        self.assertFalse(detail["runs"][0]["report"]["eligible"])
 
     def test_ac005_diagnostic_is_corrected_without_resending_a_valid_sibling(self):
         def propose(user):
@@ -164,6 +176,27 @@ class ScenarioFlow(unittest.TestCase):
         detail["delegation"]["scenarios"] = []
         self.assertEqual(delegate_http.read_source(detail["delegation"], second), second)
         self.assertFalse(cycle_quality.make_report(detail, detail["runs"][0])["eligible"])
+
+    def test_serial_read_only_scope_orders_by_dependencies_even_when_child_was_drafted_first(self):
+        second = "AC-001 通过后，" + REGION
+        self.start([READ, second], allow_writes=True)
+        result = self.f.run_once("awaiting_signoff")
+        self.assertEqual([c["basis"] for c in result["cases"]], [second, READ])
+        self.assertEqual([c.args[1].path for c in self.f.visit.call_args_list], ["/delivery", "/region"])
+        self.assertTrue(result["runs"][0]["report"]["eligible"])
+
+    def test_dependency_note_outside_criteria_prevents_call_on_unverified_parent(self):
+        self.fixture.rules = [READ, REGION]
+        self.f.visit.return_value = ("unverified", "本轮未取得有效响应")
+        with self.f.ws.transaction(write=True) as db:
+            db.execute("UPDATE designs SET requirement=? WHERE id='req'",
+                       ("\n".join([READ, REGION, "AC-002 依赖 AC-001，前置失败时不执行。"]),))
+        self.f.start()
+        result = self.f.run_once("blocked")
+        self.f.visit.assert_called_once()
+        self.assertEqual(self.f.visit.call_args.args[1].path, "/delivery")
+        self.assertIn("AC-001", result["delegation"]["scenarios"][1]["execution_reason"])
+        self.assertFalse(result["issues"])
 
     def test_only_broken_generation_point_is_deferred_after_structured_retry(self):
         def broken(phase, user, data):

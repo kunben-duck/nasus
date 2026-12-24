@@ -69,11 +69,27 @@ def _ids(text):
     return [f"AC-{(m[1] or m[2]).lstrip('0').zfill(3)}" for m in _ID.finditer(text)]
 
 
-def _directed(scenes, requirement):
+def _declaration(line):
+    """Recognize only a whole, affirmative prerequisite statement outside the ACs."""
+    text = re.sub(r"^(?:[-*]+\s*|依赖(?:关系)?[：:]\s*)", "", line.strip()).rstrip("。.;；")
+    if m := re.fullmatch(r"(AC-\d{3,})\s*依赖(?:于)?\s*(AC-\d{3,})"
+                         r"(?:[，,]\s*前置(?:失败|未通过)时?不执行)?", text, re.I):
+        return m[1].upper(), m[2].upper()
+    if m := re.fullmatch(r"(?:仅在|只有|在)?\s*(AC-\d{3,})\s*(?:验证)?通过后[，,]?\s*"
+                         r"(?:才|才能|再)?执行\s*(AC-\d{3,})", text, re.I):
+        return m[2].upper(), m[1].upper()
+
+
+def _directed(scenes, d):
     # An explicit scene number is not an AC ordinal. Bind only unambiguous labels.
     names = defaultdict(list)
     labels = defaultdict(list)
-    for line in requirement.splitlines():
+    links = defaultdict(list)
+    for source in (d["requirement"], *d.get("answers", [])):
+        for line in delegate_coverage.evidence_text(source).splitlines():
+            if pair := _declaration(line):
+                links[pair[0]].append(pair[1])
+    for line in d["requirement"].splitlines():
         m = _HEADING.match(line)
         if m[1]:
             labels[line[m.end():].strip()].append(m[1])
@@ -84,7 +100,7 @@ def _directed(scenes, requirement):
     previous, linked = None, defaultdict(set)
     for identity, scene in scenes.items():
         text = _ENDPOINT.sub("", cycle_intent._QUOTE.sub("", _HEADING.sub("", scene["rule"], count=1)))
-        refs = _ids(text)
+        refs = [*_ids(text), *links[identity]]
         for name in _SCENE.findall(text):
             values = names.get(name.lstrip("0"), [])
             refs.append(values[0] if len(values) == 1 else "场景" + name[:8])
@@ -141,7 +157,7 @@ def analyze(cycle, pending=()):
         key = card["id"]
         scenes[key] = dict(id=key, rule=rule, depends_on=[], status="ready", code="ready",
                            reason="已核对场景依赖。", suggestion="")
-    linked = _directed(scenes, d["requirement"])
+    linked = _directed(scenes, d)
     for row in entries:
         card = row["card"]
         identity = card["id"]
@@ -196,6 +212,10 @@ def _scope(d, pending, scenes):
             plain = cycle_intent._QUOTE.sub("", line)
             if _GLOBAL.search(plain):
                 return "原文或补充说明存在跨场景的范围限制，不能按单项拆分。"
+            if (pair := _declaration(line)) and pair[0] in scenes:
+                # Already propagated through the graph. This note restricts the
+                # child, never the parent or the independently verified peers.
+                continue
             if (line in assigned or _HEADING.sub("", line, count=1) in assigned
                     or not _RESTRICT.search(plain)):
                 continue

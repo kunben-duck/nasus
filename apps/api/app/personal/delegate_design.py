@@ -238,7 +238,7 @@ def advance(service, cycle, d, work, brief):
         identity = item["id"]
         result = proposed[identity]
         verdict, reason = result["verdict"], result["reason"]
-        prior = next((s for s in d["strategies"] if s["id"] == identity), {})
+        prior = next((s for s in d.get("strategies", []) if s["id"] == identity), {})
         history = list(prior.get("history", []))
         attempt = prior.get("attempts", 0) + 1
         record = dict(id=identity, source=result["source"], reason=reason, activity_id=designer.ref[0],
