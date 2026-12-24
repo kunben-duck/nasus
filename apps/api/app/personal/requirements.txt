@@ -177,6 +177,7 @@ ormsgpack==1.13.1
     # via langgraph-checkpoint
 packaging==26.4
     # via
+    #   -r apps/api/app/personal/requirements.in
     #   deepagents
     #   langchain-core
     #   langsmith

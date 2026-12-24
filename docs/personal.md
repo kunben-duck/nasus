@@ -498,29 +498,24 @@ nasus 先在本机拆分用例，每条最多 48 个动作和断言，含自动�
 
 ## 从源码启动
 
-以下命令只用于开发者。仓库根目录安装 Node.js 22 或 24 和 Python 3.12。Python 环境独立于旧版的 `.venv`。应用无需加载旧版 `.env` 或运行 `dev:up`。
-
-macOS：
+安装 Node.js 22 或 24（含 npm）和 Python 3.12（含 venv、ensurepip，Windows 选择带 Tk 的版本）。首次运行和代码更新后都在仓库根目录执行同一条命令。更新前请先完全退出旧进程。
 
 ```sh
-npm ci --prefix apps/portal
-python3.12 -m venv .nasus/personal-venv
-.nasus/personal-venv/bin/python -m pip install -r apps/api/app/personal/requirements.txt
 npm run dev:personal
 ```
 
-Windows PowerShell（使用带 Tk 的 Python 3.12）：
+- 启动器在缺少默认环境时创建 `.nasus/personal-venv`。如需复用专用虚拟环境，可将 `NASUS_PERSONAL_PYTHON` 设为该环境解释器的绝对路径。若选用系统 Python 且缺包，启动器会使用项目内的独立环境，避免改动系统包。
+- 前端构建前，核对 `apps/portal/package-lock.json` 对应的本机依赖和构建工具。发现缺包或版本变化时运行 npm 安装并复检。构建继续沿用原有脚本。
+- 服务启动前，按 `apps/api/app/personal/requirements.txt` 和当前平台核对 Python 依赖版本，检查 Playwright 能否导入。需要补装时，缺少 pip 的环境会先调用 ensurepip。安装后重新检查，未通过会停止启动并提示原因。依赖齐全时仅做本机检查。
+- 直接运行 `python -m apps.api.app.personal` 也会检查 Python 依赖，需要先构建前端。桌面安装包保持离线运行，不使用源码启动时的自动安装流程。
 
-```powershell
-npm ci --prefix apps/portal
-py -3.12 -m venv .nasus/personal-venv
-.nasus\personal-venv\Scripts\python.exe -m pip install -r apps/api/app/personal/requirements.txt
-npm run dev:personal
-```
+**内网和离线环境**
+
+自动安装沿用本机 npm、pip 的镜像、代理和证书配置。内网可通过 npm 的 `registry` 与 pip 的 `index-url` 或 `PIP_INDEX_URL` 配置可用源。完全离线时，可设置 `PIP_NO_INDEX=1` 和 `PIP_FIND_LINKS` 指向与平台和 Python 版本匹配的 wheel 目录。前端可设置 `npm_config_offline=true` 使用已经准备好的 npm 缓存。若缺少安装包，请补齐镜像或离线缓存后重新执行启动命令。
 
 **浏览器执行依赖**
 
-从旧版升级时，在个人版 Python 环境内重新运行上方安装 `requirements.txt` 的命令。启动后可用[浏览器环境自检](#浏览器环境自检)确认驱动和浏览器。已安装可用浏览器时无需重复下载。浏览器测试不会自动下载软件。
+启动器会补齐 Playwright Python 组件，不会自动下载浏览器。启动后可用[浏览器环境自检](#浏览器环境自检)确认驱动和浏览器。已安装 Chrome、Edge 或 Chromium 时可以直接选择本机程序。
 
 没有可用浏览器时，用个人版对应的解释器安装 Chromium。
 
@@ -531,7 +526,7 @@ npm run dev:personal
 
 Windows 桌面包默认查找当前用户的 `%LOCALAPPDATA%\ms-playwright`，保留显式设置的 `PLAYWRIGHT_BROWSERS_PATH`。PowerShell 限制执行 npm.ps1 时，可用 `npm.cmd run dev:personal` 启动。升级后要先完全退出旧进程。
 
-如使用其他解释器，将 `NASUS_PERSONAL_PYTHON` 设为该解释器绝对路径。`npm run dev:personal -- --no-tray --no-browser` 可在前台运行，以 Ctrl+C 退出。`--data-dir` 可指定独立测试目录，`--port 0` 指定随机空闲端口。修改源码后先退出已有实例再重启。
+`npm run dev:personal -- --no-tray --no-browser` 可在前台运行，以 Ctrl+C 退出。`--data-dir` 可指定独立测试目录，`--port 0` 指定随机空闲端口。修改源码后先退出已有实例再重启。
 
 如需停用 nasus 的对话功能，先退出该实例，设置环境变量 `NASUS_PERSONAL_DISABLE_AGENT=1` 后重新启动。保留任务记录，暂停对话和测试周期的后台处理与写入，不回退到旧生成器。取消该变量并重启即可恢复。不要让旧程序打开已升级的工作区。
 

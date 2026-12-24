@@ -24,7 +24,7 @@ class Failure(Exception):
 
 
 _DRIVER = ("请完整解压或重新安装个人版桌面包，保留随附的驱动文件。" if getattr(sys, "frozen", False)
-           else "请用启动个人版的同一个 Python 环境安装 apps/api/app/personal/requirements.txt 中的依赖并重启。")
+           else "请完全退出个人版并重新运行 npm run dev:personal。启动时会自动检查并补齐驱动依赖，请留意终端提示。")
 _CHOOSE = "请在浏览器环境自检中选择已安装的 Chrome、Edge 或 Chromium 可执行文件。"
 _PERMISSION = "请检查本机执行权限和企业应用管控策略，必要时联系管理员确认允许的浏览器。"
 _PATH_ERRORS = {

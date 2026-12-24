@@ -46,6 +46,7 @@ class BrowserProbeTests(unittest.IsolatedAsyncioTestCase):
             missing = await settings.probe("")
         self.assertEqual(invalid["rows"][-1]["code"], "invalid_path")
         self.assertEqual(missing["rows"][-1]["code"], "missing_driver")
+        self.assertIn("npm run dev:personal", missing["rows"][-1]["suggestion"])
         with patch.dict(os.environ, NASUS_PERSONAL_CHROMIUM="not an executable"):
             self.assertFalse((await settings.probe(""))["ok"])
             self.launch.assert_not_awaited()
