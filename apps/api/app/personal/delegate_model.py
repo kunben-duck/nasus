@@ -259,6 +259,12 @@ def review(config: ModelConfig, key: str, requirement: str, rows: list,
             instruction += ("每条用例保留原文及逐项补充。若用户明确撤销本模式的标题指定词，以对应补充为准。"
                             "执行器要求首问前为空标题，收到稳定回复时直接读取当前标题，核对标题变化及主题关联，"
                             "不会刷新或重开，也不会把共同规则当作额外提问。仅标题非空不能证明主题符合要求。")
+    elif clarifications and any("标题" in row["source"] and "回复" in row["source"] for row in cases):
+        # General planning can retain a heading and several verbatim amendments
+        # in a single case. Do not imply that the whole batch has session grants.
+        instruction += ("对话场景名可以在操作的上一行。若用户在补充中明确撤销了该模式原先的标题指定词，"
+                        "保留旧原文用于追溯，按对应补充核对该项，不要同时要求新旧两种结果。"
+                        "仍须核对实际模式、发送内容、回复及标题的全部有效要求，不得跨场景套用补充。")
     if partitioned:
         instruction += ("只核对所给 cases 对应的验收范围，其他场景由其他批次或本机全局覆盖检查负责。"
                         "勿因未提供其他批次用例而要求澄清，跨场景的明确冲突仍需指出。")

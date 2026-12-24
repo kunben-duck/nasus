@@ -4,8 +4,9 @@ import unittest
 from unittest.mock import patch
 
 from apps.api.app.personal import (cycle_execution, cycle_store, delegate_acceptance, delegate_coverage,
-                                   delegate_dialogue, delegate_scope, delegate_store, dialogue_titles)
-from apps.api.personal_tests import test_delegate_flow, test_p18_grant
+                                   delegate_dialogue, delegate_scope, delegate_store, delegate_strategy,
+                                   dialogue_titles, provider)
+from apps.api.personal_tests import test_delegate_acceptance, test_delegate_flow, test_p18_grant
 from apps.api.personal_tests.test_p19_dialogue import BRIEF, FIRST, SECOND, cycle
 
 BASELINE = "首次提问前会话无标题（空标题）"
@@ -32,7 +33,7 @@ def snapshot(db, f):
         for q, text in zip(questions, answer.splitlines(), strict=True):
             decisions.append(dict(id=f"Q-{len(decisions)+1:03}", source="user", status="resolved",
                                   round=i, stage="analysis", criteria=[], question=q, answer=text))
-    full = "\n".join([BRIEF, *answers])
+    full = "\n".join([d["requirement"], *answers])
     proposed = [
         dict(statement=OLD_SUMMARY.format("在普通对话中", "法国的首都是哪座城市？请只回答中文城市名", "巴黎", "法国"),
              evidence=["场景一：普通对话\n" + FIRST, BASELINE, IMMEDIATE, TOPIC, PLAIN]),
@@ -54,6 +55,7 @@ def snapshot(db, f):
              criteria=rules, acceptance=cards, scenarios=scenarios, strategies=strategies, p7=True, stage="planning")
     old["_work"].update(context=delegate_scope.context(db, f.pid, full, False), design_stop="3 项受限")
     delegate_store.block(db, old, "执行能力受限，当前没有可独立执行的场景。共 3 项受限。")
+    return proposed
 
 
 def start(test, url):
@@ -73,6 +75,58 @@ def start(test, url):
 
 
 class ClarifiedDesign(unittest.TestCase):
+    def test_reviewed_heading_survives_general_planning_after_retry(self):
+        # A free-form introduction takes the general analysis route. The
+        # semantic reviewer keeps the heading in each original quotation.
+        review = test_delegate_acceptance.AcceptanceCycleTests()
+        self.addCleanup(review.doCleanups)
+        review.setUp()
+        f = review.f
+        review.brief("需求：" + BRIEF)
+        f.start(allow_writes=True, prepare_sessions=True)
+        with f.ws.transaction(write=True) as db:
+            review.criteria = snapshot(db, f)
+        for card in review.criteria:
+            card["evidence"].insert(-1, SHARED)
+        f.action("retry")
+        with patch("apps.api.app.personal.delegate_preflight.inspect", return_value=[]), \
+                patch.object(provider, "post_chat", side_effect=review.reply) as transport, \
+                patch.object(cycle_execution, "execute") as execute:
+            self.assertTrue(f.service.run_next())
+        self.assertEqual(execute.call_count, 1, f.read()["delegation"]["issue"])
+        current = execute.call_args.args[1]
+        d = current["delegation"]
+        self.assertFalse(d.get("dialogue_contract"))
+        self.assertEqual(f.calls, ["analysis", "planning", "review"])
+        instruction = transport.call_args.args[2]["messages"][0]["content"]
+        self.assertIn("不要同时要求新旧两种结果", instruction)
+        self.assertNotIn("各条用例已获授权", instruction)
+        self.assertEqual(len(review.semantic), 1)
+        self.assertTrue(delegate_acceptance.valid(d))
+        self.assertEqual([(s["source"], s["attempts"]) for s in d["strategies"]], [("local", 1)] * 2)
+        for case, card in zip(current["cases"], review.criteria, strict=True):
+            self.assertEqual(case["basis"], "\n".join(card["evidence"]))
+            self.assertEqual(case["environment"]["initial_title"], "")
+            self.assertEqual(sum(s["action"] == "send" for s in case["steps"]), 1)
+            self.assertEqual(case["steps"][-1]["action"], "expect_topic")
+
+    def test_literal_recovery_requires_the_mode_and_the_actual_action_to_agree(self):
+        brief = "\n".join([BRIEF, *ANSWERS])
+        for name, instruction, amendment, other in (
+                ("场景一：普通对话", FIRST, PLAIN, "场景一：知识问答"),
+                ("场景二：知识问答", SECOND, AGENT, "场景二：普通对话")):
+            rule = "\n".join([name, instruction, ANSWERS[0], SHARED, amendment])
+            with self.subTest(name=name):
+                def recover(label, allowed=True):
+                    return delegate_strategy.recover_literal(
+                        rule.replace(name, label), brief.replace(name, label), "AC-001",
+                        "expected_evidence", allow_writes=allowed)
+
+                self.assertTrue(recover(name))
+                self.assertFalse(recover(name, False))
+                self.assertFalse(recover(other))
+                self.assertFalse(recover("场景一：禁止发送"))
+
     def test_new_session_grant_rebuilds_the_same_two_turns_from_the_stopped_cycle(self):
         grant = test_p18_grant.GrantFlow()
         self.addCleanup(grant.doCleanups)

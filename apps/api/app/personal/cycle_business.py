@@ -17,7 +17,9 @@ _KEYS = {"enter": "Enter", "回车": "Enter", "tab": "Tab", "escape": "Escape", 
 _LABEL = re.compile(r"^(?:(?:场景|验收条件)\s*(?:\d+|[一二三四五六七八九十]{1,3})\s*[：:]|操作[：:])?"
                     r"\s*(?:当)?(?:用户|使用者)?\s*")
 _MODE_NAME = r"(?:普通对话|默认对话|知识问答|智能体对话|Agent对话|[\w-]{1,24} Agent)"
-_MODE = re.compile(rf"^({_MODE_NAME})\s*[：:]\s*(?=点击|单击|发送|提问|在[“\"「])")
+# Reviewed evidence may keep a mode heading on its own line. Preserve it
+# in the quote and check it against the actual clicks in compile_step.
+_MODE = re.compile(rf"^({_MODE_NAME})(?:\s*[：:]|[ \t]*\r?\n)\s*(?=点击|单击|发送|提问|在[“\"「])")
 _AGENT_TRIGGER = re.compile(rf"(?:点击|单击)\s*({_LITERAL})\s*(?:按钮)?(?:后)?")
 _AGENT_CHOICE = re.compile(rf"(?:再)?选择\s*({_LITERAL})\s*(?:选项)?")
 # Merely rendering a control named “上传” must not produce an upload operation.
