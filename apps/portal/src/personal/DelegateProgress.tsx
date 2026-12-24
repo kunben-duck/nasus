@@ -2,7 +2,8 @@ import { useState } from 'react'
 import type { Action, Cycle } from './cycles'
 import { ClarificationPanel, DecisionHistory } from './ClarificationPanel'
 import {
-  clarificationHistory, designChecks, designContinuation, position, sourceLines, stages, type Acceptance,
+  canRedesign, clarificationHistory, designChecks, designContinuation, position, sourceLines, stages,
+  type Acceptance, type Delegation,
 } from './delegation'
 import './delegation.css'
 
@@ -36,13 +37,67 @@ function Condition({ item, lines, expanded }: { item: Acceptance; lines: number[
   </div>
 }
 
+const designStatus = { designed: '已补全设计', pending: '待核对', unsupported: '执行能力受限' }
+
+function Strategies({ data, lines }: { data: Delegation; lines: number[] }) {
+  const strategies = data.strategies ?? []
+  if (!strategies.length) return null
+  // A partial plan keeps the original IDs, so the array index can no longer identify a condition.
+  const deferred = data.deferred_criteria?.map(({ card }) => card) ?? []
+  const byId = new Map([...(data.acceptance ?? []), ...deferred].map(card => [card.id, card]))
+  const designed = strategies.filter(item => item.status === 'designed').length
+  const unsupported = strategies.filter(item => item.status === 'unsupported').length
+  const pending = strategies.length - designed - unsupported
+  return <details className="dgHistory">
+    <summary>自主测试设计 · 已补全 {designed} 项
+      {!!pending && ' · 待核对 ' + pending + ' 项'}
+      {!!unsupported && ' · 受限 ' + unsupported + ' 项'}</summary>
+    <div className="dgBody">
+      <small>这里展示推导出的操作和预期。实际结果请查看执行证据。</small>
+      {strategies.map(({ id, source, status, reason, action, expected }) => {
+        const item = byId.get(id)
+        return <section key={id} className="dgStrategy" data-status={status}>
+          <div className="dgVerdict">
+            <strong>{id}</strong><span>{designStatus[status]}</span>
+            <small>{source === 'local' ? '本机规则' : '模型推导'}</small>
+          </div>
+          {reason && <p>{reason}</p>}
+          {(action || expected) && <dl>
+            {action && <><dt>操作</dt><dd>{action}</dd></>}
+            {expected && <><dt>预期</dt><dd>{expected}</dd></>}
+          </dl>}
+          {item && <details><summary>查看验收条件和原文证据</summary>
+            <Condition item={item} lines={lines} expanded />
+          </details>}
+        </section>
+      })}
+    </div>
+  </details>
+}
+
+function CoverageGaps({ data, lines }: { data: Delegation; lines: number[] }) {
+  const reasons = data.deferred_questions ?? []
+  const gaps = data.deferred_criteria ?? []
+  if (!reasons.length && !gaps.length) return null
+  return <section className="dgGap" role="status">
+    <strong>{!!gaps.length && gaps.length + ' 项验收条件未纳入本轮执行，'}存在覆盖缺口，不能准出。</strong>
+    {data.stage === 'execution' && <p>本轮只检查已纳入的场景。缺口解决后，请重新发起全程测试。</p>}
+    <details><summary>{gaps.length || data.strategies?.length ? '查看未覆盖的场景和原因' : '查看未覆盖的规则'}</summary>
+      <div className="dgBody">
+        {!!reasons.length && <ol>{reasons.map((q, i) => <li key={i}>{q}</li>)}</ol>}
+        {gaps.map(({ card }) => <Condition key={card.id} item={card} lines={lines} />)}
+      </div>
+    </details>
+  </section>
+}
+
 export function DelegateProgress({ cycle, ...controls }: Controls) {
   const data = cycle.delegation
   if (!data) return null
   const current = position(data.stage, cycle.status, cycle.login_resume)
   const needsInput = cycle.status === 'blocked' && data.stage !== 'execution'
   const checks = designChecks(data, cycle.cases)
-  const lines = data.acceptance?.length ? sourceLines(data) : []
+  const lines = data.acceptance?.length || data.deferred_criteria?.length ? sourceLines(data) : []
   const restored = data.acceptance?.filter(item => item.status === 'fallback').length
   return <section className="dgFlow" aria-label="全程测试进度">
     <ol className="dgStages" data-state={cycle.status}>
@@ -52,7 +107,7 @@ export function DelegateProgress({ cycle, ...controls }: Controls) {
         </li>)}
     </ol>
     <details className="dgAssessment">
-      <summary>需求分析与测试设计 · v{data.design_revision} · {data.criteria.length} 项验收条件 · {data.risks.length} 项风险
+      <summary>需求分析与测试设计 · v{data.design_revision} · {data.criteria.length + (data.deferred_criteria?.length ?? 0)} 项验收条件 · {data.risks.length} 项风险
         {!!restored && <> · {restored} 项采用原文</>}
         {!!data.repairs?.length && <> · {data.repairs.length} 条自动调整记录</>}</summary>
       <div className="dgBody">
@@ -88,6 +143,7 @@ export function DelegateProgress({ cycle, ...controls }: Controls) {
         {data.review && <p>交叉复核 · {data.review}</p>}
       </div>
     </details>
+    <Strategies data={data} lines={lines} />
     <DecisionHistory data={data} />
     {!!data.answers.length && <details className="dgHistory">
       <summary>已补充 {data.answers.length} 次 · 查看澄清记录</summary>
@@ -104,6 +160,7 @@ export function DelegateProgress({ cycle, ...controls }: Controls) {
         </section>)}
       </div>
     </details>}
+    {!canRedesign(data) && <CoverageGaps data={data} lines={lines} />}
     {needsInput && <Decision key={cycle.id + '/' + cycle.revision} cycle={cycle} lines={lines} {...controls} />}
   </section>
 }
@@ -125,6 +182,13 @@ function Decision({ cycle, disabled, send, lines }: Controls & { lines: number[]
     <p role="status" className="dgIssue">{data.issue}</p>
     <a href={'#' + data.design_id}>打开原需求</a>
   </section>
+  if (canContinue && canRedesign(data)) return <fieldset className="dgNeed" disabled={disabled}>
+    <h3>上次设计未覆盖全部验收条件</h3>
+    <p>nasus 会复用已有回答，尝试推导操作与预期。复核通过后按原授权继续测试，无需补写测试步骤。</p>
+    <p>如需只读探索授权入口，可将符合需求的控件名称和角色发送给所选模型。模型调用可能计费。
+      {cycle.allow_writes && '本次任务允许写入或删除数据。'}</p>
+    <button type="button" className="primary" onClick={() => void send(continuation)}>重新推导测试设计</button>
+  </fieldset>
   if (clarify && data.pending_decisions?.length) {
     return <ClarificationPanel data={data} items={data.pending_decisions} writes={cycle.allow_writes}
       disabled={disabled} send={send} evidence={item => {
@@ -135,8 +199,11 @@ function Decision({ cycle, disabled, send, lines }: Controls & { lines: number[]
         </details>
       }} />
   }
+  const limited = !clarify && !canContinue && !unknown && !!data.deferred_questions?.length
+  const recheck = canContinue && data.can_recheck
   return <fieldset className="dgNeed" disabled={disabled}>
-    <h3>{data.can_recheck ? '复核已有澄清记录' : canContinue ? '可以按已有信息继续' : clarify ? `第 ${data.answers.length + 1} 轮澄清 · ${data.questions.length} 项待核对`
+    <h3>{limited ? '当前没有可独立执行的场景' : recheck ? '复核已有澄清记录'
+      : canContinue ? '可以按已有信息继续' : clarify ? `第 ${data.answers.length + 1} 轮澄清 · ${data.questions.length} 项待核对`
       : '测试准备受阻，等待手动重试'}</h3>
     {data.issue && !data.questions.includes(data.issue) && <p className="dgIssue" role="status">{data.issue}</p>}
     {clarify && !canContinue && !!pending?.length && <section className="dgDisputes" aria-label="待核对的验收条件和原文证据">
@@ -152,11 +219,12 @@ function Decision({ cycle, disabled, send, lines }: Controls & { lines: number[]
       <p>如提交补充，nasus 会重新评估需求，可能将内容发送给已选模型。</p>
     </>}
     {continuation?.action === 'retry' && <p>{unknown
-      ? '重试可能重复计费，请先核对上次调用记录。' : '请核对错误后再重试，nasus 会从未完成的节点继续。'}</p>}
+      ? '重试可能重复计费，请先核对上次调用记录。' : limited
+      ? '可查看节点回放了解受限原因，条件具备后再重试。' : '请核对错误后再重试，nasus 会从未完成的节点继续。'}</p>}
     <p>{!canContinue && '校验通过后将按原授权自动执行。'}模型调用可能计费。{cycle.allow_writes && '本次任务允许写入或删除数据。'}</p>
     <div className="cyLine">
       {continuation && <button type="button" className="primary" disabled={!!note}
-        onClick={() => void send(continuation)}>{data.can_recheck ? '复核已有回答' : canContinue ? '按已有信息继续' : '授权重试测试准备'}</button>}
+        onClick={() => void send(continuation)}>{recheck ? '复核已有回答' : canContinue ? '按已有信息继续' : '授权重试测试准备'}</button>}
       {clarify && <button type="button" className={canContinue && !note ? '' : 'primary'} disabled={!note}
         onClick={() => void send({ action: 'clarify', note })}>提交并继续</button>}
     </div>

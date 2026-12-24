@@ -100,7 +100,21 @@ jobs:
         env:
           PYTHONUTF8: "1"
         run: python -m unittest discover -v -s apps/api/personal_tests -p 'test_delegate_decision*.py'
-      - name: Test Windows startup, browser self-check, login, clarification, automatic regression and signoff
+      - name: Check P14 design completion, read-only exploration and independent scenarios
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          $chrome = Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'
+          if (-not (Test-Path -LiteralPath $chrome -PathType Leaf)) {
+            $chrome = Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'
+          }
+          if (-not (Test-Path -LiteralPath $chrome -PathType Leaf)) { throw 'Missing Chrome or Edge' }
+          $env:NASUS_PERSONAL_CHROMIUM = $chrome
+          python -m unittest -v apps.api.personal_tests.test_delegate_p14 `
+            apps.api.personal_tests.test_delegate_strategy apps.api.personal_tests.test_delegate_preflight
+      - name: Test Windows startup, design inference, browser self-check, login, clarification, automatic regression and signoff
         if: runner.os == 'Windows'
         env:
           NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}
@@ -111,7 +125,7 @@ jobs:
         env:
           NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}
         run: node scripts/personal.mjs package
-      - name: Test Windows executable startup, browser self-check, decision persistence, login renewal, retest and signoff
+      - name: Test Windows executable startup, saved strategy, decision persistence, login renewal, retest and signoff
         if: runner.os == 'Windows'
         env:
           NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}

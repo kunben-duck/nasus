@@ -13,34 +13,25 @@ export function DecisionHistory({ data }: { data: Delegation }) {
   const active = decisions.filter(item => item.status === 'resolved' || item.status === 'excluded')
   const reused = active.reduce((sum, item) => sum + (item.source === 'history' ? 1 : 0) + (item.reused_count ?? 0), 0)
   const excluded = active.filter(item => item.status === 'excluded').length
-  const deferred = data.deferred_questions ?? []
-  return <>
-    {!!decisions.length && <details className="dgHistory">
-      <summary>业务决策 · 已解决 {active.length - excluded} 项
-        {!!excluded && ' · 已排除 ' + excluded + ' 项'}
-        {!!reused && ' · 复用历史澄清 ' + reused + ' 次'}</summary>
-      <div className="dgBody">
-        {decisions.map(({ id, stage, round, source, status, question, answer, criteria, reused_count }, i) =>
-          <section key={i} className="dgRule" data-status={status}>
-            <div className="dgVerdict">
-              <strong>{id}</strong><span>{resolutions[status]}</span>
-              <small>{[sources[source], clarificationStages[stage], round > 0 && '第 ' + round + ' 轮',
-                reused_count && '已复用 ' + reused_count + ' 次', ...criteria]
-                .filter(Boolean).join(' · ')}</small>
-            </div>
-            <p>{question}</p>
-            {answer && <p className="dgAnswer">{answer}</p>}
-          </section>)}
-      </div>
-    </details>}
-    {!!deferred.length && <section className="dgGap" role="status">
-      <strong>{deferred.length} 项规则待核对，存在覆盖缺口，不能准出。</strong>
-      {data.stage === 'execution' && <p>已执行可独立核验的场景。补充需求后请重新发起全程测试。</p>}
-      <details><summary>查看未覆盖的规则</summary>
-        <ol>{deferred.map((q, i) => <li key={i}>{q}</li>)}</ol>
-      </details>
-    </section>}
-  </>
+  if (!decisions.length) return null
+  return <details className="dgHistory">
+    <summary>业务决策 · 已解决 {active.length - excluded} 项
+      {!!excluded && ' · 已排除 ' + excluded + ' 项'}
+      {!!reused && ' · 复用历史澄清 ' + reused + ' 次'}</summary>
+    <div className="dgBody">
+      {decisions.map(({ id, stage, round, source, status, question, answer, criteria, reused_count }, i) =>
+        <section key={i} className="dgRule" data-status={status}>
+          <div className="dgVerdict">
+            <strong>{id}</strong><span>{resolutions[status]}</span>
+            <small>{[sources[source], clarificationStages[stage], round > 0 && '第 ' + round + ' 轮',
+              reused_count && '已复用 ' + reused_count + ' 次', ...criteria]
+              .filter(Boolean).join(' · ')}</small>
+          </div>
+          <p>{question}</p>
+          {answer && <p className="dgAnswer">{answer}</p>}
+        </section>)}
+    </div>
+  </details>
 }
 
 function Question({ item, draft, edit, length, children }: {
@@ -92,7 +83,7 @@ export function ClarificationPanel({ data, items, disabled, writes, send, eviden
   const completed = lengths.filter(n => n > 0 && n <= 1000).length
   const total = Array.from([data.requirement, ...data.answers, ...replies.map(r => r.answer)].join('\n')).length
   const rounds = data.clarification_rounds ?? data.answers.length
-  const deferred = rounds >= 2 || !!data.deferred_questions?.length
+  const deferred = rounds >= 2
   return <fieldset className="dgNeed dgQuestions" disabled={disabled}>
     <div className="dgQuestionHead">
       <h3>{deferred ? '补充待核对规则' : '第 ' + (rounds + 1) + ' 轮澄清'}</h3>

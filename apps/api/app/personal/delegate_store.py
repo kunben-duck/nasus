@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 from . import (controller_plan, cycle_events, cycle_runner, cycle_store as store,
                delegate_contract, delegate_coverage, delegate_decisions as decisions, delegate_explore, delegate_html,
@@ -34,7 +35,7 @@ def _validate_input(text):
 
 
 def _initial():
-    return dict(stage="analysis", summary="", risks=[], criteria=[], acceptance=[], response_unknown=False,
+    return dict(stage="analysis", summary="", risks=[], criteria=[], acceptance=[], strategies=[], response_unknown=False,
                 questions=[], points=[],
                 review="", history_count=0, code_summary="", reused=0, generated=0, issue="")
 
@@ -106,11 +107,17 @@ def can_continue(cycle):
                                                 or bool(delegate_coverage.explicit_navigation(cycle))))))
 
 
+def design_gap(d):
+    """Recognize the exact local coverage prompt produced before P14."""
+    return d["stage"] == "planning" and bool(d["questions"]) and all(
+        re.fullmatch(r"第 \d+ 条验收条件缺少可执行步骤，请明确操作与预期。", q) for q in d["questions"])
+
+
 def can_recheck(cycle):
     """Offer one user-authorized re-evaluation of a pre-decision checkpoint."""
     d = cycle["delegation"]
     return (cycle["status"] == "blocked" and not cycle.get("_active") and preparing(cycle)
-            and "decisions" not in d and d.get("p6") and bool(d.get("clarifications"))
+            and d.get("p6") and (design_gap(d) or ("decisions" not in d and bool(d.get("clarifications"))))
             and bool(d["questions"]) and not d.get("requires_new_cycle") and not d.get("response_unknown")
             and not cycle["cases"] and not cycle["runs"][-1]["results"])
 
@@ -128,12 +135,14 @@ def continue_design(cycle, command):
         d.update(_initial())
         note = "沿用原需求和全部补充，本机重新核对操作和断言"
     elif command.action == "continue_design" and not command.note.strip() and can_recheck(cycle):
+        redesign = design_gap(d)
         decisions.hydrate(d)
         cycle["_work"] = dict(requires=previous.get("requires", []))
         d.update(_initial())
-        for field in ("html_probe", "exploration", "exploration_unresolved"):
+        for field in ("html_probe", "exploration", "exploration_unresolved", "pending_decisions",
+                      "deferred_questions", "deferred_criteria"):
             d.pop(field, None)
-        note = "已导入旧版澄清记录，按已有回答重新核对业务规则"
+        note = ("按已有需求和补充重新推导测试设计" if redesign else "已导入旧版澄清记录，按已有回答重新核对业务规则")
     elif command.action == "clarify" and d["questions"] and (command.note.strip() or command.replies):
         delta = decisions.submit(d, command)
         _validate_input(requirement(cycle))
@@ -157,6 +166,7 @@ def continue_design(cycle, command):
                     and not any(rule in r["source"] or r["source"] in rule for rule in changed)]
             cycle["_work"]["cache"] = {"rows": rows, "context": old["context"]}
         d.update(_initial())
+        d.pop("deferred_criteria", None)
         d.pop("html_probe", None)
         d.pop("exploration", None)
         d.pop("exploration_unresolved", None)
@@ -168,6 +178,12 @@ def continue_design(cycle, command):
         d["issue"] = ""
         note = "已确认重试，从未完成的设计节点继续"
         work = cycle["_work"]
+        if work.pop("design_stop", None):
+            cycle["_work"] = dict(requires=work.get("requires", []))
+            d.update(_initial())
+            d.pop("deferred_questions", None)
+            d.pop("deferred_criteria", None)
+            note = "重新评估执行能力和可验证范围"
         # An increased limit was for one automatic attempt only. In particular,
         # a gateway that rejected it must not be sent the same override on resume.
         work.pop("output_limit", None)

@@ -212,6 +212,50 @@ async function delegate(api, targetUrl) {
   return { path, detail }
 }
 
+async function strategyGate(api, path, reopened) {
+  let detail
+  for (let n = 0; n < 180; n++) {
+    detail = await api(path)
+    if (!['queued', 'running'].includes(detail.status)) break
+    await pause(250)
+  }
+  assert.equal(detail.status, 'awaiting_signoff', JSON.stringify(detail.delegation))
+  assert.deepEqual(detail.delegation.questions, [])
+  const [strategy] = detail.delegation.strategies
+  assert.equal(strategy.id, 'AC-002')
+  assert.equal(strategy.status, 'designed')
+  assert.match(strategy.action, /查询/)
+  assert.match(strategy.expected, /地址错误/)
+  const report = detail.runs.at(-1).report
+  assert.equal(report.passed, 2)
+  assert.ok(report.eligible && !detail.signature)
+  assert.match(report.markdown, /自主测试设计/)
+  const events = await api('cycles/' + detail.id + '/output?limit=500')
+  for (const label of ['前置浏览器探索', '自主测试设计与策略推导']) {
+    assert.ok(events.some(e => e.label === label && e.kind === 'activity.completed'))
+  }
+  assert.ok(events.some(e => e.label === '前置浏览器探索' && e.text.includes('已匹配 1 个')))
+  assert.deepEqual(requests.splice(0).sort(), reopened ? [] : ['', '/availability'])
+  console.log('Passed', process.platform, reopened ? 'packaged reopen' : 'source',
+    'P14 read-only preflight, missing design recovery, inferred action and assertion, live events and release gate')
+  return detail
+}
+
+async function verifyStrategy(api, url) {
+  const project = '自主设计验证'
+  const { id } = await api('projects', { name: project })
+  const base = 'projects/' + id + '/cycles'
+  const source = await api('files?name=read-only.md',
+    'GET /availability 返回 HTTP 200，available = true。\n查询后页面显示“地址错误”。')
+  const { id: designId } = await api('designs', { project, source_id: source.id, requirement: source.text })
+  const design = await api('designs/' + designId)
+  const cycle = await api(base + '/delegate', { design_id: designId, design_revision: design.revision, url,
+    authorized: true, browser_authorized: true })
+  const path = base + '/' + cycle.id
+  await strategyGate(api, path, false)
+  return path
+}
+
 async function sign(api, path, detail) {
   const run = detail.runs.at(-1)
   await api(path + '/actions', { revision: detail.revision, action: 'sign', name: '测试签署人',
@@ -349,10 +393,14 @@ try {
   if (!packaged || handoff) {
     const record = await launch(isolated, true, async api => {
       const result = await delegate(api, url)
+      result.strategyPath = await verifyStrategy(api, url)
       if (!handoff) await sign(api, result.path, result.detail)
       return result
     })
-    if (handoff) await launch(isolated, false, api => verifyHandoff(api, record))
+    if (handoff) await launch(isolated, false, async api => {
+      await strategyGate(api, record.strategyPath, true)
+      await verifyHandoff(api, record)
+    })
   }
   if (withLogin) await verifyLogin({ launch, handoff, page, importRequirement, verifyGate, sign })
 } finally {

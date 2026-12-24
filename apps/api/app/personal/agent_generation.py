@@ -298,7 +298,8 @@ def plan(config: ModelConfig, key: str, meter, *, requirement: str, answer: str,
     result = request_result(config, key, meter, instruction + execution_guide, inputs, _Plan,
                             delegated=delegated, feedback=feedback, clarifications=clarifications, output_limit=output_limit, memory=memory)
     if not (result.questions or result.points or result.reuse or result.revisions):
-        raise InvalidResult("生成模型未提供测试点、澄清问题或历史用例处理建议。")
+        error = UnboundPoints if delegated else InvalidResult
+        raise error("生成模型未提供测试点、澄清问题或历史用例处理建议。")
     _unique(result.questions, "问题")
     _unique((p.title for p in result.points), "测试点")
     _bind_plan_sources(result, requirement, answer, context if delegated else None)

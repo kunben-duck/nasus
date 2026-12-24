@@ -194,6 +194,70 @@ test('P13 asks only unresolved questions, preserves decisions and surfaces cover
   assert.doesNotMatch(partial, /提交并继续|textarea/)
 })
 
+test('P14 lets the server reclassify an old technical question without requesting another answer', async t => {
+  const panel = await progressRenderer(t)
+  const question = '第 15 条验收条件缺少可执行步骤，请明确操作与预期。'
+  const delegation = {
+    stage: 'planning', requirement: '仅上传文件时保留已有标题', answers: ['保留已有会话'],
+    questions: [question], pending_decisions: [{ ...pending[2], id: 'Q-011', question, criteria: ['AC-015'] }],
+    issue: '已核对之前的回答，仍无法确定以下规则。', points: [], criteria: [], risks: [],
+    can_recheck: true, can_redesign: true, deferred_questions: [question],
+  }
+  const cycle = { status: 'blocked', revision: 5, allow_writes: true, cases: [], delegation }
+  assert.equal(preparationStatus(cycle), '可重新推导测试设计')
+  assert.deepEqual(designContinuation(cycle), { action: 'continue_design' })
+  const result = panel(cycle)
+  assert.match(result, /保留已有会话.*推导操作与预期.*模型调用可能计费.*允许写入.*重新推导测试设计/s)
+  assert.doesNotMatch(result, /提交并继续|textarea|仍无法确定|请明确操作与预期|查看未覆盖的规则/)
+  for (const changes of [{ can_recheck: false }, { can_redesign: undefined }, { can_redesign: 'true' },
+    { response_unknown: true }, { requires_new_cycle: true }]) {
+    const altered = { ...cycle, delegation: { ...delegation, ...changes } }
+    assert.equal(designContinuation(altered), undefined)
+    assert.doesNotMatch(panel(altered), /重新推导测试设计/)
+  }
+  assert.doesNotMatch(panel({ ...cycle, status: 'running' }), /重新推导测试设计/)
+})
+
+test('P14 distinguishes inferred steps and unsupported scenarios from actual results and business questions', async t => {
+  const panel = await progressRenderer(t)
+  const requirement = '显示订单\n上传附件'
+  const original = (id, quote, start) => ({
+    id, statement: quote, status: 'verified',
+    evidence: [{ quote, source: '需求原文', start, end: start + quote.length }],
+  })
+  const delegation = {
+    stage: 'execution', requirement, design_revision: 1, criteria: ['显示订单'], risks: [], points: [],
+    answers: [], questions: [], acceptance: [original('AC-016', '显示订单', 0)],
+    strategies: [
+      { id: 'AC-015', source: 'model', status: 'unsupported', reason: '当前环境无法模拟上传' },
+      { id: 'AC-016', source: 'local', status: 'designed', reason: '已识别查询控件',
+        action: '点击“查询”', expected: '显示订单' },
+    ],
+    deferred_questions: ['AC-015 无法上传'],
+    deferred_criteria: [{ card: original('AC-015', '上传附件', 5), rule: '上传附件' }],
+  }
+  const cycle = { status: 'blocked', cases: [], revision: 1, delegation }
+  const partial = panel(cycle)
+  assert.equal(preparationStatus(cycle), '覆盖不完整')
+  assert.match(partial, /自主测试设计 · 已补全 1 项 · 受限 1 项/)
+  assert.match(partial, /AC-015.*执行能力受限.*模型推导.*无法模拟上传.*需求原文 · 第 2 行.*上传附件/s)
+  assert.match(partial, /AC-016.*已补全设计.*本机规则.*操作.*点击“查询”.*预期.*显示订单.*需求原文 · 第 1 行/s)
+  assert.match(partial, /1 项验收条件未纳入本轮执行.*不能准出.*查看未覆盖的场景和原因.*AC-015 无法上传/s)
+  assert.doesNotMatch(partial, /已执行可独立核验|待补充需求|业务信息缺失|提交并继续|textarea/)
+  const limited = { ...cycle, delegation: { ...delegation, stage: 'planning', issue: '暂不支持该执行操作。' } }
+  assert.equal(preparationStatus(limited), '测试设计受限')
+  assert.deepEqual(designContinuation(limited), { action: 'retry' })
+  const blocked = panel(limited)
+  assert.match(blocked, /当前没有可独立执行的场景.*暂不支持该执行操作.*授权重试测试准备/s)
+  assert.doesNotMatch(blocked, /textarea|提交并继续|补充待核对规则/)
+  const mixed = panel({ ...cycle, delegation: { ...limited.delegation, issue: '', pending_decisions: [pending[0]],
+    questions: [pending[0].question], strategies: [...delegation.strategies,
+      { id: 'AC-003', source: 'model', status: 'pending', reason: '保存判定不一致' }] } })
+  assert.match(mixed, /待核对 1 项.*第 1 轮澄清.*已回答 0 \/ 1.*Q-001.*需求冲突/s)
+  assert.equal(mixed.match(/<textarea/g).length, 1)
+  assert.doesNotMatch(mixed, /授权重试测试准备/)
+})
+
 test('the shared progress panel presents current questions, prior replies and optional continuation separately', async t => {
   const panel = await progressRenderer(t)
   const data = {

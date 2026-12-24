@@ -47,6 +47,14 @@ class DelegationTests(unittest.TestCase):
             text = json.dumps(result, ensure_ascii=False)
             on_delta(text)
             return dict(choices=[dict(message=dict(role="assistant", content=text), finish_reason="stop")])
+        if "strategy_items" in user:
+            # This fixture's rejection clause lacks the operation and rejection rule.
+            self.assertEqual([i["rule"] for i in user["strategy_items"]], ["必须显示拒绝原因"])
+            self.assertEqual(body["model"], "generator")
+            text = json.dumps(dict(strategies=[dict(id=user["strategy_items"][0]["id"],
+                                                  verdict="missing", reason="哪种业务状态会触发拒绝？")]))
+            on_delta(text)
+            return dict(choices=[dict(message=dict(role="assistant", content=text), finish_reason="stop")])
         if "需求质量评估" in system:
             phase = "analysis"
             result = dict(summary="有明确预期", criteria=[SOURCE], questions=[], risks=["结果必须为布尔值"])

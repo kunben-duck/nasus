@@ -155,6 +155,10 @@ def compile_case(ws, cycle, row, notify, *, feedback="", output_limit=None):
         raise NeedsInput(str(exc)[:240]) from None
     if steps is not None:
         return dict(auto_ui=False, steps=steps, plan_source="local")
+    from . import delegate_strategy
+    if delegate_strategy.needs_design(source) and not delegate_strategy.grounded(
+            source, requirement, content, allow_writes=cycle["allow_writes"]):
+        raise NeedsInput("无法完整验证原文限定的操作、次数、前提和结果。")
     steps, mode, error = cycle_planning.prepare(ws, cycle, dict(content=content, steps=[]), notify,
                                                 delegated=True, feedback=feedback, output_limit=output_limit)
     if not steps:

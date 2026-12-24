@@ -65,4 +65,18 @@ test('dependency view shows actual concurrency, prerequisites and only the repla
   add('增量需求分析', 'progress', '仅分析受影响的验收条件', {}, 'analyst')
   assert.match(render(), /分析员.*进行中.*增量需求分析.*仅分析受影响的验收条件/s)
   assert.doesNotMatch(render(rows.length - 4), /增量需求分析/)
+  add('增量需求分析', 'activity.completed')
+  const beforeDesign = rows.length
+  for (const [name, role, prior, summary] of [
+    ['前置浏览器探索', 'analyst', '增量需求分析', '只读匹配需求内控件'],
+    ['自主测试设计与策略推导', 'generator', '前置浏览器探索', '推导 AC-015 操作和断言'],
+    ['独立场景分流', 'controller', '自主测试设计与策略推导', '保留未覆盖场景'],
+  ]) {
+    add(name, 'activity.started', name, {}, role)
+    add(name, 'activity.dependencies', '', { requires: [prior] }, role)
+    add(name, 'progress', summary, {}, role)
+    assert.match(render(), new RegExp(name + '.*' + summary + '.*依赖 #', 's'))
+    add(name, 'activity.completed')
+  }
+  assert.doesNotMatch(render(beforeDesign), /前置浏览器探索|策略推导|场景分流/)
 })

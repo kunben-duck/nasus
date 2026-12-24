@@ -23,7 +23,14 @@ def respond(url, key, body, *, on_delta=None):
     }
     answers = [choices[0] for choices in questions.values()]
     ui_rule = dict(statement="上海查询应显示“可配送”", evidence=ui.split("，页面")[:1] + ["页面显示“可配送”。"])
-    if user == {"test": True}:
+    query = "查询后页面显示“地址错误”。"
+    if "需求质量评估" in system and user["requirement"] == api + "\n" + query:
+        result = dict(summary="两个只读场景", risks=[], questions=[], criteria=[api, query])
+    elif "revisable_ids" in user and query in user["requirement"]:
+        # Omit the query. Only design completion can infer and verify this interaction.
+        result = dict(questions=["请提供具体测试步骤。"], points=[dict(title="配送接口", source="AC-001")],
+                      reuse=[], revisions=[])
+    elif user == {"test": True}:
         result = {"ok": True}
     elif "clarification_items" in user:
         reviews = []

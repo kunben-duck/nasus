@@ -215,6 +215,8 @@ function CycleDetails({ cycle, path, onAsk, start, supplement, initialTab, ...co
       </p>}
       <div className="cyLine cyActions">
         {status === 'stale' && <button disabled={controls.disabled} onClick={start}>基于最新版本新建周期</button>}
+        {status === 'blocked' && !preparing && !!cycle.delegation?.deferred_questions?.length &&
+          <button disabled={controls.disabled} onClick={start}>重新发起全程测试</button>}
         {status === 'returned' && <button onClick={supplement} disabled={controls.disabled}>补充测试并重新执行</button>}
         {status === 'awaiting_issue' && <button onClick={() => show('issues')}>核对待提交缺陷</button>}
         {status === 'awaiting_signoff' && <button onClick={() => show('report')}>
@@ -286,7 +288,7 @@ export function RunControls({ cycle, send, disabled }: Controls & { cycle: Cycle
       </label>}
       {action === 'regress' && !!build.trim() && !validBuild && <p className="cyWarn">该构建已有运行记录，请使用新构建。</p>}
       <p>目标 {cycle.environment} · {cycle.origin}{cycle.entry_path} · {cycle.cases.length} 条用例。请先核对测试范围。</p>
-      {!!cycle.delegation?.deferred_questions?.length && <p className="cyWarn">本次仅复测已纳入的用例，待核对的规则仍会阻止准出。</p>}
+      {!!cycle.delegation?.deferred_questions?.length && <p className="cyWarn">本次仅复测已纳入的用例。未覆盖的场景仍会阻止准出。</p>}
       {cycle.login_required && <p>本次将复用专用窗口的登录，登录失效时暂停并等待你重新登录。</p>}
       {browser && <p>本次将{cycle.login_required ? '使用专用浏览器' : '重新启动隔离浏览器'}，并在本机保存新的操作画面。</p>}
       {cycle.auto_ui && browser && <p>已生成的步骤保持不变，执行时重新识别页面元素。未生成计划的用例将重新解析。</p>}
@@ -462,7 +464,8 @@ function ReportCoverage({ report, cycle }: { report: Report; cycle: Cycle }) {
         <span className="cyBadge" data-state={status} key={status}>{resultLabels[status]} {coverage.counts[status]}</span>)}
     </summary>
     <ol>{coverage.rows.map(({ criterion, status, checks }, i) => {
-      const item = cycle.delegation?.criteria[i] === criterion ? cycle.delegation.acceptance?.[i] : undefined
+      const item = cycle.delegation?.criteria[i] === criterion ? cycle.delegation.acceptance?.[i]
+        : cycle.delegation?.deferred_criteria?.find(entry => entry.rule === criterion)?.card
       return <li key={i}>
         <span className="cyBadge" data-state={status}>{resultLabels[status]}</span>
         {item ? <><strong>{item.id}</strong> · {item.statement}</> : criterion}

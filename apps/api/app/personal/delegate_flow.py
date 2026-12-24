@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from . import (agent_service, controller_plan, cycle_execution as execution, cycle_intent, cycle_store as store,
                delegate_acceptance as acceptance, delegate_batch, delegate_checks as checks, delegate_clarify,
                delegate_contract, delegate_coverage, delegate_decision_review, delegate_decisions as decisions,
-               delegate_explore, delegate_html,
+               delegate_design as design, delegate_explore, delegate_html, delegate_strategy,
                delegate_model as model,
                delegate_repair as repair, delegate_scope as scope,
                delegate_store as state, node_output, planning, provider)
@@ -53,6 +53,8 @@ class Node:
                 kwargs = {"feedback": work.pop("feedback", "")}
                 if limit := work.pop("output_limit", None):
                     kwargs["output_limit"] = limit
+                if function is delegate_strategy.design:
+                    kwargs["allow_writes"] = self.cycle["allow_writes"]
                 if function is model.quality:
                     kwargs["propose"] = True
                     if delta := work.get("incremental"):
@@ -110,13 +112,15 @@ def _decide(service, cycle, d, work, brief):
         d["questions"] = [item["question"] for item in pending]
         if d["clarification_rounds"] < decisions.MAX_ROUNDS:
             return
-        d["deferred_questions"] = list(d["questions"])
-        subset = [] if review.get("fixes") else decisions.independent_subset(cycle, pending)
+        blocked = pending + work.get("strategy", {}).get("unresolved", [])
+        d["deferred_questions"] = [item["question"] for item in blocked]
+        subset = [] if review.get("fixes") else decisions.independent_subset(cycle, blocked, derive=True)
         if not subset:
             return
         d["questions"] = []
         d.pop("pending_decisions")
-        limited = Node(service, cycle, "controller", "保留待核对范围")
+        work.pop("strategy", None)
+        limited = Node(service, cycle, "controller", "独立场景分流")
         repair.note(d, limited, f"已达到两轮澄清，仅执行 {len(subset)} 项独立只读检查，存在覆盖缺口，不能准出。")
         work["requires"] = [limited.done("待核对场景不执行，计入报告")]
         if resume == "analysis":
@@ -128,7 +132,12 @@ def _decide(service, cycle, d, work, brief):
             repair.plan_independent(d, work, subset)
             d["stage"] = "review"
             return
-    if resume == "analysis":
+    if resume == "strategy":
+        design.reviewed(work)
+    elif resume == "exploration":
+        # Do not guess the URL or convert an inaccessible page to a business failure.
+        design.stop(d, work, "已核对入口目标，但当前无法唯一定位链接，未执行。")
+    elif resume == "analysis":
         if not d["criteria"] or not acceptance.valid(d):
             raise checks.NeedsInput("仍缺少可验证的操作或预期，请核对原文。")
         work["quality"].update(questions=[], criteria=d["criteria"])
@@ -139,7 +148,7 @@ def _decide(service, cycle, d, work, brief):
         plan["questions"] = []
         repair.plan(d, work, brief, plan, planner, literal=review["literal"])
         work["requires"] = [planner.done(f"已复核 {len(d['points'])} 个测试点")]
-        if not d["questions"]:
+        if not d["questions"] and not work.get("strategy"):
             d["stage"] = "generation" if work["points"] else "review"
     elif review["fixes"]:
         if "case-repair" not in cycle.get("_skills", {}):
@@ -180,7 +189,8 @@ def _analysis(service, cycle, d, work, brief):
         if not links:
             message = f"已检查授权入口，未能唯一识别可安全验证的“{topic}”链接。请提供链接名称和预期页面。"
             d.update(exploration_unresolved=True, questions=[message], summary=message)
-            quality.done(message)
+            work.update(requires=[quality.done(message), context.ref[0]], context=evidence)
+            decisions.queue(d, work, [message], resume="exploration")
             return
         d["exploration"] = dict(links=links, entry=cycle["entry_path"])
         _, drafts, cards = delegate_explore.design(d)
@@ -296,7 +306,13 @@ def _semantic(service, cycle, d, work, brief):
         for card in records:
             if card["id"] not in verdicts:
                 continue
-            acceptance.decide(brief, d["answers"], card, verdicts[card["id"]])
+            decision = verdicts[card["id"]]
+            if (decision["verdict"] == "missing" and delegate_strategy.technical(decision["reason"])
+                    and card["evidence"] and not card.get("suggested") and not decision["evidence"]):
+                # Only a request for test mechanics. Revert to exact, already located evidence;
+                # action and assertion still have to be derived and independently checked.
+                decision = dict(decision, verdict="rewrite", reason="测试步骤由 nasus 推导。")
+            acceptance.decide(brief, d["answers"], card, decision)
             text = dict(verified="语义一致", fallback="已按原文纠正", conflict="需求冲突",
                         missing="需补充业务信息", unbound="已丢弃无依据的描述，按原文重新核对")[card["status"]]
             message = f"{card['id']} · {text} · {len(card['evidence'])} 段原文"
@@ -330,11 +346,15 @@ def _semantic(service, cycle, d, work, brief):
     work.update(quality=assessment, requires=[reviewer.done(f"已核对 {len(cards)} 项验收条件和原文依据")])
     if d["questions"]:
         decisions.queue(d, work, d["questions"], resume="analysis")
+    elif not rules:
+        design.stop(d, work, "当前未提取到可核验的原文依据，未执行。可重新分析需求。")
     else:
         d["stage"] = "planning"
 
 
 def _planning(service, cycle, d, work, brief):
+    if work.get("strategy"):
+        return design.advance(service, cycle, d, work, brief)
     planner = Node(service, cycle, "generator", "测试点设计与历史复用")
     if "exploration" in d:
         _, rows, _ = delegate_explore.design(d)
@@ -398,7 +418,7 @@ def _planning(service, cycle, d, work, brief):
     if d["points"]:
         planner.output("、".join(d["points"])[:1500])
     work["requires"] = [planner.done(f"规划 {len(d['points'])} 个测试点 · 复用 {d['reused']} 条")]
-    if not d["questions"]:
+    if not d["questions"] and not work.get("strategy"):
         d["stage"] = "generation" if work["points"] else "review"
 
 
@@ -533,6 +553,9 @@ def _compile(service, cycle, d, work, brief):
     try:
         plan = checks.compile_case(service.ws, cycle, row, node.output, feedback=work.pop("feedback", ""),
                                    output_limit=work.pop("output_limit", None))
+    except checks.NeedsInput as exc:
+        work["requires"] = [node.done("未能编译该用例，核对其余场景是否独立")]
+        return design.admission_gap(service, cycle, row, exc)
     except (InvalidResult, provider.OutputTruncated) as exc:
         if isinstance(exc, provider.OutputTruncated):
             exc.node = node.ref[2]
@@ -658,6 +681,9 @@ def _tick(service, snapshot):
                 controller_plan.complete_step(cycle, stage)
         else:
             _HANDLERS[stage](*args)
+        if d["questions"] and not d.get("pending_decisions"):
+            # Local case-repair diagnostics cannot manufacture business questions.
+            design.stop(d, work, "测试设计未通过质量检查。" + d["questions"][0])
     except (InvalidResult, provider.OutputTruncated) as exc:
         if skill:
             if "case-repair" not in cycle["_skills"]:
@@ -681,6 +707,9 @@ def _tick(service, snapshot):
         current.update(delegation=d, _work=work)
         if skill:
             current["runs"][-1]["plan"] = controller_plan.plan(cycle)
+        if work.get("design_stop"):
+            state.block(db, current, work["design_stop"])
+            return None
         if d["questions"]:
             state.block(db, current, delegate_clarify.reason(d, d["questions"]), questions=d["questions"])
             return None
@@ -706,5 +735,5 @@ def advance(service, snapshot):
             if isinstance(exc, checks.RequiresNewCycle):
                 current["delegation"]["requires_new_cycle"] = True
             state.block(db, current, current["stale_reason"] or message, unknown=unknown,
-                        questions=[message] if isinstance(exc, (checks.NeedsInput, checks.RequiresNewCycle)) else [])
+                        questions=[message] if isinstance(exc, checks.RequiresNewCycle) else [])
         return None

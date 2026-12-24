@@ -11,6 +11,11 @@ export type Acceptance = {
   evidence: { quote: string; start: number; end: number; source: string }[]
 }
 
+export type DesignStrategy = {
+  id: string; status: 'designed' | 'pending' | 'unsupported'
+  source: 'local' | 'model'; reason: string; action?: string; expected?: string
+}
+
 export type PendingDecision = {
   id: string; question: string; kind: 'missing' | 'conflict'; reason: string; criteria: string[]
   options: string[]; multiple: boolean; recommendation: string
@@ -27,15 +32,18 @@ export type Delegation = {
   stage: 'analysis' | 'planning' | 'generation' | 'review' | 'admission' | 'execution'
   summary: string; risks: string[]; criteria: string[]; questions: string[]; answers: string[]
   acceptance?: Acceptance[]
+  strategies?: DesignStrategy[]
   exploration?: { entry: string; links: { name: string; path: string }[] }
   response_unknown?: boolean
   clarifications?: { stage: string; questions: string[]; answer: string; replies?: Reply[] }[]
   pending_decisions?: PendingDecision[]
   decisions?: BusinessDecision[]
   deferred_questions?: string[]
+  deferred_criteria?: { card: Acceptance; rule: string }[]
   clarification_rounds?: number
   can_continue?: boolean
   can_recheck?: boolean
+  can_redesign?: boolean
   requires_new_cycle?: boolean
   points: string[]; review: string; history_count: number; code_summary: string
   reused: number; generated: number; issue: string; include_code: boolean
@@ -96,18 +104,32 @@ export function collectReplies(items: PendingDecision[], drafts: Map<string, Rep
   })
 }
 
+// Only the host can identify an old technical question that can now be handled automatically.
+export function canRedesign(data: Delegation) {
+  return data.can_recheck === true && data.can_redesign === true && !data.response_unknown
+}
+
 export function designContinuation({ status, delegation }: Pick<Cycle, 'status' | 'delegation'>): Omit<Action, 'revision'> | undefined {
   if (status !== 'blocked' || !delegation || delegation.stage === 'execution' || delegation.requires_new_cycle) return
+  if (canRedesign(delegation)) return { action: 'continue_design' }
   if (delegation.pending_decisions?.length) return
+  if (delegation.response_unknown) return delegation.questions.length ? undefined : { action: 'retry' }
   if (delegation.can_continue === true || delegation.can_recheck === true) return { action: 'continue_design' }
   if (!delegation.questions.length) return { action: 'retry' }
 }
 
 export function preparationStatus({ status, delegation }: Pick<Cycle, 'status' | 'delegation'>) {
-  if (!delegation || delegation.stage === 'execution') return
+  if (!delegation) return
+  if (delegation.stage === 'execution') {
+    if (status === 'blocked' && delegation.deferred_questions?.length) return '覆盖不完整'
+    return
+  }
   if (delegation.requires_new_cycle) return '需重新核对范围'
   if (status !== 'blocked') return
-  if (delegation.deferred_questions?.length) return '待核对规则'
+  if (canRedesign(delegation)) return '可重新推导测试设计'
+  if (delegation.response_unknown) return '模型响应未知'
+  if (delegation.deferred_questions?.length) return delegation.questions.length ? '待核对规则' : '测试设计受限'
+  if (delegation.can_recheck && !delegation.pending_decisions?.length) return '可复核已有回答'
   if (delegation.can_continue) return '可按已有信息继续'
   if (delegation.questions.length) {
     const conflict = delegation.pending_decisions?.some(item => item.kind === 'conflict')

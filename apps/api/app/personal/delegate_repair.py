@@ -24,6 +24,8 @@ def _retry_key(d, work):
     stage = d["stage"]
     if review := work.get("clarify"):
         return "clarify:" + review["remaining"][0]["id"]
+    if pending := work.get("strategy", {}).get("remaining"):
+        return "strategy:" + pending[0]["id"]
     if work.get("semantic", {}).get("remaining"):
         return "semantic:" + work["semantic"]["remaining"][0]
     if stage == "generation" and work.get("repair"):
@@ -57,6 +59,10 @@ def compact_retry(d, work, error=None):
     split = False
     if work.get("clarify"):
         hint = "仅返回本批问题的复核结果，每项保留编号、证据和简短理由。"
+    elif design := work.get("strategy"):
+        if len(design["remaining"]) > 1 and not design.get("single"):
+            design["single"] = split = True
+        hint = "每个验收编号只给出一项设计，保留操作和逐字原文断言。"
     elif pending := work.get("semantic"):
         if len(pending["remaining"]) > 1 and not pending.get("single_left"):
             pending["single_left"] = min(SEMANTIC_BATCH, len(pending["remaining"]))
@@ -199,8 +205,12 @@ def plan(d, work, brief, plan, node, *, literal=False):
     rows = checks.historical(plan, work["context"])
     points = list(plan["points"])
     if d.get("p6") and not plan["questions"]:
+        from . import delegate_strategy
         rows, points = _group_ui(d, work, rows, points, node, literal=literal)
-        missing = []
+        # A title alone does not prove that a terse business trigger is executable.
+        inferred = {r for r in d["criteria"] if delegate_strategy.needs_design(r)}
+        points = [p for p in points if p["source"] not in inferred]
+        gaps = []
         for i, rule in enumerate(d["criteria"], 1):
             if checks.covers(rule, [*rows, *points]):
                 continue
@@ -215,13 +225,12 @@ def plan(d, work, brief, plan, node, *, literal=False):
                 rows.append(row)
                 action = "已复用匹配的已确认用例" if row.get("case_id") else "已按原文明示的 GET 请求与断言补齐用例"
                 note(d, node, f"条件 {i} 漏测，{action}。")
-            elif re.search(r"点击|填写|输入|选择|打开|勾选|清空|访问|\b(?:click|fill|open|select|GET|POST|PATCH|PUT)\b",
-                           rule, re.I):
-                points.append(dict(title=title, source=rule))
-                note(d, node, f"条件 {i} 未纳入计划，已从需求原文补入测试点。")
             else:
-                missing.append(f"第 {i} 条验收条件缺少可执行步骤，请明确操作与预期。")
-        d["questions"].extend(missing)
+                card = d["acceptance"][i - 1] if d.get("p7") else dict(id=f"AC-{i:03d}", statement=rule)
+                gaps.append(dict(id=card["id"], rule=rule, statement=card["statement"]))
+        if gaps:
+            work["strategy"] = dict(remaining=gaps, unresolved=[], objections=[], revisited=[])
+            note(d, node, "单独推导未覆盖条件的操作与断言 · " + "、".join(g["id"] for g in gaps))
     if len(rows) + len(points) > 50:
         raise checks.NeedsInput("生成范围超过 50 条，请拆分需求或明确本轮范围。")
     _prepared(d, work, rows, points, node)
@@ -383,7 +392,7 @@ def target(d, work, issues, node):
         # The rejected points cannot enter the clarification cache, even if
         # their original titles and source fragments stay exactly the same.
         work["rejected"] = list(groups)
-        work["requires"] = [node.done("已标记待重新生成的测试点，等待补充信息")]
+        work["requires"] = [node.done("未通过用例质量检查，保留问题与原始依据")]
         return
     names = [p for p, _ in groups]
     work["repair"] = [dict(title=name, source=source) for name, source in groups]

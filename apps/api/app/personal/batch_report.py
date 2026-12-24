@@ -37,7 +37,7 @@ def item(pin, cycle, stale):
                 report_id=report["id"] if report else "", eligible=bool(report and report["eligible"]),
                 case_total=total, passed=report["passed"] if report else 0, failed=report["failed"] if report else 0,
                 unverified=report["unverified"] if report else total, reused=len(sources),
-                reuse_sources=list(dict.fromkeys(sources)), criteria_total=len(d["criteria"]),
+                reuse_sources=list(dict.fromkeys(sources)), criteria_total=len(d["criteria"]) + len(d.get("deferred_criteria", [])),
                 criteria_passed=sum(c["status"] == "passed" for c in coverage),
                 criteria_checked=sum(c["status"] in ("passed", "failed") for c in coverage),
                 open_issues=len(cycle["issues"]) - closed, closed_issues=closed)

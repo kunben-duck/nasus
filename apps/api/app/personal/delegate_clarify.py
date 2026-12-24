@@ -88,13 +88,18 @@ def navigation_questions(cycle, rows, questions):
 
 def pending(d, questions, brief, node):
     """Never guess an expected result, dismiss a mixed question, or grant a permission."""
-    if not d.get("p6") or not questions or not d["criteria"]:
+    if not d.get("p6") or not questions:
         return questions
+    from .delegate_strategy import technical
     decisions = []
     remaining = {}
     for question in questions:
         text = _template(question)
-        if (_REPORT.fullmatch(text) and re.search("格式|模板|样式|排版|字段名|字段命名", text)
+        if technical(question):
+            decisions.append("测试操作和执行步骤由 nasus 设计，继续核对原文和覆盖。")
+        elif not d["criteria"]:
+            remaining.setdefault(key(question), question)
+        elif (_REPORT.fullmatch(text) and re.search("格式|模板|样式|排版|字段名|字段命名", text)
                 and not re.search("报告|报表|模板|report", brief, re.I)):
             decisions.append("使用本机测试报告的默认格式")
         elif _ENTRY.fullmatch(text) and not re.search(r"基址|环境地址|入口地址|https?://", brief, re.I):
@@ -115,7 +120,6 @@ def reason(d, questions):
         return "已完成两轮澄清，仍有待核对规则，暂时无法分离可独立执行的场景。已有决定保留，可按需补充。"
     if d.get("pending_decisions") and any(r.get("replies") for r in d.get("clarifications", [])):
         return "已保留逐题回答，仅列出仍影响执行或判断的业务信息和冲突。"
-    answered = {key(q) for turn in d.get("clarifications", []) for q in turn["questions"]}
-    if any(key(q) in answered for q in questions):
-        return "已核对之前的回答，仍无法确定以下规则。请直接写出完整的操作、数据和预期，避免重复提交相同回答。"
+    if d.get("clarifications"):
+        return "已保留之前的回答，请只补充仍未确定的业务规则。"
     return "以下信息会影响执行或结果判定，补充后将继续核对。"

@@ -249,7 +249,12 @@ def detail(db, project, identifier):
         if delegate_store.can_continue(cycle):
             cycle["delegation"].update(can_continue=True, issue="现有需求已明确测试操作和预期，无需继续回答下列问题。")
         elif delegate_store.can_recheck(cycle):
-            cycle["delegation"].update(can_recheck=True, issue="检测到旧版澄清记录，可直接复核之前的回答，无需重复填写。")
+            d = cycle["delegation"]
+            if delegate_store.design_gap(d):
+                d.update(can_recheck=True, can_redesign=True,
+                         issue="旧版未能补齐测试步骤，可沿用已有回答重新推导操作与断言。")
+            else:
+                d.update(can_recheck=True, issue="检测到旧版澄清记录，可直接复核之前的回答，无需重复填写。")
     return {k: v for k, v in cycle.items() if not k.startswith("_")}
 
 

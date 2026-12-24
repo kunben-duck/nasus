@@ -4,7 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 import re
 
-from . import delegate_clarify, delegate_contract, delegate_coverage, delegate_http
+from . import cycle_intent, delegate_clarify, delegate_contract, delegate_coverage, delegate_http
 from .storage import Conflict
 
 MAX_ROUNDS = 2
@@ -247,7 +247,7 @@ def apply(d, pending, item, result, node):
     node.output(f"{item['id']} · {label} · {reason[:160]}")
 
 
-def independent_subset(cycle, pending):
+def independent_subset(cycle, pending, *, derive=False):
     """Defer only isolated scenarios. No inferred writes, global ambiguity or shared requests."""
     d = cycle["delegation"]
     if (cycle["allow_writes"] or not all(p["criteria"] for p in pending)
@@ -269,10 +269,32 @@ def independent_subset(cycle, pending):
             deferred.append(dict(card=card, rule=rule))
             continue
         try:
-            content = delegate_http.explicit_read(rule, brief, rule) or delegate_contract._ui(rule)
+            if derive:
+                from . import delegate_strategy
+                content = delegate_strategy.local(rule, brief, rule)
+            else:
+                content = delegate_http.explicit_read(rule, brief, rule) or delegate_contract._ui(rule)
         except ValueError:
             content = None
-        if not content or len(rule) > 2000 or brief.count(content["steps"][0]["action"]) != 1:
+        if not content or len(rule) > 2000:
+            deferred.append(dict(card=card, rule=rule))
+            continue
+        action = content["steps"][0]["action"]
+        # /items/10 and /items/1 have different targets. A repeated identical
+        # request across independent lines cannot be isolated this way.
+        if action.startswith("GET "):
+            unique = len(re.findall(re.escape(action) + r"(?=$|[\s，,。;；])", brief)) == 1
+        else:
+            # Compare the actual targets, not the wording of the action. “查询后”
+            # and “点击查询按钮” can point to the same disputed interaction.
+            try:
+                ops = cycle_intent.plan(content, cycle["entry_path"])[1:]
+            except ValueError:
+                ops = []
+            names = [op["selector"] or op["path"] for op in ops if not op["action"].startswith("expect_")]
+            other = brief.replace(rule, "", 1).casefold()
+            unique = (bool(names) and all(name and name in rule and name.casefold() not in other for name in names))
+        if not unique:
             deferred.append(dict(card=card, rule=rule))
             continue
         kept.append(card)

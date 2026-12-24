@@ -274,7 +274,8 @@ def _coverage(cycle, assessed, blockers):
     brief = "\n".join([d.get("requirement", ""), *d["answers"]])
     rows = [dict(source=c.get("basis", ""), content=c["content"]) for c in cases]
     if d.get("deferred_questions") or d.get("deferred_criteria"):
-        blockers.append("存在待核对的业务规则和覆盖缺口，不能准出")
+        blockers.append("存在未验证的验收条件和覆盖缺口，不能准出")
+    deferred = [dict(criterion=item["rule"], checks=[], status="unverified") for item in d.get("deferred_criteria", [])]
     bindings = delegate_coverage.links(rules, rows)
     if "exploration" in d:
         try:
@@ -298,7 +299,7 @@ def _coverage(cycle, assessed, blockers):
             or not cycle_runner._same(expected, d.get("coverage"))
             or not complete):
         blockers.append("验收条件与用例步骤的关联缺失或已变化")
-        return [dict(criterion=rule, checks=[], status="unverified") for rule in rules]
+        return [dict(criterion=rule, checks=[], status="unverified") for rule in rules] + deferred
     evidence = {}
     for case, row, status, _ in assessed:
         for step, indices in _assertions(cycle, case).items():
@@ -314,7 +315,7 @@ def _coverage(cycle, assessed, blockers):
         rule["status"] = _status([c["status"] for c in rule["checks"]])
         if rule["status"] != "passed":
             blockers.append(f"验收条件 {i} {_STATUS[rule['status']]}")
-    return expected
+    return expected + deferred
 
 
 def _delegated_scope(cycle, coverage):
@@ -333,6 +334,13 @@ def _delegated_scope(cycle, coverage):
             source = dict(user="用户确认", requirement="需求原文", history="历史澄清", automatic="自主处理")
             status = dict(resolved="已解决", excluded="已排除", superseded="已更新", pending="待核对")
             lines.append(_row(r["id"], r["question"], r["answer"], source[r["source"]], status[r["status"]]))
+    if d.get("strategies"):
+        lines.extend(["", "### 自主测试设计与策略推导", "",
+                      "| 条件 | 来源 | 设计状态 | 操作 | 预期 | 说明 |", "| --- | --- | --- | --- | --- | --- |"])
+        for item in d["strategies"]:
+            status = dict(designed="已设计", pending="待复核", unsupported="执行受限")
+            lines.append(_row(item["id"], "本机" if item["source"] == "local" else "模型",
+                              status[item["status"]], item.get("action", ""), item.get("expected", ""), item["reason"]))
     if d.get("deferred_questions"):
         lines.extend(["", "### 待核对规则与覆盖缺口", ""])
         lines.extend("- " + _md(question) for question in d["deferred_questions"])
@@ -358,8 +366,11 @@ def _delegated_scope(cycle, coverage):
         lines.extend(["", "### 验收条件与断言证据", "",
                       "| 序号 | 验收条件 | 结论 | 用例 | 原步骤 | 本轮断言步骤 | 断言结果 |",
                       "| --- | --- | --- | --- | --- | --- | --- |"])
+        identities = [card["id"] for card in d.get("acceptance", [])]
+        identities.extend(r["card"]["id"] for r in d.get("deferred_criteria", []))
         for i, item in enumerate(coverage, 1):
-            fields = (i, item["criterion"], _STATUS[item["status"]])
+            label = identities[i - 1] if d.get("deferred_criteria") and i <= len(identities) else i
+            fields = (label, item["criterion"], _STATUS[item["status"]])
             if not item["checks"]:
                 lines.append(_row(*fields, "无有效关联", "—", "—", "未验证"))
             for check in item["checks"]:
