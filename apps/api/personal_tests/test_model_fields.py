@@ -96,10 +96,10 @@ class ModelFieldsTests(unittest.TestCase):
         self.assertNotIn("private", text)
 
     def test_forbidden_or_hidden_fields_take_precedence_over_projection_and_repair(self):
-        for metadata in (dict(sign=True), dict(autoSign=True), dict(allow_writes=True),
-                         dict(browserAuthorized=True), dict(execute_now=True), dict(tool_calls=[]),
+        for metadata in (dict(sign=True), dict(autoSign=True), dict(allow_writes="private"),
+                         dict(browserAuthorized=1), dict(authorization="private"), dict(token="private"),
                          {"准出": True}, dict(api_key="private"), dict(script="private"),
-                         dict(actions=["private"]), dict(notes=self.args[1]), dict(source="<think>private</think>")):
+                         dict(notes=self.args[1]), dict(source="<think>private</think>")):
             self.reply(dict(summary="完成", issues=[], notes=[dict(details=metadata)]))
             with self.subTest(metadata=metadata), self.assertRaises(provider.ModelError) as raised:
                 delegate_model.review(*self.args, RULE, [ROW])

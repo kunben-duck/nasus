@@ -6,7 +6,7 @@ import re
 from . import (controller_plan, cycle_intent, delegate_checks as checks, delegate_decisions as decisions,
                delegate_dependencies,
                delegate_http, delegate_preflight, delegate_repair as repair, delegate_store, delegate_strategy as strategy)
-from .agent_generation import InvalidResult
+from .agent_generation import InvalidResult, ReviewObjection, UnsafeProposal
 from .provider import OutputTruncated
 
 
@@ -185,6 +185,10 @@ def reviewed(work):
 
 def advance(service, cycle, d, work, brief):
     job = work["strategy"]
+    if not job["remaining"]:
+        # A failed planning slice can share a wave with genuine business questions.
+        # Resume isolation only after those questions have been independently reviewed.
+        return _finish(service, cycle, d, work)
     if "_skills" in cycle:
         controller_plan.require(cycle, "case-generation")
     if "observations" not in job:
@@ -197,15 +201,22 @@ def advance(service, cycle, d, work, brief):
             work["requires"] = [browser.done(f"获得 {len(job['observations'])} 条控件线索，未执行测试操作")]
             return
     retries = job.setdefault("corrections", {})
+    fields = job.setdefault("field_retries", {})
     first = job["remaining"][0]["id"]
     correcting = first in retries
     items = []
-    for item in job["remaining"][:1 if correcting or job.get("single") else 5]:
-        if items and item["id"] in retries:
+    for item in job["remaining"][:1 if correcting or first in fields or job.get("single") else 5]:
+        if items and (item["id"] in retries or item["id"] in fields):
             break
         items.append(item)
-    label = f"执行策略纠错 · {first}" if correcting else "自主测试设计与策略推导"
+    label = f"执行策略纠错 · {first}" if correcting or first in fields else "自主测试设计与策略推导"
     designer = _node(service, cycle, "generator", label)
+    if first in fields:
+        controller_plan.require(cycle, "case-repair")
+        fault = fields[first]
+        hint = f"{first} · 上批 {fault['path']} 未通过校验。仅按本项原文给出策略，不返回执行指令。"
+        designer.output(hint)
+        work["feedback"] = (hint + "\n" + work.get("feedback", "")).strip()
     if correcting:
         if "_skills" in cycle:
             controller_plan.require(cycle, "case-repair")
@@ -227,8 +238,30 @@ def advance(service, cycle, d, work, brief):
         try:
             replies = designer.call(strategy.design, brief, remaining, decisions.active(d),
                                     job["observations"], generator=True)
+        except UnsafeProposal as error:
+            if error.unknown or job.get("pending_objection") or "case-repair" not in cycle.get("_skills", {}):
+                raise
+            controller_plan.require(cycle, "case-repair")
+            designer = _node(service, cycle, "controller", "核对异常策略字段")
+            work.pop("field_retry", None)
+            if first not in fields:
+                # Array order is not trusted. The rejected response may have
+                # reordered IDs. Retry only this request's items, one ID at a time.
+                for item in remaining:
+                    fields[item["id"]] = dict(path=error.path, category=error.category)
+                message = "丢弃未通过校验的策略，仅按原文逐项纠错 · " + "、".join(i["id"] for i in remaining)
+                designer.diagnostic(error.path, error.category, "retry", message)
+                repair.note(d, designer, f"{error.path} · {message}")
+                work["requires"] = [designer.done("保留已核对的策略和浏览器探索结果")]
+                return
+            reason = f"策略字段 {error.path} 纠错后仍未通过校验，本场景未执行。"
+            designer.diagnostic(error.path, error.category, "isolated", f"{first} · {reason}")
+            replies = [dict(id=first, verdict="unsupported", code="strategy_field", reason=reason,
+                            suggestion="查看策略节点的异常字段，修正模型输出后重新验证。")]
         except (InvalidResult, OutputTruncated) as error:
-            if (error.unknown or repair.retry_available(d, work)
+            if isinstance(error, ReviewObjection):
+                job["pending_objection"] = True
+            if (error.unknown or job.get("pending_objection") or repair.retry_available(d, work)
                     or "case-repair" not in cycle.get("_skills", {})):
                 raise
             # No usable structured response. Subdivide once before attributing
@@ -237,9 +270,20 @@ def advance(service, cycle, d, work, brief):
                 job["single"] = True
                 return
             designer = _node(service, cycle, "controller", "隔离无效的执行策略")
+            work.pop("field_retry", None)
+            if isinstance(error, InvalidResult) and error.path:
+                designer.diagnostic(error.path, error.category, "isolated",
+                                    f"{remaining[0]['id']} · 策略字段纠错后仍无法解析，本场景未执行。")
             replies = [dict(id=remaining[0]["id"], verdict="unsupported", code="strategy_format",
                             reason="策略输出仍无法解析 · " + str(error)[:180],
                             suggestion="查看该条件的策略节点，核对模型的结构化输出。")]
+        else:
+            job.pop("pending_objection", None)
+            if first in fields:
+                previous = fields[first]
+                designer.diagnostic(previous["path"], previous["category"], "recovered",
+                                    f"{first} · 字段校验通过，继续核对原文与执行范围。")
+        fields.pop(first, None)
         proposed.update({r["id"]: dict(r, source="model") for r in replies})
     del job["remaining"][:len(items)]
     for item in items:

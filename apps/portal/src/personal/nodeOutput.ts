@@ -14,9 +14,19 @@ export type OutputEvent = {
   detail: string
 }
 
-export const cycleRoles = {
+export const cycleRoles: Record<string, string> = {
   cycle: '测试周期', executor: '用例执行', triage: '失败归因', defects: '缺陷跟踪',
   report: '测试报告', gate: '准出评估', release: '人工准出',
+  script: '脚本开发', reviewer: '复核', browser: '浏览器', controller: '主控',
+  analyst: '分析员', generator: '用例生成', tool: '工具', task: '任务',
+}
+
+// The server supplies a display-safe explanation in text. Keep the metadata
+// out of the log, even if an old or truncated activity no longer decodes.
+export function fieldNotice(detail: string) {
+  let action: unknown
+  try { action = JSON.parse(detail)?.action } catch { /* incomplete historical record */ }
+  return { kind: 'model.field', detail: '', problem: action === 'blocked' || action === 'isolated' }
 }
 
 type Subscription = {

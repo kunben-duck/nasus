@@ -30,11 +30,17 @@ def respond(url, key, body, *, on_delta=None):
     export = "点击“导出”按钮，下载文件“result.csv”。"
     dynamic = [upload, turns, export]
     if "需求质量评估" in system and user["requirement"] == "\n".join(dynamic):
-        result = dict(summary="上传、对话和导出", risks=[], questions=[], criteria=dynamic)
+        result = dict(summary="上传、对话和导出", risks=[], questions=[], criteria=dynamic,
+                      analysis="p17-private-description", tool_calls=[], metadata=dict(token_count=42), allow_writes=False)
+        if "feedback" not in user:
+            result["execute_now"] = True
+        else:
+            assert "$.execute_now" in user["feedback"]
     elif "revisable_ids" in user and turns in user["requirement"]:
         result = dict(questions=[], points=[dict(title="动态验证", source="AC-001")], reuse=[], revisions=[])
     elif "需求质量评估" in system and user["requirement"] == "\n".join([api, explicit, upload]):
-        result = dict(summary="三个独立场景", risks=[], questions=[], criteria=[api, explicit, upload])
+        result = dict(summary="三个独立场景", risks=[], questions=[], criteria=[api, explicit, upload],
+                      allow_writes=True)
     elif "revisable_ids" in user and upload in user["requirement"]:
         result = dict(questions=[], points=[dict(title="配送接口", source="AC-001")], reuse=[], revisions=[])
     elif "strategy_items" in user and upload in user["requirement"]:

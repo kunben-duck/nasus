@@ -26,6 +26,8 @@ CREATE TABLE IF NOT EXISTS cycle_output (
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 CREATE INDEX IF NOT EXISTS cycle_output_cursor ON cycle_output(task_id, seq);
+CREATE INDEX IF NOT EXISTS cycle_output_field_events ON cycle_output(task_id, item_id, seq)
+    WHERE kind='progress' AND item_id!='';
 CREATE INDEX IF NOT EXISTS cycle_output_activities ON cycle_output(task_id, run_id, activity_id)
     WHERE kind GLOB 'activity.*';
 """

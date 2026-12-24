@@ -9,9 +9,9 @@ from . import (agent_service, controller_actions, controller_plan, cycle_executi
                delegate_contract, delegate_coverage, delegate_decision_review, delegate_decisions as decisions,
                delegate_dependencies, delegate_design as design, delegate_explore, delegate_html, delegate_strategy,
                delegate_model as model, delegate_planning,
-               delegate_repair as repair, delegate_scope as scope,
-               delegate_store as state, node_output, planning, provider)
-from .agent_generation import InvalidResult, PlanFormatError, ReviewObjection, UnboundPoints
+               delegate_recovery, delegate_repair as repair, delegate_scope as scope,
+               delegate_store as state, model_diagnostics, node_output, planning, provider)
+from .agent_generation import InvalidResult, PlanFormatError, ReviewObjection, UnboundPoints, UnsafeProposal
 from .storage import Conflict, new_id
 
 
@@ -27,6 +27,15 @@ class Node:
     def output(self, text, kind="progress"):
         with self.service.ws.transaction(write=True) as db:
             execution.event(db, self.cycle, *self.ref, kind, text)
+
+    def diagnostic(self, path, category, action, reason):
+        model_diagnostics.write(self.service, self.cycle, self.ref, path, category, action, reason)
+
+    def recovered(self, work):
+        field = work.pop("field_retry", None)
+        if field and field["scope"] == repair._retry_key(self.cycle["delegation"], work):
+            self.diagnostic(field["path"], field["category"], "recovered",
+                            "重新生成的结果已通过本节点校验，继续按原范围复核。")
 
     def call(self, function, *args, generator=False, controller=False):
         ref = self.cycle["_controller" if controller else "_generator" if generator else "_model"]
@@ -48,7 +57,7 @@ class Node:
                 self.output(fields["text"])
         recorder = node_output.Recorder(self.ref[0], emit)
         recorder.protect(key)
-        with recorder.bind():
+        with recorder.bind(), model_diagnostics.bind(self.diagnostic):
             try:
                 work = self.cycle["_work"]
                 kwargs = {"feedback": work.pop("feedback", "")}
@@ -67,7 +76,9 @@ class Node:
                     kwargs["memory"] = decisions.active(self.cycle["delegation"])
                 if function in (model.quality, model.semantic, model.plan, model.review):
                     kwargs["clarifications"] = self.cycle["delegation"].get("clarifications")
-                return function(config, key, *args, **kwargs)
+                result = function(config, key, *args, **kwargs)
+                self.recovered(work)
+                return result
             except provider.OutputTruncated as exc:
                 exc.node = self.ref[2]
                 self.output(str(exc), "activity.failed")
@@ -77,7 +88,9 @@ class Node:
                 text = recorder.safe(str(exc))[:300]
                 self.output(text, "activity.failed")
                 self.cycle["_work"]["requires"] = [self.ref[0]]
-                raise type(exc)(text, unknown=exc.unknown) from None
+                failure = type(exc)(text, unknown=exc.unknown, path=exc.path, category=exc.category)
+                failure.origin = self.ref
+                raise failure from None
             except provider.ModelError as exc:
                 raise provider.ModelError(recorder.safe(str(exc))[:300], unknown=exc.unknown) from None
 
@@ -117,6 +130,7 @@ def _decide(service, cycle, d, work, brief):
         if d["clarification_rounds"] < decisions.MAX_ROUNDS:
             return
         blocked = pending + work.get("strategy", {}).get("unresolved", [])
+        blocked.extend(dict(gap, implementation=True) for gap in review.get("gaps", []))
         d["deferred_questions"] = [item["question"] for item in blocked]
         subset = [] if review.get("fixes") else decisions.independent_subset(cycle, blocked, derive=True)
         if not subset:
@@ -136,7 +150,9 @@ def _decide(service, cycle, d, work, brief):
             repair.plan_independent(d, work, subset)
             d["stage"] = "review"
             return
-    if resume == "strategy":
+    if resume == "isolated_review":
+        design.partition(service, cycle, review["gaps"])
+    elif resume == "strategy":
         design.reviewed(work)
     elif resume == "exploration":
         # Do not guess the URL or convert an inaccessible page to a business failure.
@@ -244,7 +260,7 @@ def _analysis(service, cycle, d, work, brief):
             try:
                 assessment = quality.call(model.quality, brief)
             except InvalidResult as exc:
-                if exc.unknown or isinstance(exc, ReviewObjection) or _can_retry(cycle, work):
+                if exc.unknown or isinstance(exc, (ReviewObjection, UnsafeProposal)) or _can_retry(cycle, work):
                     raise
                 assessment = acceptance.fallback(brief, d["answers"])
                 if not assessment:
@@ -301,7 +317,7 @@ def _semantic(service, cycle, d, work, brief):
         try:
             result = reviewer.call(model.semantic, brief, acceptance.items(records, ids), assessment["questions"])
         except InvalidResult as exc:
-            if exc.unknown or isinstance(exc, ReviewObjection) or _can_retry(cycle, work):
+            if exc.unknown or isinstance(exc, (ReviewObjection, UnsafeProposal)) or _can_retry(cycle, work):
                 raise
             reviewer = Node(service, cycle, "reviewer", "语义复核 · 原文回退")
             result = dict(reviews=[dict(id=i, verdict="rewrite", reason="复核格式不完整。", evidence=[])
@@ -362,7 +378,7 @@ def _planning(service, cycle, d, work, brief):
             return
     if work.get("strategy"):
         return design.advance(service, cycle, d, work, brief)
-    batched = (d.get("p7") and len(d["criteria"]) > delegate_planning.BATCH_SIZE
+    batched = (d.get("p7") and (work.get("planning_jobs") or len(d["criteria"]) > delegate_planning.BATCH_SIZE)
                and not any(k in d for k in ("exploration", "html_probe")) and not work.get("independent")
                and (work.get("planning_jobs") or repair.explicit_ui_plan(d) is None))
     if batched:
@@ -404,6 +420,17 @@ def _planning(service, cycle, d, work, brief):
                                     dict(quality=work["quality"], code=d["code_summary"],
                                          reviewed_conditions=reviewed, evidence_groups=list(acceptance.sources(d))),
                                     generator=True)
+            except UnsafeProposal as exc:
+                if (exc.unknown or _can_retry(cycle, work) or not reviewed or d["questions"] or work.get("no_plan_isolation")
+                        or "case-repair" not in cycle.get("_skills", {})):
+                    raise
+                controller_plan.require(cycle, "case-repair")
+                work.pop("field_retry", None)
+                control = Node(service, cycle, "controller", "分离受限的测试点设计")
+                control.diagnostic(exc.path, exc.category, "isolated", "已丢弃不合规建议，按验收编号分别核验。")
+                work["requires"] = [control.done("仅处理未完成的验收条件，保留原授权")]
+                delegate_planning.split_failed(cycle, exc)
+                return
             except (UnboundPoints, PlanFormatError) as exc:
                 if (exc.unknown or _can_retry(cycle, work) or not reviewed or d["questions"] or work.get("no_plan_fallback")
                         or cycle.get("allow_writes") or "case-repair" not in cycle.get("_skills", {})):
@@ -459,20 +486,7 @@ def _generation(service, cycle, d, work, brief):
     try:
         result = batch.call(model.generate, points, context, generator=True)
     except InvalidResult as exc:
-        # A malformed single-case reply can be attributed only to that exact
-        # point. A truncated reply is incomplete even after splitting the
-        # batch, so preserve its checkpoint for the normal recovery flow.
-        if (exc.unknown or isinstance(exc, ReviewObjection) or _can_retry(cycle, work)
-                or len(points) != 1 or len(d["criteria"]) < 2 or not d.get("p7")
-                or work.get("repair_queue") or "case-repair" not in cycle.get("_skills", {})):
-            raise
-        ids = [card["id"] for card, rule in zip(d["acceptance"], d["criteria"], strict=True)
-               if rule == points[0]["source"]]
-        if len(ids) != 1:
-            raise
-        reason = "当前测试点生成纠错后仍未通过 · " + str(exc)[:180]
-        return design.partition(service, cycle, [dict(criteria=ids, code="generation_format", reason=reason,
-                                                       question=ids[0] + " · " + reason)])
+        return delegate_recovery.generation(cycle, batch, exc, points)
     for message in context.get("corrections", []):
         repair.note(d, batch, message)
     rows = repair.merge(work, points, result)
@@ -488,8 +502,7 @@ def _generation(service, cycle, d, work, brief):
         work["repair_index"] += 1
         repair.next_repair(work)
         return
-    if work["cursor"] == len(work["points"]):
-        d["stage"] = "review"
+    delegate_recovery.finish_generation(service, cycle)
 
 
 def _review(service, cycle, d, work, brief):
@@ -506,16 +519,23 @@ def _review(service, cycle, d, work, brief):
     rows = work["rows"]
     if parts := work.get("review_parts"):
         offset = parts["cursor"]
-        subset = rows[offset:offset + model.REVIEW_SIZE]
+        size = 1 if parts.get("single_left") else model.REVIEW_SIZE
+        subset = rows[offset:offset + size]
         reviewer = Node(service, cycle, "reviewer", f"独立用例复核 · 第 {offset + 1} 至 {offset + len(subset)} 条")
-        result = reviewer.call(model.review, brief, subset)
-        for fix in result.get("repairs", []):
-            fix["row"] += offset
-        parts["reports"].append(result)
-        parts["cursor"] += len(subset)
-        prior = reviewer.done(result["summary"])
-        work["requires"] = [prior]
-        if parts["cursor"] < len(rows):
+        try:
+            result = reviewer.call(model.review, brief, subset)
+        except InvalidResult as exc:
+            delegate_recovery.review(cycle, reviewer, exc, subset)
+        else:
+            for fix in result.get("repairs", []):
+                fix["row"] += offset
+            parts["reports"].append(result)
+            parts["cursor"] += len(subset)
+            if parts.get("single_left"):
+                parts["single_left"] -= 1
+            prior = reviewer.done(result["summary"])
+            work["requires"] = [prior]
+        if not delegate_recovery.finish_review(service, cycle):
             return
         reports = work.pop("review_parts")["reports"]
         reviewer = Node(service, cycle, "reviewer", "合并全量覆盖复核结论")
@@ -579,7 +599,13 @@ def _review(service, cycle, d, work, brief):
         else:
             with ThreadPoolExecutor(max_workers=1, thread_name_prefix="nasus-evidence") as pool:
                 validation = pool.submit(local)
-                report = reviewer.call(model.review, brief, rows)
+                try:
+                    report = reviewer.call(model.review, brief, rows)
+                except InvalidResult as exc:
+                    validation.result()
+                    delegate_recovery.review(cycle, reviewer, exc, rows)
+                    delegate_recovery.finish_review(service, cycle)
+                    return
                 prior = validation.result()
     questions = report["issues"]
     if questions and not report.get("repairs") and "case-repair" in cycle.get("_skills", {}):
@@ -616,8 +642,10 @@ def _compile(service, cycle, d, work, brief):
     row = work["rows"][index]
     node = Node(service, cycle, "analyst", f"执行计划核验 · {index + 1}/{len(work['rows'])}")
     try:
-        plan = checks.compile_case(service.ws, cycle, row, node.output, feedback=work.pop("feedback", ""),
-                                   output_limit=work.pop("output_limit", None))
+        with model_diagnostics.bind(node.diagnostic):
+            plan = checks.compile_case(service.ws, cycle, row, node.output, feedback=work.pop("feedback", ""),
+                                       output_limit=work.pop("output_limit", None))
+        node.recovered(work)
     except checks.NeedsInput as exc:
         work["requires"] = [node.done("未能编译该用例，核对其余场景是否独立")]
         return design.admission_gap(service, cycle, row, exc)
@@ -629,10 +657,15 @@ def _compile(service, cycle, d, work, brief):
     except (InvalidResult, provider.OutputTruncated) as exc:
         if isinstance(exc, provider.OutputTruncated):
             exc.node = node.ref[2]
+        else:
+            exc.origin = node.ref
         node.output(str(exc), "activity.failed")
         work["requires"] = [node.ref[0]]
         if (not exc.unknown and len(d["criteria"]) > 1 and not _can_retry(cycle, work)
                 and "case-repair" in cycle.get("_skills", {})):
+            if getattr(exc, "path", ""):
+                node.diagnostic(exc.path, exc.category, "isolated", "本项计划无法验证，已停止该项操作。")
+            work.pop("field_retry", None)
             return design.admission_gap(service, cycle, row, exc)
         raise
     if "_skills" in cycle:
@@ -669,9 +702,16 @@ def _schedule(service, cycle, work):
              for i, (row, compiled) in enumerate(zip(work["rows"], work["plans"], strict=True), 1)]
     try:
         schedule = node.call(model.schedule, items, controller=True)
+    except (UnsafeProposal, ReviewObjection) as exc:
+        # This final scheduling node covers every case. An attempted execution
+        # or unresolved objection here cannot be attributed to one scenario.
+        node.diagnostic(exc.path, exc.category, "blocked", "全局排程包含额外指令或异议，本轮未启动执行。")
+        raise provider.ModelError(str(exc), unknown=exc.unknown) from None
     except InvalidResult as exc:
         if exc.unknown:
             raise
+        if exc.path:
+            node.diagnostic(exc.path, exc.category, "isolated", "已丢弃排序建议，按本机核验的范围调度。")
         schedule = None
     if schedule:
         work["schedule"] = schedule
@@ -784,6 +824,8 @@ def _tick(service, snapshot):
         if (stage == "planning" and not work.get("strategy") and not work.get("clarify")
                 and isinstance(exc, InvalidResult) and not isinstance(exc, (PlanFormatError, UnboundPoints))):
             work["no_plan_fallback"] = True
+            if not isinstance(exc, UnsafeProposal):
+                work["no_plan_isolation"] = True
         if not repair.format_retry(d, work, exc):
             raise
         if isinstance(exc, provider.OutputTruncated):
@@ -794,6 +836,10 @@ def _tick(service, snapshot):
         if skill:
             controller_plan.change(cycle, reason)
         retry = Node(service, cycle, "controller", "自动纠错")
+        if isinstance(exc, InvalidResult) and exc.path:
+            work["field_retry"] = dict(path=exc.path, category=exc.category, scope=repair._retry_key(d, work))
+            model_diagnostics.write(service, cycle, getattr(exc, "origin", retry.ref), exc.path,
+                                    exc.category, "retry", "已丢弃本次回复，仅重新请求未通过校验的节点。")
         repair.note(d, retry, f"自动纠错 · {note}")
         work["requires"] = [retry.done("仅重试当前节点，保留已完成的结果")]
     with service.ws.transaction(write=True) as db:
@@ -821,6 +867,9 @@ def advance(service, snapshot):
         return cycle
     except (Conflict, provider.ModelError) as exc:
         unknown = isinstance(exc, provider.ModelError) and exc.unknown
+        if isinstance(exc, InvalidResult) and exc.path and hasattr(exc, "origin") and not unknown:
+            model_diagnostics.write(service, snapshot, exc.origin, exc.path, exc.category,
+                                    "blocked", "校验未通过，已暂停当前节点。")
         message = "模型响应未知，可能已计费。未自动重试。" if unknown else str(exc)[:400]
         if isinstance(exc, provider.OutputTruncated) and exc.node:
             message = f"{exc.node} · {message}"

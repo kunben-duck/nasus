@@ -253,5 +253,7 @@ def review(config: ModelConfig, key: str, requirement: str, rows: list,
                                              output_limit=output_limit, memory=memory)
     indices = [repair.row for repair in result.repairs]
     if any(n > len(rows) for n in indices) or len(set(indices)) != len(indices):
-        raise InvalidResult("修正项 row 必须是本次 cases 从 1 开始的有效序号，同一用例的问题请合并为一项。")
+        raise agent_generation.ReviewObjection(
+            "修正项 row 必须是本次 cases 从 1 开始的有效序号，同一用例的问题请合并为一项。",
+            path="$.repairs", category="复核意见")
     return result.model_dump(exclude_unset=True)

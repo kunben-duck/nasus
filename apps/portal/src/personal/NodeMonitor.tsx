@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { cycleRoles, type OutputEvent } from './nodeOutput'
+import { cycleRoles as roles, fieldNotice, type OutputEvent } from './nodeOutput'
 import { resultLabels, runLabels, type Run as CycleRun } from './cycles'
 import { BrowserPreview } from './BrowserPreview'
 import { CycleBrowser } from './CycleBrowser'
@@ -33,6 +33,7 @@ const statuses: Record<string, string> = {
   'activity.unknown': '结果未知', 'activity.waiting': '等待中', 'activity.started': '进行中', 'activity.blocked': '已阻塞', 'activity.pending': '待开始',
 }
 const names: Record<string, string> = {
+  'model.field': '模型输出处理',
   'execution.step': '执行步骤', 'execution.result': '用例结果', 'issue.updated': '缺陷更新',
   'report.created': '报告生成', 'release.signed': '人工准出',
   'activity.started': '开始', 'activity.completed': '结束', 'activity.failed': '失败',
@@ -41,10 +42,6 @@ const names: Record<string, string> = {
   'activity.dependencies': '前置依赖', 'case.updated': '用例变更', 'script.updated': '候选脚本',
   'browser.frame': '浏览器记录', 'activity.pending': '待开始', 'activity.blocked': '已阻塞',
   'artifact.updated': '产物更新', 'output.delta': '生成中', 'output.completed': '正文',
-}
-const roles: Record<string, string> = {
-  ...cycleRoles,
-  script: '脚本开发', reviewer: '复核', browser: '浏览器', controller: '主控', analyst: '分析员', generator: '用例生成', tool: '工具', task: '任务',
 }
 const format = new Intl.DateTimeFormat('zh-CN', { hour12: false, timeStyle: 'medium' })
 function timestamp(raw: string) {
@@ -55,6 +52,7 @@ function clock(raw: string) {
   return Number.isNaN(ms) ? raw : format.format(ms)
 }
 function category(kind: string) {
+  if (kind === 'model.field') return '字段'
   if (kind.endsWith('.failed') || kind.endsWith('.unknown') || kind === 'activity.blocked' || kind === 'error') return '异常'
   if (kind.startsWith('execution.')) return '执行'
   if (kind.startsWith('issue.') || kind.startsWith('report.') || kind.startsWith('release.')) return '产物'
@@ -128,6 +126,7 @@ function activitiesAt(events: OutputEvent[], count: number) {
       if (e.kind === 'output.completed' && !e.text && !e.detail) continue
       entry = { seq: e.seq, kind: e.kind, text: e.text, created_at: e.created_at, detail: e.detail, updates: 1 }
       if (e.kind === 'execution.step') Object.assign(entry, stepEvidence(e.detail))
+      if (e.kind === 'progress' && e.item_id === 'model.field') Object.assign(entry, fieldNotice(e.detail))
       node.entries.push(entry)
       if (e.kind === 'output.delta') items.set(e.item_id, entry)
     } else {
@@ -284,9 +283,11 @@ function NodeView({ events, count, replay, selected, show }: {
       </div>
       <div className="nmPanes" data-split={panes.length === 2}>
         {panes.map((node, index) => {
-          const tabs = node.first.role === 'executor' || node.entries.some(e => e.kind === 'execution.step')
+          const baseTabs = node.first.role === 'executor' || node.entries.some(e => e.kind === 'execution.step')
             ? executionCategories : categories
-          const filter = filters.get(node.id) ?? '全部'
+          const tabs = node.entries.some(e => e.kind === 'model.field') ? [...baseTabs, '字段'] : baseTabs
+          const chosen = filters.get(node.id)
+          const filter = chosen && tabs.includes(chosen) ? chosen : '全部'
           const parent = nodes.get(node.first.parent_activity_id ?? '')
           const memory = JSON.stringify([node.id, filter, replay])
           return <section key={node.id} className="nmPane" data-side={index} aria-label={node.first.label}>

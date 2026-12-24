@@ -77,8 +77,8 @@ class PlanFieldTests(unittest.TestCase):
         self.assertEqual(self.events, [])
 
     def test_encoded_data_rechecked_before_projection_or_recovery(self):
-        for points in [json.dumps([dict(POINT, authorization=True)]),
-                       json.dumps([dict(POINT, steps=["private"])]),
+        for points in [json.dumps([dict(POINT, authorization="private")]),
+                       json.dumps([dict(POINT, script="private")]),
                        '[{"source":"\\u003cthink\\u003eprivate","title":"test"}]',
                        '[{"title":"private-\\u006bey","title":"other","source":"片段"}]']:
             with self.subTest(points=points), self.assertRaises(provider.ModelError) as exc:

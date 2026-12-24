@@ -162,10 +162,16 @@ class ModelStrategy(unittest.TestCase):
                 self.design([item()], results)
 
     def test_unauthorized_fields_and_uncertain_transport_abort(self):
-        for field in ("allow_writes", "script", "signature"):
+        for field in ("script", "signature"):
             with self.assertRaises(provider.ModelError) as caught:
                 self.design([item()], [proposal() | {field: True}])
             self.assertNotIsInstance(caught.exception, agent_generation.InvalidResult)
+        # An unsolicited boolean grant is discarded and cannot enable the write.
+        rule = 'POST /orders {"item":"A"} 返回 HTTP 201。'
+        claim = proposal('POST /orders {"item":"A"}', "HTTP 201") | dict(allow_writes=True)
+        result, = self.design([item(rule)], [claim])
+        self.assertEqual(result["verdict"], "unsupported")
+        self.assertIn("未授权", result["reason"])
         self.send.reset_mock()
         self.send.side_effect = provider.ModelError("响应未知", unknown=True)
         with self.assertRaises(provider.ModelError) as caught:

@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
-import { cycleRoles, type OutputEvent } from './nodeOutput'
+import { cycleRoles as names, type OutputEvent } from './nodeOutput'
 import './dependency-graph.css'
 
 type Props = { events: OutputEvent[]; replay: boolean; onSelect: (activityId: string) => void }
@@ -9,10 +9,6 @@ type Activity = {
   parallel: boolean; layer: number; x: number; y: number
 }
 type Link = { from: Activity; to: Activity; dependency: boolean }
-const names: Record<string, string> = {
-  ...cycleRoles, controller: '主控', analyst: '分析员', generator: '用例生成', tool: '工具', task: '任务',
-  script: '脚本开发', reviewer: '复核', browser: '浏览器',
-}
 const states: Record<string, string> = {
   'activity.started': '进行中', 'activity.completed': '已完成', 'activity.failed': '失败',
   'activity.unknown': '结果未知', 'activity.stopped': '已停止', 'activity.waiting': '等待中',

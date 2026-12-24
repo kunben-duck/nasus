@@ -3,9 +3,10 @@ const assert = require('node:assert/strict')
 const {
   fromDefaults, changeAddress, requestFor, position, latestActivities, stages, designChecks,
   clarificationHistory, collectReplies, selectReply, designContinuation, preparationStatus, sourceLines,
-  scenarioRows, hasCoverageGap,
+  scenarioRows, hasCoverageGap, diagnosticHistory,
 } = require('../../apps/portal/src/personal/delegation.ts')
 const { supportsBrowser, reportCoverage } = require('../../apps/portal/src/personal/cycles.ts')
+const { fieldNotice } = require('../../apps/portal/src/personal/nodeOutput.ts')
 
 const design = { id: 'd1', project_id: 'p1', revision: 2, mode: 'auto', status: 'draft' }
 const url = 'https://qa.example.org/app#/orders'
@@ -379,6 +380,62 @@ test('P16 lists every restricted AC ahead of surviving writes, including late ex
   assert.equal(markup.match(/无法核对条件 /g).length, 11)
   Object.assign(scenarios[0], { execution_status: 'blocked', execution_reason: '缺少可观察的回复' })
   assert.match(render(cycle), /受限场景及原因 · 12 项.*缺少可观察的回复/s)
+})
+
+test('P17 keeps different contributors and retries separate even when their paths and labels match', () => {
+  const first = { activity_id: 'a', node: '测试设计', role: 'generator', path: '$.points[0].analysis',
+    action: 'filtered', category: '冗余字段', reason: '附加说明' }
+  const second = { ...first, activity_id: 'b' }
+  const events = [first, { ...first, path: '$.points[1].analysis' }, second, { ...first, action: 'retry' },
+    { ...first, action: 'retry' }, { ...second, action: 'isolated' }, { ...first, action: 'recovered' }]
+  const { rows, counts } = diagnosticHistory(events)
+  assert.deepEqual(counts, { filtered: 3, retry: 2, isolated: 1, recovered: 1, blocked: 0 })
+  assert.deepEqual(rows.map(r => [r.event.activity_id, r.index]), [
+    ['a', 6], ['b', 5], ['a', 4], ['a', 3], ['b', 2], ['a', 0],
+  ])
+  assert.deepEqual(rows.at(-1).paths, ['$.points[0].analysis', '$.points[1].analysis'])
+  assert.equal(events[0], first)
+})
+
+test('P17 node logs classify field events without showing the internal event payload', () => {
+  for (const action of ['filtered', 'retry', 'recovered', 'blocked', 'isolated']) {
+    assert.deepEqual(fieldNotice(JSON.stringify({ action, value: 'internal' })), {
+      kind: 'model.field', detail: '', problem: action === 'blocked' || action === 'isolated',
+    })
+  }
+  assert.deepEqual(fieldNotice('{"action":'), { kind: 'model.field', detail: '', problem: false })
+})
+
+test('P17 exposes only safe diagnostic paths and explanations, linked to node output without granting a new action', async t => {
+  const render = await componentRenderer(t, 'DelegateProgress')
+  const data = { stage: 'planning', requirement: '上传后检查标题', design_revision: 1,
+    criteria: [], answers: [], questions: [], risks: [], points: [], issue: '' }
+  const cycle = { status: 'running', revision: 2, delegation: data, cases: [] }
+  const panel = () => render({ cycle, disabled: false, inspect() {} })
+  assert.doesNotMatch(panel(), /模型输出处理/)
+  data.field_diagnostics = []
+  assert.doesNotMatch(panel(), /模型输出处理/)
+  const event = { activity_id: 'a', node: '自主测试设计', role: 'generator', path: '$.strategies[2].analysis',
+    action: 'filtered', category: '附加说明', reason: '已移除多余的分析字段', value: 'private-value' }
+  data.field_diagnostics.push(event)
+  const cleaned = panel()
+  assert.match(cleaned, /模型输出处理.*已过滤 1 次.*自主测试设计.*用例生成.*附加说明.*已移除多余的分析字段.*\$\.strategies\[2\]\.analysis/s)
+  assert.doesNotMatch(cleaned, /dgFields" open|private-value|隐藏已过滤的字段|授权重试|textarea/)
+  data.field_diagnostics.push({ ...event, action: 'retry', activity_id: 'b', path: '$.items[3].steps',
+    category: '额外操作', reason: '按原范围纠正当前项' },
+  { ...event, action: 'isolated', activity_id: 'c', path: '$.items[3].steps',
+    category: '额外操作', reason: 'AC-004 未通过复核' })
+  const limited = panel()
+  assert.match(limited, /dgFields" open.*自动纠错 1 次.*已隔离 1 次.*隐藏已过滤的字段/s)
+  assert.match(limited, /查看第 3 条记录对应的自主测试设计节点输出.*AC-004 未通过复核.*\$\.items\[3\]\.steps.*按原范围纠正当前项/s)
+  assert.doesNotMatch(limited, /private-value|授权重试|textarea|允许写入/)
+  data.field_diagnostics = [{ ...event, action: 'blocked', role: 'reviewer', node: '独立复核',
+    category: '敏感字段', path: '$.headers', reason: '含受限内容，已停止自动推进' }]
+  cycle.status = 'blocked'
+  const blocked = panel()
+  assert.match(blocked, /dgFields" open.*已拦截 1 次.*独立复核.*复核.*敏感字段.*\$\.headers/s)
+  assert.equal((blocked.match(/授权重试测试准备/g) ?? []).length, 1)
+  assert.doesNotMatch(blocked, /private-value|textarea|允许写入/)
 })
 
 test('the shared progress panel presents current questions, prior replies and optional continuation separately', async t => {

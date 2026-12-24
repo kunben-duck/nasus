@@ -4,8 +4,9 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from . import (case_quality, controller_plan, cycle_execution, cycle_store, delegate_acceptance,
-               delegate_decisions, delegate_model, delegate_repair, provider)
-from .agent_generation import InvalidResult, PlanFormatError, UnboundPoints
+               delegate_checks, delegate_clarify, delegate_decisions, delegate_design, delegate_model,
+               delegate_repair, provider)
+from .agent_generation import InvalidResult, PlanFormatError, UnboundPoints, UnsafeProposal
 from .storage import Conflict
 
 BATCH_SIZE = 8
@@ -16,8 +17,7 @@ def _job(start, stop, requires):
     return dict(start=start, stop=stop, requires=requires, status="pending", attempts=0)
 
 
-def _snapshot(service, cycle, *, launching=False):
-    """Only the coordinator writes checkpoints. Preserve a concurrent pause request."""
+def _progress(cycle):
     d, work = cycle["delegation"], cycle["_work"]
     d["planning_batches"] = [
         dict(id=f"plan-{job['start'] + 1}-{job['stop']}",
@@ -26,6 +26,12 @@ def _snapshot(service, cycle, *, launching=False):
              **{k: job[k] for k in ("activity_id", "issue") if k in job})
         for job in work["planning_jobs"]
     ]
+
+
+def _snapshot(service, cycle, *, launching=False):
+    """Only the coordinator writes checkpoints. Preserve a concurrent pause request."""
+    d, work = cycle["delegation"], cycle["_work"]
+    _progress(cycle)
     with service.ws.transaction(write=True) as db:
         current = cycle_execution._current(db, cycle)
         if launching and (current["status"] != "running" or service.stop.is_set()):
@@ -49,6 +55,38 @@ def _request(node, job, brief, history, quality, groups):
     return node.call(delegate_model.plan, brief, history, context, generator=True)
 
 
+def _single_jobs(start, stop, requires, field):
+    # A JSON index identifies a proposal, not necessarily the AC at that index.
+    # Only independent single-AC responses can establish a safe failure boundary.
+    feedback = f"上批 {field['path']} 未通过校验。仅按本项原文重新设计，不返回执行指令。"
+    return [dict(_job(i, i + 1, requires), field=field, feedback=feedback, retried=True, no_fallback=True)
+            for i in range(start, stop)]
+
+
+def _isolate(job, identity):
+    reason = f"测试点字段 {job['field']['path']} 纠错后仍未通过校验，未采用该建议。"
+    job.update(status="blocked", isolated=True, issue=reason)
+    return f"{identity} · {reason} 保留其他独立场景。"
+
+
+def split_failed(cycle, error):
+    """Transfer an exhausted single planning request into the resumable wave scheduler."""
+    d, work = cycle["delegation"], cycle["_work"]
+    if error.unknown or not d.get("acceptance") or "case-repair" not in cycle.get("_skills", {}):
+        raise error
+    controller_plan.require(cycle, "case-repair")
+    field = dict(path=error.path, category=error.category)
+    jobs = _single_jobs(0, len(d["criteria"]), work["requires"], field)
+    if len(jobs) == 1:
+        job, = jobs
+        job.update(attempts=2, activity_id=work["requires"][0])
+        _isolate(job, d["acceptance"][0]["id"])
+    work["planning_jobs"] = jobs
+    work.pop("feedback", None)
+    work.pop("output_limit", None)
+    _progress(cycle)
+
+
 def _failed(cycle, job, node, error, can_repair):
     d = cycle["delegation"]
     reason = "模型响应未知，未自动重发。" if getattr(error, "unknown", False) else str(error)[:240]
@@ -59,14 +97,31 @@ def _failed(cycle, job, node, error, can_repair):
         return False
     if isinstance(error, InvalidResult) and not isinstance(error, (UnboundPoints, PlanFormatError)):
         job["no_fallback"] = True
+        if not isinstance(error, UnsafeProposal):
+            # Never hide a business objection, ambiguous decision or cross-batch reference.
+            job["no_isolation"] = True
     label = f"第 {job['start'] + 1} 至 {job['stop']} 项"
-    if isinstance(error, provider.OutputTruncated) and job["stop"] - job["start"] > 1:
+    if isinstance(error, InvalidResult) and error.path:
+        job["field"] = dict(path=error.path, category=error.category)
+    # An unsafe proposal cannot be replaced by the ordinary read-only fallback,
+    # even if the next reply has only a malformed points array.
+    separate = isinstance(error, UnsafeProposal) or (
+        isinstance(error, PlanFormatError) and error.path and (job.get("no_fallback") or cycle["allow_writes"]))
+    if separate and job.get("retried") and not job.get("no_isolation"):
+        if job["stop"] - job["start"] > 1:
+            children = _single_jobs(job["start"], job["stop"], [job["activity_id"]], job["field"])
+            jobs = cycle["_work"]["planning_jobs"]
+            pos = jobs.index(job)
+            jobs[pos:pos + 1] = children
+            note = f"{label}的 {error.path} 纠错后仍未通过校验，仅拆分该批逐项核验。"
+        else:
+            note = _isolate(job, d["acceptance"][job["start"]]["id"])
+    elif isinstance(error, provider.OutputTruncated) and job["stop"] - job["start"] > 1:
         # A truncated answer is never a plan. Split just this request and recheck both halves.
         mid = (job["start"] + job["stop"]) // 2
         children = [_job(job["start"], mid, [job["activity_id"]]), _job(mid, job["stop"], [job["activity_id"]])]
-        if job.get("no_fallback"):
-            for part in children:
-                part["no_fallback"] = True
+        for part in children:
+            part.update({k: job[k] for k in ("no_fallback", "no_isolation", "field") if k in job})
         jobs = cycle["_work"]["planning_jobs"]
         pos = jobs.index(job)
         jobs[pos:pos+1] = children
@@ -89,6 +144,33 @@ def _failed(cycle, job, node, error, can_repair):
     return True
 
 
+def _partition(service, cycle, brief, jobs):
+    """One quarantined item cannot discard a peer's valid objection or approved history."""
+    from .delegate_flow import Node
+
+    d, work = cycle["delegation"], cycle["_work"]
+    gaps = []
+    for job in jobs:
+        if not job.get("isolated"):
+            continue
+        identity = d["acceptance"][job["start"]]["id"]
+        gaps.append(dict(criteria=[identity], code="planning_field", reason=job["issue"],
+                         question=identity + " · " + job["issue"],
+                         suggestion="查看设计节点的异常字段，修正模型输出后重新验证。"))
+    work["requires"] = [job["activity_id"] if job["status"] == "completed" else job["requires"][0]
+                        for job in jobs]
+    node = Node(service, cycle, "generator", "核对独立批次与异常测试点")
+    plan = merge(d, work, node)
+    work["rows"] = delegate_checks.historical(plan, work["context"])
+    questions = delegate_clarify.pending(d, plan["questions"], brief, node)
+    work["requires"] = [node.done(f"隔离 {len(gaps)} 项异常测试点，保留其他批次的复核意见")]
+    if questions:
+        work["strategy"] = dict(remaining=[], unresolved=gaps, objections=[], revisited=[])
+        delegate_decisions.queue(d, work, questions, resume="strategy")
+        return
+    delegate_design.partition(service, cycle, gaps)
+
+
 def advance(service, cycle, brief):
     """One wave per scheduler tick. Completed siblings survive a pause, crash or blocked peer."""
     from .delegate_flow import Node
@@ -103,8 +185,11 @@ def advance(service, cycle, brief):
         work.pop("feedback", None)
         work.pop("output_limit", None)
     jobs = work["planning_jobs"]
-    todo = [job for job in jobs if "plan" not in job][:WORKERS]
+    todo = [job for job in jobs if "plan" not in job and not job.get("isolated")][:WORKERS]
     if not todo:
+        if any(job.get("isolated") for job in jobs):
+            _partition(service, cycle, brief, jobs)
+            return False
         return True
     can_repair = "case-repair" in cycle.get("_skills", {})
     if can_repair:
@@ -147,9 +232,18 @@ def advance(service, cycle, brief):
                 if not isinstance(error, (provider.ModelError, Conflict)):
                     error = provider.ModelError("本批设计中断，结果未知。", unknown=True)
                 if not _failed(cycle, job, node, error, can_repair):
+                    if isinstance(error, InvalidResult) and error.path:
+                        node.diagnostic(error.path, error.category, "blocked",
+                                        "本批校验失败，已保留通过校验的其他批次。")
                     errors.append(error)
                 else:
                     control = Node(service, dict(cycle, _work=dict(requires=[node.ref[0]])), "controller", "分批自动纠错")
+                    if isinstance(error, InvalidResult) and error.path:
+                        if job.get("isolated") or job["status"] == "fallback":
+                            control.diagnostic(error.path, error.category, "isolated", d["repairs"][-1])
+                        else:
+                            control.diagnostic(error.path, error.category, "retry",
+                                               "仅纠正本批字段，保留其他批次的结果。")
                     dependency = control.done(d["repairs"][-1])
                     for part in jobs:
                         if part is job or part["requires"] == [node.ref[0]]:
@@ -157,6 +251,9 @@ def advance(service, cycle, brief):
             else:
                 plan = future.result()
                 job.update(plan=plan, status="completed")
+                if field := job.get("field"):
+                    node.diagnostic(field["path"], field["category"], "recovered",
+                                    "本批字段校验通过，仍需核对原文、覆盖与执行授权。")
                 for point in plan["points"]:
                     node.output("新增测试点 · " + point["title"][:160])
                 node.done(f"新增 {len(plan['points'])} 项，复用 {len(plan['reuse'])} 条，"
@@ -179,6 +276,8 @@ def merge(d, work, node):
     decisions = {}
     ids = {rule: card["id"] for rule, card in zip(d["criteria"], d["acceptance"], strict=True)}
     for job in jobs:
+        if job.get("isolated"):
+            continue
         result = job["plan"]
         plan["questions"].extend(result["questions"])
         for point in result["points"]:

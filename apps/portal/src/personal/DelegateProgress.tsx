@@ -1,10 +1,11 @@
 import { useState } from 'react'
 import type { Action, Cycle } from './cycles'
+import { cycleRoles } from './nodeOutput'
 import { ClarificationPanel, DecisionHistory } from './ClarificationPanel'
 import {
-  canRedesign, clarificationHistory, designChecks, designContinuation, hasCoverageGap, position,
+  canRedesign, clarificationHistory, designChecks, designContinuation, diagnosticHistory, hasCoverageGap, position,
   scenarioRows, sourceLines, stages,
-  type Acceptance, type Delegation, type DesignCheck,
+  type Acceptance, type Delegation, type DesignCheck, type FieldDiagnostic,
 } from './delegation'
 import './delegation.css'
 
@@ -42,6 +43,48 @@ const designStatus = { designed: '已补全设计', pending: '待核对', unsupp
 const isolationStatus = { ready: '可推进', blocked: '已隔离', dependent: '前置场景受限' }
 const executionStatus = { running: '执行中', passed: '执行通过', failed: '执行失败', blocked: '执行受阻' }
 type Inspector = { inspect?: (activityId: string) => void }
+
+const fieldActions = {
+  filtered: '已过滤', retry: '自动纠错', recovered: '纠错通过', isolated: '已隔离', blocked: '已拦截',
+}
+
+function FieldDiagnostics({ events, blocked, inspect }: Inspector & { events: FieldDiagnostic[]; blocked: boolean }) {
+  const [hideFiltered, setHideFiltered] = useState(false)
+  const { counts, rows } = diagnosticHistory(events)
+  const canFilter = counts.filtered > 0 && counts.filtered < events.length
+  const expand = !!counts.isolated || (blocked && !!counts.blocked)
+  return <details className="dgHistory dgFields" open={expand}>
+    <summary><span role="status">模型输出处理
+      {Object.entries(counts).map(([action, count]) => count > 0 &&
+        <span key={action}> · {fieldActions[action as FieldDiagnostic['action']]} {count} 次</span>)}
+    </span></summary>
+    <div className="dgBody">
+      <div className="cyLine dgFilter">
+        <small>按最新记录排序。模型返回的字段不会改变本轮执行授权。</small>
+        {canFilter && <label className="cyPush"><input type="checkbox" checked={hideFiltered}
+          onChange={e => setHideFiltered(e.target.checked)} />隐藏已过滤的字段</label>}
+      </div>
+      <ol aria-label="异常字段与处理记录">
+        {rows.map(({ event, index, paths }) => {
+          const { action, activity_id, node, role, category, reason } = event
+          if (canFilter && hideFiltered && action === 'filtered') return null
+          return <li key={index} data-action={action}>
+            <div className="dgVerdict">
+              <span>{fieldActions[action]}{paths.length > 1 && ' · ' + paths.length + ' 项'}</span>
+              <strong>{node}</strong>
+              <small>{cycleRoles[role] ?? '任务'}</small>
+              {activity_id && inspect && <button className="cyLink cyPush" type="button" aria-haspopup="dialog"
+                aria-label={'查看第 ' + (index + 1) + ' 条记录对应的' + node + '节点输出'}
+                onClick={() => inspect(activity_id)}>节点输出</button>}
+            </div>
+            <p>{category}{category && reason && ' · '}{reason}</p>
+            <div className="dgPaths">{paths.map((path, i) => <code key={i}>{path}</code>)}</div>
+          </li>
+        })}
+      </ol>
+    </div>
+  </details>
+}
 
 function StrategyRow({ row, lines, inspect, steps }: Inspector & {
   row: ReturnType<typeof scenarioRows>[number]; lines: number[]; steps?: DesignCheck[]
@@ -220,6 +263,8 @@ export function DelegateProgress({ cycle, inspect, ...controls }: Controls & Ins
         {data.review && <p>交叉复核 · {data.review}</p>}
       </div>
     </details>
+    {!!data.field_diagnostics?.length && <FieldDiagnostics key={'fields-' + cycle.id} events={data.field_diagnostics}
+      blocked={needsInput} inspect={inspect} />}
     <Strategies key={cycle.id} data={data} lines={lines} inspect={inspect} checks={checks} />
     <DecisionHistory data={data} />
     {!!data.answers.length && <details className="dgHistory">

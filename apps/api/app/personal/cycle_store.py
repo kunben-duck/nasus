@@ -245,6 +245,10 @@ def stale(db, cycle):
 
 def detail(db, project, identifier):
     cycle = get(db, project, identifier)
+    if cycle.get("delegation"):
+        from . import model_diagnostics
+        if items := model_diagnostics.history(db, identifier):
+            cycle["delegation"]["field_diagnostics"] = items
     if cycle.get("delegation", {}).get("scenarios") and cycle["cases"]:
         from . import delegate_runtime
         delegate_runtime.refresh(cycle)

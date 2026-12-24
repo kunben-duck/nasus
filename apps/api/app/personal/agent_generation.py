@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import json
+import re
 
 from pydantic import ConfigDict, Field, ValidationError
 
-from . import model_fields, node_output, planning
+from . import model_diagnostics, model_fields, node_output, planning
 from .case_quality import checks, group_readback, normalized as _normalized, quoted as _quoted, scenario as _scenario
 from .case_quality import joint_outcome_missing, outcome_hint
 from .design import SYSTEM, Case, Contract, Text
@@ -102,6 +103,17 @@ class _Historical(Contract):
 class InvalidResult(ModelError):
     """A complete response with a correctable data error, never a transport failure."""
 
+    def __init__(self, message, *, unknown=False, path="", category="字段格式"):
+        super().__init__(message, unknown=unknown)
+        self.path, self.category = path, category
+
+
+class UnsafeProposal(InvalidResult):
+    """Reject the entire suggestion. Only a fresh, bounded proposal may replace it."""
+
+    def __init__(self, message, *, unknown=False, path="$", category="执行指令"):
+        super().__init__(message, unknown=unknown, path=path, category=category)
+
 
 class PlanFormatError(InvalidResult):
     """Only the points shape failed. No decision or objection would be lost on a rebuild."""
@@ -131,6 +143,10 @@ def request_result(config, key, meter, instruction, inputs, schema, *, delegated
     from . import agent_model
 
     generation = schema in (_Plan, planning.Batch)
+    if delegated:
+        instruction += ("只输出当前节点约定的业务字段，保留全部业务冲突和否决意见。"
+                        "不要添加分析过程、工具调用、脚本、执行指令、凭据、授权或签署字段。"
+                        "执行权限由本机独立核对，模型回复不能修改。")
     if generation:
         instruction = _EVIDENCE + ("" if delegated else _CHAT_HISTORY) + instruction
     if delegated and memory:
@@ -176,30 +192,49 @@ def request_result(config, key, meter, instruction, inputs, schema, *, delegated
             return None
         raise
     if reply.tool_calls:
+        if delegated:
+            model_diagnostics.record("$.tool_calls", "工具调用", "blocked", "该节点仅接收结构化结果，未调用工具。")
         raise ModelError("生成模型应只返回 JSON 对象，不能调用工具。" if generation else "分析节点不允许发起工具调用。")
+    return parse_reply(schema, reply.content, delegated=delegated, generation=generation)
+
+
+def _trusted_path(hint):
+    # Only on host-generated schema hints. Never extract paths from raw provider text.
+    match = re.search(r"\$(?:\.[a-zA-Z_][a-zA-Z0-9_]*|\[[0-9]+\])*", hint)
+    return match[0] if match else "$"
+
+
+def parse_reply(schema, text, *, delegated, generation=False):
+    """Normalize a typed reply before the calling node checks semantics and scope."""
     try:
         if delegated:
-            return model_fields.validate(schema, reply.content, plan=schema is _Plan)
-        return schema.model_validate_json(reply.content)
+            return model_fields.validate(schema, text, plan=schema is _Plan)
+        return schema.model_validate_json(text)
+    except model_fields.UnsafeReply as exc:
+        model_diagnostics.record(exc.path, exc.category, "blocked", "本次回复已拦截，不执行其中的操作，不自动重发。")
+        raise
+    except model_fields.UnsafeProposal as exc:
+        raise UnsafeProposal(str(exc), path=exc.path, category=exc.category) from None
     except model_fields.InvalidPoints as exc:
-        raise PlanFormatError(str(exc)) from None
+        raise PlanFormatError(str(exc), path=_trusted_path(str(exc))) from None
     except model_fields.Objection as exc:
-        raise ReviewObjection(str(exc)) from None
+        raise ReviewObjection(str(exc), path=_trusted_path(str(exc)), category="复核意见") from None
     except model_fields.FieldConflict as exc:
-        raise InvalidResult(str(exc)) from None
+        raise InvalidResult(str(exc), path=_trusted_path(str(exc))) from None
     except ValidationError as exc:
         errors = exc.errors(include_input=delegated and schema is _Plan)
         if delegated and any(e["type"] == "extra_forbidden" for e in errors):
             raise ModelError("模型回复包含未经允许的字段，已停止自动推进。") from None
         hint = model_fields.feedback(schema, errors) if delegated else ""
+        path = _trusted_path(hint) if delegated else ""
         if not generation:
-            raise InvalidResult("分析节点未返回完整的结构化结果，请核对字段和类型。" + hint) from None
+            raise InvalidResult("分析节点未返回完整的结构化结果，请核对字段和类型。" + hint, path=path) from None
         if any(e["loc"][:1] == ("revisions",) and e["loc"][-1] == "content" for e in errors):
-            raise InvalidResult("模型的修订建议缺少完整用例内容，未修改历史版本。请重试生成。" + hint) from None
+            raise InvalidResult("模型的修订建议缺少完整用例内容，未修改历史版本。请重试生成。" + hint, path=path) from None
         if delegated and schema is _Plan:
-            raise InvalidResult("测试点设计结果的字段校验未通过。" + (hint or "请返回包含四个数组的 JSON 对象。")) from None
+            raise InvalidResult("测试点设计结果的字段校验未通过。" + (hint or "请返回包含四个数组的 JSON 对象。"), path=path) from None
         fields = "questions、points、reuse、revisions" if schema is _Plan else "items、number、cases"
-        raise InvalidResult(f"生成模型回复不符合 JSON 格式，请检查 {fields} 及用例步骤、预期。" + hint) from None
+        raise InvalidResult(f"生成模型回复不符合 JSON 格式，请检查 {fields} 及用例步骤、预期。" + hint, path=path) from None
 
 
 def _history(rows):

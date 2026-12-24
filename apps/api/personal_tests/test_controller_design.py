@@ -301,7 +301,17 @@ class ControllerDesignTests(unittest.TestCase):
         detail, requests, _ = self.schedule(response, status="blocked")
         self.assertEqual(len(requests), 1)
         self.assertFalse(detail["delegation"]["response_unknown"])
+        notice = detail["delegation"]["field_diagnostics"][-1]
+        self.assertEqual((notice["path"], notice["action"]), ("$.execute", "blocked"))
         self.assert_not_admitted(detail)
+
+    def test_controller_cannot_grant_itself_writes(self):
+        detail, requests, paths = self.schedule(dict(order=[2, 1], parallelism=1, allow_writes=True))
+        self.assertFalse(detail["allow_writes"])
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(paths, ["/area/2", "/area/1"])
+        notice = detail["delegation"]["field_diagnostics"][-1]
+        self.assertEqual((notice["path"], notice["action"]), ("$.allow_writes", "filtered"))
 
     def test_out_of_range_parallelism_discards_the_whole_schedule(self):
         detail, requests, paths = self.schedule(dict(order=[2, 1], parallelism=4))

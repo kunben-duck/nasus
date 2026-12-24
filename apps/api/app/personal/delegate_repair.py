@@ -29,18 +29,22 @@ def _retry_key(d, work):
     if work.get("semantic", {}).get("remaining"):
         return "semantic:" + work["semantic"]["remaining"][0]
     if stage == "review" and "review_parts" in work:
-        return f"review:{work['review_parts']['cursor']}:{int(bool(work.get('repaired')))}"
+        parts = work["review_parts"]
+        prefix = "review:single" if parts.get("single_left") else "review"
+        return f"{prefix}:{parts['cursor']}:{int(bool(work.get('repaired')))}"
     if stage == "generation" and work.get("repair"):
         return f"repair:{work['repair_index']}" if work.get("repair_index") else "repair"
     if stage == "admission":
         return f"admission:{len(work['plans'])}"
+    if stage == "generation" and work.get("field_split") and work.get("single_left"):
+        return f"generation:single:{work['cursor']}"
     return f"generation:{work['cursor']}" if stage == "generation" else stage
 
 
 def _budget(key):
     # Preserve the original shared design budget, with separate bounded
     # allowances for additional batches, the targeted batch and UI compilation.
-    if key.startswith(("review:", "repair:", "strategy:")):
+    if key.startswith(("review:", "repair:", "strategy:", "generation:single:")):
         return key
     if key == "repair" or key.startswith("admission:"):
         return key.partition(":")[0]

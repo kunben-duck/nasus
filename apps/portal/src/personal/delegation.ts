@@ -21,6 +21,13 @@ export type DesignStrategy = {
   code?: string; suggestion?: string; attempts?: number; activity_id?: string; history?: StrategyAttempt[]
 }
 
+// The host emits sanitized paths and fixed explanations, never the model's field values.
+export type FieldDiagnostic = {
+  activity_id: string; node: string; role: string; path: string; category: string
+  action: 'filtered' | 'retry' | 'isolated' | 'blocked' | 'recovered'
+  reason: string
+}
+
 export type Scenario = {
   id: string; rule: string; depends_on: string[]; status: 'ready' | 'blocked' | 'dependent'
   access?: 'read' | 'write' | 'unknown'
@@ -51,6 +58,7 @@ export type Delegation = {
   summary: string; risks: string[]; criteria: string[]; questions: string[]; answers: string[]
   acceptance?: Acceptance[]
   strategies?: DesignStrategy[]
+  field_diagnostics?: FieldDiagnostic[]
   scenarios?: Scenario[]
   planning_batches?: PlanningBatch[]
   exploration?: { entry: string; links: { name: string; path: string }[] }
@@ -74,6 +82,25 @@ export type Delegation = {
 
 export function hasCoverageGap(data?: Delegation) {
   return !!(data?.deferred_questions?.length || data?.deferred_criteria?.length)
+}
+
+export function diagnosticHistory(events: FieldDiagnostic[]) {
+  const counts = { filtered: 0, retry: 0, recovered: 0, isolated: 0, blocked: 0 }
+  const rows: { event: FieldDiagnostic; index: number; paths: string[] }[] = []
+  for (const [index, event] of events.entries()) {
+    counts[event.action]++
+    // Combine adjacent passive cleanups only. Parallel nodes and reattempts
+    // can share both their label and their JSON path.
+    const last = rows.at(-1)
+    if (event.action === 'filtered' && event.activity_id && last?.event.action === 'filtered'
+        && last.event.activity_id === event.activity_id && last.event.category === event.category
+        && last.event.reason === event.reason) {
+      last.paths.push(event.path)
+    } else {
+      rows.push({ event, index, paths: [event.path] })
+    }
+  }
+  return { counts, rows: rows.reverse() }
 }
 
 // Strategy retries and isolated criteria can both arrive out of order. Use the

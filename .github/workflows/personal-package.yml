@@ -14,9 +14,11 @@ on:
       - scripts/personal_entry.py
       - apps/api/app/personal/delegate*.py
       - apps/api/app/personal/agent_generation.py
-      - apps/api/app/personal/model_fields.py
+      - apps/api/app/personal/model_field*.py
+      - apps/api/app/personal/model_diagnostics.py
       - apps/api/personal_tests/test_delegate*.py
       - apps/api/personal_tests/test_p16*.py
+      - apps/api/personal_tests/test_p17*.py
       - apps/api/personal_tests/test_p14*.py
       - apps/api/personal_tests/test_p10_independent.py
       - apps/api/personal_tests/test_model_fields.py
@@ -142,6 +144,12 @@ jobs:
           if (-not (Test-Path -LiteralPath $chrome -PathType Leaf)) { throw 'Missing Chrome or Edge' }
           $env:NASUS_PERSONAL_CHROMIUM = $chrome
           python -m unittest discover -v -s apps/api/personal_tests -p 'test_p16*.py'
+      - name: Check P17 model field normalization, correction and isolated recovery
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+        run: python -m unittest discover -v -s apps/api/personal_tests -p 'test_p17*.py'
       - name: Test Windows startup, design inference, browser self-check, login, clarification, automatic regression and signoff
         if: runner.os == 'Windows'
         env:

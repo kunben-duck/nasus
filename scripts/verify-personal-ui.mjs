@@ -321,6 +321,8 @@ async function verifyIsolation(api, url, savedPath) {
   const d = detail.delegation
   assert.equal(detail.status, 'blocked', JSON.stringify(d))
   assert.equal(d.stage, 'execution', JSON.stringify(d))
+  assert.equal(detail.allow_writes, false)
+  assert.ok(d.field_diagnostics.some(r => r.action === 'filtered' && r.path === '$.allow_writes'))
   assert.deepEqual(d.questions, [])
   assert.deepEqual(d.scenarios.map(s => s.execution_status ?? s.status), ['passed', 'passed', 'blocked'])
   const strategy = d.strategies.find(s => s.id === 'AC-002')
@@ -395,6 +397,15 @@ async function verifyDynamic(api, url, savedPath) {
     assert.ok(batch.at(-1).seq > batch[0].seq)
   }
   if (!previous) assert.ok(events.some(e => e.kind === 'progress' && e.text.includes('合成测试文件')))
+  assert.equal(detail.allow_writes, true)
+  const notices = detail.delegation.field_diagnostics
+  for (const [action, path] of [['filtered', '$.analysis'], ['retry', '$.execute_now'], ['recovered', '$.execute_now']]) {
+    const notice = notices.find(n => n.action === action && n.path === path)
+    assert.ok(notice && events.some(e => e.activity_id === notice.activity_id && e.item_id === 'model.field'))
+  }
+  assert.ok(!JSON.stringify([detail, events]).includes('p17-private-description'))
+  console.log('Passed', process.platform, savedPath ? mode + ' authorized retest' : 'source',
+    'P17 field filtering, autonomous correction, unchanged grants, private values omitted and node replay')
   for (const scene of detail.delegation.scenarios) {
     assert.equal(scene.execution_status, 'passed')
     assert.ok(events.some(e => e.kind === 'execution.step' && e.activity_id === scene.activity_id))
