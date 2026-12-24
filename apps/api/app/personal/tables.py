@@ -5,6 +5,7 @@ import csv
 import hashlib
 import io
 import json
+from contextlib import contextmanager
 from pathlib import Path
 
 from pydantic import Field, ValidationError
@@ -35,21 +36,37 @@ class ImportCases(Selection):
     project: str = Field(min_length=1, max_length=80)
 
 
-def clean_cell(value):
-    return "" if value is None else str(value).strip()
+def _clean_row(values):
+    row = ["" if value is None else str(value).strip() for value in values]
+    while row and not row[-1]:
+        row.pop()
+    return row
 
 
+class _FormulaError(Conflict):
+    """Reject the source even if a different mapping could ignore the formula."""
+
+
+def _excel_rows(selected):
+    # Excel dimensions can include formatted blank cells, or omit real data.
+    # Let each row determine its own width instead of padding a whole rectangle.
+    selected.reset_dimensions()
+    for line, row in enumerate(selected.iter_rows(), 1):
+        if not row:
+            continue
+        if any(cell.data_type == "f" for cell in row):
+            raise _FormulaError(f"第 {line} 行含公式，请先将公式转换为值。")
+        yield line, _clean_row(cell.value for cell in row)
+
+
+@contextmanager
 def table_rows(ext, data, sheet):
-    rows = []
     if ext == ".csv":
         if sheet not in (None, "CSV"):
             raise Conflict("CSV 文件没有其他工作表。")
         reader = csv.reader(io.StringIO(decode_text(data), newline=""), strict=True)
-        for i, row in enumerate(reader):
-            if i > 3000 or len(row) > 64:
-                raise Conflict("表格请控制在 3000 行数据、64 列以内。")
-            rows.append([clean_cell(value) for value in row])
-        return ["CSV"], rows
+        yield ["CSV"], ((i, _clean_row(row)) for i, row in enumerate(reader, 1))
+        return
     from openpyxl import load_workbook
     book = load_workbook(io.BytesIO(data), read_only=True, keep_links=False)
     try:
@@ -58,16 +75,7 @@ def table_rows(ext, data, sheet):
             raise Conflict("未找到工作表。")
         if sheet and sheet not in sheets:
             raise Conflict("工作表不存在。")
-        selected = book[sheet or sheets[0]]
-        if (selected.max_column or 0) > 64 or (selected.max_row or 0) > 3001:
-            raise Conflict("工作表请控制在 3000 行数据、64 列以内。")
-        for i, row in enumerate(selected.iter_rows()):
-            if i > 3000 or len(row) > 64:
-                raise Conflict("工作表超过行列限制。")
-            if any(c.data_type == "f" for c in row):
-                raise Conflict(f"第 {i+1} 行含公式，请先将公式转换为值。")
-            rows.append([clean_cell(c.value) for c in row])
-        return sheets, rows
+        yield sheets, _excel_rows(book[sheet or sheets[0]])
     finally:
         book.close()
 
@@ -94,7 +102,7 @@ def steps_from_cells(action, expected, explicit, line):
 
 
 def parse_cases(rows, columns):
-    cases = []
+    previous = None
     seen = set()
     missing = sorted(REQUIRED - columns.keys())
     if missing:
@@ -110,9 +118,8 @@ def parse_cases(rows, columns):
         title = record["title"]
         steps = steps_from_cells(record["action"], record["expected"], order, line)
         if order and int(order) > 1:
-            if not cases or not number or cases[-1]["number"] != number:
+            if not previous or not number or previous["number"] != number:
                 raise Conflict(f"第 {line} 行缺少同编号的前一步。")
-            previous = cases[-1]
             if int(order) != len(previous["steps"]) + 1 or any(
                     record.get(k) and record[k] != previous[k]
                     for k in ("title", "precondition", "point", "reference")):
@@ -121,48 +128,80 @@ def parse_cases(rows, columns):
             continue
         if number and number in seen:
             raise Conflict(f"第 {line} 行编号重复。多行用例请映射步骤序号列。")
-        seen.add(number)
+        if number:
+            seen.add(number)
         if not title or len(title) > 2000 or len(number) > 200:
             raise Conflict(f"第 {line} 行标题为空或字段超长。")
-        cases.append({"number": number, "reference": record.get("reference", ""),
-                      "point": record.get("point") or "历史用例", "title": title,
-                      "precondition": record.get("precondition", ""), "steps": steps, "row": line})
-    if not cases:
+        if previous:
+            yield _validated(previous)
+        previous = {"number": number, "reference": record.get("reference", ""),
+                    "point": record.get("point") or "历史用例", "title": title,
+                    "precondition": record.get("precondition", ""), "steps": steps, "row": line}
+    if not previous:
         raise Conflict("未找到用例数据。")
-    for item in cases:
-        try:
-            Case(**{k: item[k] for k in ("title", "steps", "precondition")})
-        except ValidationError:
-            raise Conflict(f"第 {item['row']} 行字段过长、步骤为空或超过 16 步。") from None
-        if max(len(item["point"]), len(item["reference"])) > 2000:
-            raise Conflict(f"第 {item['row']} 行需求或测试点超过 2000 字。")
-    return cases
+    yield _validated(previous)
+
+
+def _validated(item):
+    try:
+        Case(**{k: item[k] for k in ("title", "steps", "precondition")})
+    except ValidationError:
+        raise Conflict(f"第 {item['row']} 行字段过长、步骤为空或超过 16 步。") from None
+    if max(len(item["point"]), len(item["reference"])) > 2000:
+        raise Conflict(f"第 {item['row']} 行需求或测试点超过 2000 字。")
+    return item
+
+
+def _data_rows(entries, headers, sample):
+    for line, row in entries:
+        if not row:
+            continue
+        # Retain the original indices of unnamed columns with data further down.
+        if len(row) > len(headers):
+            headers.extend([""] * (len(row) - len(headers)))
+        if len(sample) < 4:
+            sample.append(row)
+        yield line, row
 
 
 def table_preview(ext, data, selection=None, *, commit=False):
     selection = selection or Selection()
-    sheets, entries = table_rows(ext, data, selection.sheet)
-    rows = [(i, row) for i, row in enumerate(entries, 1) if any(row)]
-    if not rows:
-        if not commit and len(sheets) > 1:
-            return {"headers": [], "columns": {}, "sheets": sheets, "sheet": selection.sheet or sheets[0],
-                    "sample": [], "issue": "当前工作表为空，请选择其他工作表。", "count": 0, "examples": []}
-        raise Conflict("表格为空。")
-    _, headers = rows[0]
-    columns = selection.columns if selection.columns is not None else infer_columns(headers)
-    if any(k not in HEADERS or i < 0 or i >= len(headers) for k, i in columns.items()):
-        raise Conflict("列映射无效。")
-    result = {"headers": headers, "columns": columns, "sheets": sheets,
-              "sheet": selection.sheet or sheets[0], "sample": [row for _, row in rows[1:5]]}
-    try:
-        cases = parse_cases(rows[1:], columns)
-    except Conflict as exc:
-        if commit:
+    with table_rows(ext, data, selection.sheet) as (sheets, entries):
+        headers = next((row for _, row in entries if row), None)
+        if headers is None:
+            if not commit and len(sheets) > 1:
+                return {"headers": [], "columns": {}, "sheets": sheets, "sheet": selection.sheet or sheets[0],
+                        "sample": [], "issue": "当前工作表为空，请选择其他工作表。", "count": 0, "examples": []}
+            raise Conflict("表格为空。")
+        columns = selection.columns if selection.columns is not None else infer_columns(headers)
+        if any(k not in HEADERS or i < 0 for k, i in columns.items()):
+            raise Conflict("列映射无效。")
+        sample, cases = [], []
+        rows = _data_rows(entries, headers, sample)
+        count, issue = 0, None
+        try:
+            for case in parse_cases(rows, columns):
+                count += 1
+                if commit or count <= 3:
+                    cases.append(case)
+        except _FormulaError:
             raise
-        return {**result, "issue": str(exc), "count": 0, "examples": []}
-    if commit:
-        return cases
-    return {**result, "count": len(cases), "examples": cases[:3]}
+        except Conflict as exc:
+            issue = exc
+            # An incomplete mapping still needs the full width and formula check.
+            for _ in rows:
+                pass
+        if any(i >= len(headers) for i in columns.values()):
+            raise Conflict("列映射无效。")
+        if commit:
+            if issue:
+                raise issue
+            return cases
+        result = {"headers": headers, "columns": columns, "sheets": sheets,
+                  "sheet": selection.sheet or sheets[0], "sample": sample}
+        if issue:
+            return {**result, "issue": str(issue), "count": 0, "examples": []}
+        return {**result, "count": count, "examples": cases}
 
 
 def spreadsheet(workspace, source, selection, key=None):

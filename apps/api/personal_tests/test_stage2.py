@@ -147,6 +147,60 @@ class Files(unittest.TestCase):
         self.assertNotIn("expected", duplicate["columns"])
         self.assertEqual(duplicate["count"], 0)
 
+    def test_large_case_tables_preview_remap_and_import_through_last_step(self):
+        # Leave the final header blank so it must remain available for manual mapping.
+        book = Workbook()
+        sheet = book.active
+        sheet.append(["编号", "标题", "步骤序号", "操作步骤"] + [None] * 60 + ["预期结果"])
+        lines = ["编号,标题,步骤序号,操作步骤" + "," * 61 + "预期结果"]
+        for i in range(1, 3003):
+            sheet.append([f"T{i}", f"标题{i}", 1, "查询"] + [None] * 60 + ["出现结果", "结果可见"])
+            lines.append(f"T{i},标题{i},1,查询" + "," * 61 + "出现结果,结果可见")
+        sheet.append(["T3002", None, 2, "返回"] + [None] * 60 + ["结束", "回到列表"])
+        lines.append("T3002,,2,返回" + "," * 61 + "结束,回到列表")
+        buf = io.BytesIO()
+        book.save(buf)
+        for ext, data in (("xlsx", buf.getvalue()), ("csv", "\n".join(lines).encode())):
+            with self.subTest(ext=ext):
+                table = preview(self.ws, "大表." + ext, data)
+                self.assertEqual(table["columns"]["expected"], 64)
+                self.assertEqual((table["count"], len(table["sample"]), len(table["examples"])), (3002, 4, 3))
+                self.assertEqual(len(table["headers"]), 66)
+                columns = {**table["columns"], "expected": 65}
+                remapped = spreadsheet(self.ws, table["id"], Selection(columns=columns))
+                self.assertEqual(remapped["examples"][0]["steps"][0]["expected"], "结果可见")
+                result = spreadsheet(self.ws, table["id"], ImportCases(project=ext, columns=columns), ext)
+                saved = self.ws.detail(result["id"])["points"][0]["cases"]
+                self.assertEqual(len(saved), 3002)
+                self.assertEqual(saved[-1]["source_row"], 3003)
+                self.assertEqual(saved[-1]["versions"][0]["steps"][-1], {"action": "返回", "expected": "回到列表"})
+
+    def test_sparse_excel_preserves_line_numbers_and_checks_unmapped_formulas(self):
+        book = Workbook()
+        s = book.active
+        s.append(["标题", "步骤", "预期"])
+        s["XFD1"].number_format = "0.00"
+        s["A5008"], s["B5008"], s["C5008"] = "稀疏", "点击", "完成"
+        s["XFD10000"].number_format = "0.00"
+        buf = io.BytesIO()
+        book.save(buf)
+        table = preview(self.ws, "sparse.xlsx", buf.getvalue())
+        self.assertEqual(table["headers"], ["标题", "步骤", "预期"])
+        self.assertEqual(table["examples"][0]["row"], 5008)
+        s["CM5800"] = "=1+1"
+        buf = io.BytesIO()
+        book.save(buf)
+        with self.assertRaisesRegex(Conflict, "第 5800 行含公式"):
+            preview(self.ws, "formula.xlsx", buf.getvalue())
+
+    def test_late_duplicate_still_rolls_back_large_import(self):
+        rows = ["编号,标题,步骤,预期", *(f"{i},测试,操作,成功" for i in range(3001)), "1,重复,操作,成功"]
+        table = preview(self.ws, "repeat.csv", "\n".join(rows).encode())
+        self.assertIn("第 3003 行编号重复", table["issue"])
+        with self.assertRaisesRegex(Conflict, "第 3003 行编号重复"):
+            spreadsheet(self.ws, table["id"], ImportCases(project="未写入"), "late")
+        self.assertFalse(self.ws.overview()["projects"])
+
     def test_v1_migration_preserves_case_history(self):
         home = self.ws.path.parent / "legacy"
         home.mkdir()
