@@ -60,8 +60,11 @@ test('a batch proposal can authorize only its complete set of pinned versions an
   const body = batchRequest('p', designs, reordered, settings, chat)
   assert.deepEqual(body.chat, link)
   assert.equal(body.ui_agent, undefined)
-  assert.deepEqual(batchRequest('p', designs, reordered, { ...settings, ui_agent: true }, chat),
-    { ...body, ui_agent: true })
+  assert.equal(body.ui_vision, undefined)
+  assert.deepEqual(batchRequest('p', designs, reordered, { ...settings, ui_agent: true, ui_controller_id: 'approved', ui_vision: true }, chat),
+    { ...body, ui_agent: true, ui_controller_id: 'approved', ui_vision: true })
+  assert.deepEqual(batchRequest('p', designs, reordered, { ...settings, ui_agent: true, ui_controller_id: 'approved' }, chat),
+    { ...body, ui_agent: true, ui_controller_id: 'approved' })
   assert.throws(() => requestFor('p', designs[0], settings, chat))
   assert.throws(() => batchRequest('p', designs, rows.slice(0, 2), settings, chat))
   assert.ok(!sameBatch([pins[0], pins[1], pins[1]], pins))

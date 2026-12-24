@@ -77,6 +77,8 @@ class ExWeb(original.ChatPage):
 class MultiOriginExWeb(unittest.TestCase):
     handler = ExWeb
     ui_agent = False
+    ui_vision = False
+    ui_controller_id = "a"
     environment = ENVIRONMENT
     title = "Ex-Web 普通对话与知识问答 · P24"
 
@@ -132,7 +134,8 @@ class MultiOriginExWeb(unittest.TestCase):
         command = cycle_store.Delegate(**proposal, chat=link, url=self.url, login_id=identifier,
                                        title=self.title, environment=self.environment, ui_agent=self.ui_agent,
                                        authorized=True, browser_authorized=True, allow_writes=True,
-                                       prepare_sessions=True)
+                                       prepare_sessions=True, ui_vision=self.ui_vision,
+                                       **({"ui_controller_id": self.ui_controller_id} if self.ui_vision else {}))
         f.id = f.service.dispatch(f.pid, command, new_id())["id"]
 
     def run_cycle(self, expected):

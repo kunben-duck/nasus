@@ -32,7 +32,10 @@ def agent_grant(cycle):
     keys = ("id", "project_id", "origin", "entry_path", "build_path", "build_field", "auto_ui",
             "authorized", "browser_authorized", "allow_writes", "login_required", "model_planning",
             "parallel_review", "auto_regress", "auto_bug", "ui_agent", "_controller")
-    return {key: cycle.get(key) for key in keys}
+    grant = {key: cycle.get(key) for key in keys}
+    if cycle.get("ui_vision"):
+        grant["ui_vision"] = True
+    return grant
 
 
 def authorized(cycle):
@@ -40,6 +43,8 @@ def authorized(cycle):
     grant = cycle.get("_authorization", {})
     if not isinstance(grant, dict):
         raise Conflict("浏览器授权记录无效，已停止执行。")
+    if cycle.get("ui_vision") and (cycle["ui_vision"] is not True or cycle.get("ui_agent") is not True):
+        raise Conflict("脱敏示意图与本周期的 UI 执行授权不一致，已停止执行。")
     origins = cycle.get("browser_origins", [])
     agent = cycle.get("ui_agent") or "_ui_authorization" in cycle or grant.get("ui_agent")
     legacy = origins or cycle.get("_browser_authorization") or grant.get("browser_origins")

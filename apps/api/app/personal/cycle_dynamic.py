@@ -224,7 +224,9 @@ async def _title(page, name, capture, state=None):
     if not _TITLE_LABEL.fullmatch(name):
         return match.filter(visible=True)
     # A historical item's heading cannot establish the active conversation title.
-    active = page.locator(':not(:is(aside,nav,[role=navigation],[data-testid=conversation-list]) *)')
+    from . import cycle_environment
+    excluded = f':is({cycle_environment._SURFACE_EXCLUDE})'
+    active = page.locator(f':not({excluded},{excluded} *)')
     # An explicitly current row with a conversation ID is an active surface.
     current = ':is([aria-current=true],[aria-current=page]):is([data-chat-id],[data-conversation-id])'
     active = active.or_(page.locator(f'{current},{current} *'))

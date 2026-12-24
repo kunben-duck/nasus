@@ -248,7 +248,7 @@ function canOfferGrant(cycle: Cycle) {
 
 function CurrentGrant({ cycle }: { cycle: Cycle }) {
   return <p className="cyHint">本周期权限 · {cycle.browser_authorized && '浏览器已授权 · '}Agent 写入{cycle.allow_writes ? '已授权' : '未授权'} · 独立会话准备{cycle.prepare_sessions ? '已授权' : '未授权'}
-    {cycle.ui_agent && ' · 已授权模型驱动 UI 执行'}</p>
+    {cycle.ui_agent && ' · 已授权模型驱动 UI 执行'}{cycle.ui_vision && ' · 允许发送脱敏示意图'}</p>
 }
 
 function blockedByGrant(cycle: Cycle, cause?: Stop['cause']) {

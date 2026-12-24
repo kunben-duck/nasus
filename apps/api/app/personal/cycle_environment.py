@@ -14,6 +14,13 @@ SEED = "nasus 测试会话"
 _DEFAULT = re.compile(r"^(?:新(?:建的?)?(?:会话|对话|聊天)|未命名(?:会话|对话)?|new (?:conversation|chat))?$", re.I)
 _MESSAGES = (cycle_dynamic._REPLIES + ",[data-message-author-role],[data-message-role=user],"
              "[data-role=user],[data-author=user],.user-message")
+# A history preview can have exactly the same markup as a live message.
+# Keep _MESSAGES broad for masking and excluding unsafe click targets.
+_HISTORY_AREAS = ("aside,nav,[role=navigation],[data-testid=conversation-list],[data-testid=chat-list],"
+                  "[data-testid=conversation-item],[data-testid=chat-item],.conversation-list,"
+                  ".conversation-item,.chat-history-item,.chat-sidebar,[data-testid=chat-sidebar]")
+_SURFACE_EXCLUDE = _HISTORY_AREAS + ",[data-nasus-mask],[inert],[hidden],[aria-hidden=true]"
+_SURFACE_MESSAGES = f":is({_MESSAGES}):not(:is({_SURFACE_EXCLUDE}),:is({_SURFACE_EXCLUDE}) *)"
 _ACTIVE = ("[data-active-conversation-id],[data-active-chat-id],"
            ":is(main,[role=main],body,[aria-current=true],[aria-current=page]):is([data-conversation-id],[data-chat-id])")
 _HISTORY = (":is(aside,nav,[role=navigation],[data-testid=conversation-list]) "
@@ -117,7 +124,7 @@ async def verify_before_send(page, scope):
             baseline = state.before.get("会话标题", state.before.get("对话标题"))
         if baseline is not None and await _title(page) != baseline:
             raise runner._Unavailable("首问前的会话标题与约定的初始标题不符，未发送消息。")
-        if await page.locator(_MESSAGES).filter(visible=True).count():
+        if await page.locator(_SURFACE_MESSAGES).filter(visible=True).count():
             raise runner._Unavailable("会话已出现消息，无法确认首问前提，未发送消息。")
     await verify(page, scope)
 
@@ -211,7 +218,15 @@ class Environment:
             probe.transition = bool(previous)
         self.emit("仅点击一次新建会话，核对新实例、消息区和标题。")
         if scope.navigator:
-            await scope.navigator.activate_new(page, scope, handle)
+            from .cycle_ui_transition import Transition
+            recovery = await Transition.start(page, scope, probe)
+            try:
+                await scope.navigator.activate_new(page, scope, handle)
+                if recovery and await recovery.recover(page, scope):
+                    return
+            finally:
+                if recovery:
+                    await recovery.document.dispose()
         else:
             await cycle_entry.activate(page, scope, handle)
         end = monotonic() + runner.ASSERT_SECONDS
@@ -225,7 +240,7 @@ class Environment:
             # The old heading can collapse while the new chat is being created.
             # Inspect the title only after the new instance has settled.
             clean = (marker and marker not in prior and not scope.pending
-                     and not await page.locator(_MESSAGES).filter(visible=True).count())
+                     and not await page.locator(_SURFACE_MESSAGES).filter(visible=True).count())
             if clean:
                 title = await _title(page)
                 clean = title == self.initial_title if self.initial_title is not None else placeholder(title or "")

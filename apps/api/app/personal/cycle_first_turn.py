@@ -14,7 +14,7 @@ from . import cycle_dynamic, cycle_environment as sessions, cycle_ui_runner as r
 # A generic home URL, a blank text area or a placeholder alone proves nothing.
 # Read application vocabulary only from the chat surface, never history rows.
 _STATE = r"""() => {
-    const visible = el => !el.closest('aside,nav,[role=navigation],[data-nasus-mask],[hidden],[inert],[aria-hidden=true]')
+    const visible = el => !el.closest('""" + sessions._SURFACE_EXCLUDE + r"""')
         && el.checkVisibility({opacityProperty:true,visibilityProperty:true}) && el.getClientRects().length;
     const any = css => Array.from(document.querySelectorAll(css)).some(visible);
     if (document.readyState === 'loading' ||
@@ -37,8 +37,8 @@ _UNBOUND = "首问已发送，未确认对应的新会话标识，未重复发�
 
 async def history(page):
     # Observe even non-clickable rows. The stricter resume selector stays unchanged.
-    items = page.locator(":is(aside,nav,[role=navigation],[data-testid=conversation-list]) "
-                         ":is([data-chat-id],[data-conversation-id],a[href])")
+    areas = f":is({sessions._HISTORY_AREAS})"
+    items = page.locator(f":is({areas},{areas} *):is([data-chat-id],[data-conversation-id],a[href])")
     keys = await items.evaluate_all(r"""nodes => nodes.flatMap(el => {
         const ids = [el.dataset.chatId, el.dataset.conversationId];
         if (el.matches('a[href]') && el.origin === location.origin) {
@@ -56,11 +56,26 @@ async def _editor(page, composing):
         return False
     return await target.evaluate("""(el, message) => {
         const sensitive = """ + runner._SENSITIVE + """;
-        if (sensitive(el) || el.matches(':disabled,[readonly]') ||
+        if (sensitive(el) || el.closest('""" + sessions._SURFACE_EXCLUDE + """') || el.matches(':disabled,[readonly]') ||
             el.closest('[inert],[aria-disabled=true],[aria-hidden=true],[aria-readonly=true]')) return false;
         const value = el.matches('input,textarea') ? el.value : el.innerText;
         return value === '' || (message && value === message);
     }""", composing)
+
+
+async def editor_handle(page):
+    target = await cycle_dynamic._candidate(page, "send", "")
+    if await target.count() == 1:
+        return await target.element_handle(timeout=500)
+    return None
+
+
+async def same_editor(page, editor):
+    if not editor:
+        return False
+    target = await cycle_dynamic._candidate(page, "send", "")
+    return await target.count() == 1 and await target.evaluate(
+        "(el, saved) => el === saved && el.isConnected", editor, timeout=500)
 
 
 class FirstTurn:
@@ -73,10 +88,12 @@ class FirstTurn:
         self.before = None
         self.observed = ""
         self.transition = False
+        self.decision = None
+        self.route = self.editor = None
 
     async def _blank(self, page, scope):
         signal = await page.evaluate(_STATE)
-        if not signal or scope.pending or await page.locator(sessions._MESSAGES).filter(visible=True).count():
+        if not signal or scope.pending or await page.locator(sessions._SURFACE_MESSAGES).filter(visible=True).count():
             return None
         # A confirmed new-chat click may clear a known old conversation
         # before the client assigns an ID. Blank, unlabelled home pages cannot.
@@ -94,10 +111,10 @@ class FirstTurn:
             return None
         return (signal, marker, title)
 
-    async def pin(self, page, scope):
+    async def pin(self, page, scope, *, unmarked=False):
         await sessions._check_page(page, scope)
         before = await self._blank(page, scope)
-        if before is None:
+        if before is None or (unmarked and (before[0] != "unknown" or before[1])):
             return False
         self.prior.update(await history(page))
         doc = await page.evaluate_handle("document")
@@ -124,9 +141,13 @@ class FirstTurn:
         while True:
             await sessions._check_page(page, scope)
             if await sessions._active(page, strict=True) or await page.locator(
-                    sessions._MESSAGES).filter(visible=True).count():
+                    sessions._SURFACE_MESSAGES).filter(visible=True).count():
+                raise runner._Unavailable(_LOST)
+            if self.route and self.route != page.url:
                 raise runner._Unavailable(_LOST)
             if self.before == await self._blank(page, scope):
+                if self.route and not await same_editor(page, self.editor):
+                    raise runner._Unavailable(_LOST)
                 self.prior.update(await history(page))
                 return
             if monotonic() >= end:
@@ -148,13 +169,29 @@ class FirstTurn:
 
     async def confirm(self, page, scope):
         end = monotonic() + runner.ASSERT_SECONDS
-        while monotonic() < end:
+        extended = False
+        while True:
             marker = await self.observe(page, scope)
             if marker:
                 await asyncio.sleep(.25)
                 if marker == await self.observe(page, scope):
                     self.env.bind(scope, marker)
+                    if self.decision is not None:
+                        self.decision["evidence"].remove("pending_id")
+                        self.decision["evidence"].append("bound_id")
                     self.env.first_turn = None
                     return
+            if monotonic() >= end:
+                if extended or not getattr(scope, "navigator", None):
+                    break
+                from .cycle_ui_transition import extend_identity_check
+                try:
+                    extra = await extend_identity_check(page, scope)
+                except runner._Unavailable as exc:
+                    raise runner._Unavailable(f"{_UNBOUND}{exc}") from None
+                extended = True
+                end = monotonic() + extra
+                # The ID may have arrived while the model was deciding.
+                continue
             await asyncio.sleep(.1)
         raise runner._Unavailable(_UNBOUND)

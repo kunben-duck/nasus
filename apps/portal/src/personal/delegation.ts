@@ -271,9 +271,26 @@ export type ProjectDefaults = Partial<Pick<Target, 'environment' | 'build_path' 
     url: string; include_code: boolean; model_planning: boolean; login_required: boolean
   }>
 
-export type Settings = {
+export type UiConsent = { ui_agent?: boolean; ui_vision?: boolean; ui_controller_id?: string }
+export const noUiConsent = { ui_agent: false, ui_vision: false, ui_controller_id: undefined }
+
+export function uiConsent(id: string | undefined, agent: boolean, vision: boolean): UiConsent {
+  return agent && id ? { ui_agent: true, ui_controller_id: id, ui_vision: vision } : noUiConsent
+}
+
+export function uiControllerChanged(consent: UiConsent, id?: string) {
+  return consent.ui_agent === true && consent.ui_controller_id !== id
+}
+
+export function uiRequest(consent: UiConsent) {
+  if (consent.ui_agent !== true) return {}
+  if (!consent.ui_controller_id) throw new Error('请核对并选择授权的主控模型。')
+  return { ui_agent: true, ui_controller_id: consent.ui_controller_id, ...(consent.ui_vision === true && { ui_vision: true }) }
+}
+
+export type Settings = UiConsent & {
   target: Target; url: string; allow_writes: boolean
-  prepare_sessions?: boolean; ui_agent?: boolean
+  prepare_sessions?: boolean
   login: LoginChoice
   include_code: boolean; model_planning: boolean; remember: boolean
 }
@@ -283,7 +300,7 @@ export function withProjectSkills(settings: Settings, skills: ProjectSkill[] = [
   const off = new Set(disabled.map(skill => skill.id))
   const data = {
     ...settings,
-    ...(off.has('ui-automation') && { ui_agent: false }),
+    ...(off.has('ui-automation') && noUiConsent),
     ...(settings.prepare_sessions && { prepare_sessions: settings.allow_writes && !off.has('ui-automation') }),
     include_code: settings.include_code && !off.has('code-analysis'),
     target: { ...settings.target, parallel_review: settings.target.parallel_review && !off.has('parallel-review') },
@@ -307,7 +324,7 @@ export function fromDefaults(defaults: ProjectDefaults): Settings {
 
 export function changeAddress(data: Settings, url: string): Settings {
   return {
-    ...data, url, allow_writes: false, prepare_sessions: false, ui_agent: false,
+    ...data, url, allow_writes: false, prepare_sessions: false, ...noUiConsent,
     login: data.login === 'off' ? 'off' : 'required',
     target: { ...data.target, build: '', environment: '', build_path: '', build_field: 'build', auto_regress: false },
   }
@@ -347,7 +364,7 @@ export function authorization(projectId: string, settings: Settings, chat?: Chat
     ...(chat && { chat: { task_id: chat.task_id, turn_id: chat.turn_id } }),
     ...loginBinding(settings.login, projectId, url),
     authorized: true, browser_authorized: true, allow_writes, include_code, remember, model_planning,
-    ...(settings.ui_agent === true && { ui_agent: true }),
+    ...uiRequest(settings),
     ...(allow_writes && settings.prepare_sessions && { prepare_sessions: true }),
     auto_bug: target.auto_bug, auto_regress: target.auto_regress, parallel_review: target.parallel_review,
     ...(target.environment.trim() && { environment: target.environment.trim() }),

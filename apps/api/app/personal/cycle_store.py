@@ -6,7 +6,7 @@ import json
 from datetime import datetime, timezone
 from typing import Annotated, Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from . import browser_scope, chat_cycle, cycle_events, cycle_login, cycle_quality, cycle_runner, cycle_ui, preparation_report
 from .agent_cases import EFFECTIVE_CASES
@@ -92,9 +92,20 @@ class AutoOptions(Contract):
     allow_writes: bool = False
     auto_bug: bool = False
     model_planning: bool = False
-    # Omit false to keep pre-P26 idempotency receipts byte-for-byte compatible.
+    # Omit new opt-ins when false to keep old idempotency receipts byte-for-byte compatible.
     ui_agent: bool = Field(default=False, exclude_if=lambda value: not value)
+    ui_vision: bool = Field(default=False, exclude_if=lambda value: not value)
+    ui_controller_id: str | None = Field(default=None, min_length=1, max_length=100,
+                                         exclude_if=lambda value: value is None)
     parallel_review: bool = False
+
+    @model_validator(mode="after")
+    def ui_consent(self):
+        if (self.ui_vision or self.ui_controller_id) and not self.ui_agent:
+            raise ValueError("请先授权主控模型执行 UI 操作。")
+        if self.ui_vision and not self.ui_controller_id:
+            raise ValueError("发送脱敏示意图前请指定已授权的主控模型。")
+        return self
 
 
 class AutoStart(AutoOptions):
@@ -398,7 +409,7 @@ def new(db, project, command, *, logins=None):
         if not model_id:
             raise Conflict("用例理解或并行复核需要配置分析模型。可关闭模型选项后直接执行。")
     cycle = command.model_dump(exclude={"cases", "origin", "url", "design_id", "design_revision",
-                                        "include_code", "remember", "login_id"})
+                                        "include_code", "remember", "login_id", "ui_controller_id"})
     if automatic and command.login_id:
         _require_login(logins, project, origin, command.login_id)
         cycle.update(login_required=True, _login_id=command.login_id, login_resume="", login_message="")
@@ -432,7 +443,13 @@ def new(db, project, command, *, logins=None):
         if cycle["browser_authorized"]:
             record(cycle, "已授权独立浏览器操作与本机画面记录 · " + ("允许 Agent 写入" if cycle["allow_writes"] else "Agent 仅做只读操作"))
     if cycle.get("ui_agent"):
+        # Older text-only callers did not supply an ID. A supplied ID is a precondition,
+        # never a request to override the controller resolved in this transaction.
+        if (command.ui_controller_id or command.ui_vision) and command.ui_controller_id != cycle["_controller"]:
+            raise Conflict("主控模型已变更，未开始测试。请刷新后重新核对 UI 执行授权。")
         record(cycle, "已授权主控模型根据脱敏的页面控件和状态选择 UI 操作。本周期和回归可能多次调用模型并计费。")
+        record(cycle, "核验新会话时，已允许向同一主控模型发送操作前后的脱敏 PNG 示意图，原始截图仅保存在本机。"
+               if cycle.get("ui_vision") else "核验新会话时，截图仅在本机分析，只向主控模型发送画面变化摘要。")
     return cycle
 
 

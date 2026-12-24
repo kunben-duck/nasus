@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { api, errorText } from './api'
+import { api, errorText, type Model } from './api'
+import { noUiConsent, uiConsent, uiControllerChanged, uiRequest, type UiConsent } from './delegation'
 import { cyclePath, type Candidate, type CaseRef, type Cycle } from './cycles'
 import { blankTarget, buildOptions, initialScope, maxCases, selectedCases, startAddress } from './cycleConfig'
 import { EnvironmentFields } from './CycleSetup'
@@ -10,7 +11,7 @@ import { PageNetworkNotice } from './BrowserOrigins'
 import { loginBinding, loginReady, type LoginChoice } from './cycleLogin'
 import './cycle-setup.css'
 
-type Props = { projectId: string; controller?: string; onCancel: () => void } & (
+type Props = { projectId: string; controller?: Pick<Model, 'id' | 'name'>; onCancel: () => void } & (
   { onDone: (id: string) => void } |
   { cycle: Cycle; onSubmit: (note: string, cases: CaseRef[]) => Promise<void> }
 )
@@ -69,7 +70,9 @@ export function AutoCycleSetup(props: Props) {
   const [target, set] = useState(blankTarget)
   const [url, enter] = useState('')
   const [writes, allow] = useState(cycle?.allow_writes ?? false)
-  const [agent, permitAgent] = useState(cycle?.ui_agent ?? false)
+  const [consent, permit] = useState<UiConsent>(noUiConsent)
+  const agent = (cycle ?? consent).ui_agent === true
+  const vision = (cycle ?? consent).ui_vision === true
   const [planning, plan] = useState(cycle?.model_planning ?? false)
   const [note, explain] = useState('')
   const [error, warn] = useState('')
@@ -77,9 +80,13 @@ export function AutoCycleSetup(props: Props) {
   const changeLogin = useCallback((value: LoginChoice) => {
     choice(value)
     allow(false)
-    permitAgent(false)
+    permit(noUiConsent)
     warn('')
   }, [])
+  if (uiControllerChanged(consent, props.controller?.id)) {
+    permit(noUiConsent)
+    warn('主控模型已变更，已取消本次 UI 执行授权。请核对后重新勾选。')
+  }
   const [busy, block] = useState(false)
   const pending = useRef(false)
   const keys = useRef(new Map<string, string>())
@@ -114,7 +121,7 @@ export function AutoCycleSetup(props: Props) {
           url: startAddress(url), cases, authorized: true, browser_authorized: true,
           ...loginBinding(login, props.projectId, url),
           allow_writes: writes, auto_bug: target.auto_bug, model_planning: planning,
-          ...(agent && { ui_agent: true }),
+          ...uiRequest(consent),
           parallel_review: target.parallel_review, auto_regress: target.auto_regress,
           ...(target.title.trim() && { title: target.title.trim() }),
           ...(target.environment.trim() && { environment: target.environment.trim() }),
@@ -168,7 +175,11 @@ export function AutoCycleSetup(props: Props) {
           onChange={e => set({ ...target, auto_bug: e.target.checked })} />断言失败时自动创建本地缺陷单</label>
         <label className="csCheck"><input type="checkbox" checked={writes} disabled={!authenticated} onChange={e => allow(e.target.checked)} />
           允许 Agent 在当前测试环境执行写入或删除操作</label>
-        <UiAgentOption checked={agent} onChange={permitAgent} model={props.controller} disabled={!authenticated} />
+        <UiAgentOption checked={agent} vision={vision} model={props.controller?.name} disabled={!authenticated}
+          onChange={(next, images) => {
+            permit(uiConsent(props.controller?.id, next, images))
+            warn('')
+          }} />
         <details>
           <summary>更多设置</summary>
           <EnvironmentFields target={target} set={set} automatic />
@@ -183,7 +194,7 @@ export function AutoCycleSetup(props: Props) {
         {writes ? <p className="csWarn">已允许写入或删除测试数据。{(cycle ?? target).auto_regress && '自动回归时可能再次写入。'}</p>
           : <p>Agent 仅执行只读操作。无法确定结果的用例会标为未验证。</p>}
         {(cycle ?? target).auto_regress && <p>将轮询构建版本，并在发现新版本时自动回归。</p>}
-        {agent && <p>已授权模型驱动 UI 执行，可能多次调用主控模型并计费。</p>}
+        {agent && <p>已授权模型驱动 UI 执行，可能多次调用主控模型并计费。{vision && '核验新会话时允许发送脱敏示意图。'}</p>}
         {planning && <p>允许向分析模型发送本地无法解析的已确认用例，可能产生费用。</p>}
         {(cycle ?? target).parallel_review && <p>已开启并行复核，将发送匿名执行摘要，可能产生费用。</p>}
       </div>

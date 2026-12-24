@@ -83,7 +83,8 @@ export function BatchReport({ project, batch, path }: { project: string; batch: 
     </div>
     {error && <p role="alert" className="cyWarn">{error}</p>}
     <p className="cyHint">{batch.environment} · {batch.origin}{batch.entry_path} · {batch.allow_writes ? 'Agent 可写入' : 'Agent 只读'}
-      {batch.ui_agent && ' · 已授权模型驱动 UI 执行'}{batch.login_required ? ' · 统一登录' : ' · 匿名访问'} · {batch.auto_regress ? '自动回归' : '手动回归'}</p>
+      {batch.ui_agent && ' · 已授权模型驱动 UI 执行'}{batch.ui_vision && ' · 允许发送脱敏示意图'}
+      {batch.login_required ? ' · 统一登录' : ' · 匿名访问'} · {batch.auto_regress ? '自动回归' : '手动回归'}</p>
     <LegacyOrigins origins={batch.browser_origins} />
     <div className="cyOverview">
       <div className="cyLine" role="status">

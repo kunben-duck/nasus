@@ -15,8 +15,8 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from apps.api.app.personal import (agent_model, agent_service, agent_store, cycle_events,
-                                   cycle_quality, cycle_service, storage)
-from apps.api.personal_tests import test_p23_exweb as exweb, test_p28_exweb
+                                   cycle_quality, cycle_service, provider, storage)
+from apps.api.personal_tests import test_p23_exweb as exweb, test_p31_exweb as recovery
 from apps.api.personal_tests.test_p19_dialogue import BRIEF
 
 
@@ -47,11 +47,27 @@ def exercise(site, layout, output, model):
         decision = "UI 测试执行主控" in body["messages"][0]["content"]
         if decision:
             payload = body["messages"][1]["content"]
-            if any(s in payload for s in ("private-", "127.0.0.1", "法国", "太阳系", "巴黎", "木星",
+            image = isinstance(payload, list)
+            if image:
+                site.assertTrue(site.ui_vision)
+                site.assertEqual([part["type"] for part in payload], ["text", "image_url"])
+                site.assertTrue(payload[1]["image_url"]["url"].startswith("data:image/png;base64,"))
+                payload = payload[0]["text"]
+            if any(s in payload for s in ("private-", "127.0.0.1", "法国", "太阳系", "巴黎", "木星", "上次会话",
                                           "http://", "https://")):
                 raise AssertionError("意外的页面内容，未发送。")
             view = json.loads(payload)
-        response = transport(url, key, body)
+            if image:
+                site.assertEqual(view["goal"], "verify_new")
+        try:
+            response = transport(url, key, body)
+        except provider.ModelError as exc:
+            if decision and image and not exc.unknown:
+                with lock:
+                    turns.append(dict(model=model, goal=view["goal"], image_sent=True, request_rejected=True,
+                                      state=view["state"], hint=[], tokens=None,
+                                      decision=dict(action="error", id="")))
+            raise
         if decision:
             answer = json.loads(response["choices"][0]["message"]["content"])
             allowed = {(a, c["id"]) for c in view["controls"] for a in c["actions"]}
@@ -62,6 +78,7 @@ def exercise(site, layout, output, model):
                 choice = ("invalid", "")
             turn = dict(model=response.get("model", model), stream=body["stream"],
                         goal=view["goal"], controls=view["controls"], state=view["state"],
+                        choices=view["choices"], image_sent=image,
                         hint=view["experience"], recent=view["recent"], feedback=view["feedback"],
                         decision=dict(action=choice[0], id=choice[1]),
                         tokens=response.get("usage", {}).get("total_tokens"))
@@ -93,10 +110,12 @@ def exercise(site, layout, output, model):
                  messages=sum(m == "POST" for m, _ in site.answers.calls),
                  data_received=sorted(site.chats.values()), result_to_chat="通过 2/2" in reply,
                  reports_created=sum(e["kind"] == "report.created" for e in events))
+    if layout in recovery.LAYOUTS:
+        stats["browser_events"] = recovery.observed(site)
     (output / (layout + ".md")).write_text(cycle_quality.render_report(detail, run), encoding="utf-8")
     (output / (layout + ".json")).write_text(json.dumps(stats, ensure_ascii=False, indent=2) + "\n",
                                             encoding="utf-8")
-    print(layout, detail["status"], len(turns), "次 UI 模型决策", flush=True)
+    print(layout, detail["status"], len(turns), "次 UI 模型请求", flush=True)
     site.assertEqual(stats["requirement"], BRIEF)
     site.assertEqual((stats["clarifications"], stats["reports_created"], stats["steps"]), (0, 1, [6, 8]))
     site.assertEqual((detail["status"], report["passed"], report["eligible"]), ("awaiting_signoff", 2, True))
@@ -106,7 +125,10 @@ def exercise(site, layout, output, model):
     site.assertEqual((stats["new_chats"], stats["messages"]), (2, 2))
     site.assertEqual(Counter(actions), Counter(row["action"] for trace in traces for row in trace))
     site.assertTrue({"composer", "submit", "agent", "option"}.issubset(actions))
-    if layout == "blank":
+    if layout in recovery.LAYOUTS:
+        recovery.verify_flow(site, traces)
+        site.assertEqual(any(t["image_sent"] for t in turns), site.ui_vision)
+    elif layout == "blank":
         site.assertEqual(actions.count("ready"), 2)
     else:
         site.assertEqual(menus, ["chats", "chats"])
@@ -120,16 +142,35 @@ def exercise(site, layout, output, model):
 def main():
     parser = argparse.ArgumentParser(description="用本机个人版主控模型和本地模拟 Ex-Web 验证 UI 决策，可能计费。")
     parser.add_argument("--live", action="store_true", required=True, help="允许请求已配置的真实模型")
-    parser.add_argument("--all-layouts", action="store_true", help="追加菜单换位及模拟登录后空白页测试")
+    cases = parser.add_mutually_exclusive_group()
+    cases.add_argument("--all-layouts", action="store_true", help="运行菜单、换位、模拟登录、无标记、延迟重置和延迟标识六轮测试")
+    cases.add_argument("--unmarked", action="store_true", help="仅验证无明确会话标记、首问后才分配会话 ID 的页面")
+    delays = parser.add_mutually_exclusive_group()
+    delays.add_argument("--delayed", action="store_true", help="搭配 --unmarked，验证新会话延迟重置")
+    delays.add_argument("--late-id", action="store_true", help="搭配 --unmarked，验证首问回复后的标识延迟核验")
+    parser.add_argument("--vision", action="store_true", help="搭配 --unmarked，授权发送本地模拟页的无文字示意图")
     args = parser.parse_args()
-    output = Path("output/playwright/p28") / uuid4().hex
+    if args.vision and not args.unmarked:
+        parser.error("--vision 需要搭配 --unmarked")
+    if (args.delayed or args.late_id) and not args.unmarked:
+        parser.error("--delayed 或 --late-id 需要搭配 --unmarked")
+    if args.all_layouts:
+        layouts = ("guided", "reused", "blank", *recovery.LAYOUTS)
+    elif args.unmarked:
+        layout = "unmarked-delayed" if args.delayed else "unmarked"
+        layouts = ("unmarked-late-id" if args.late_id else layout,)
+    else:
+        layouts = ("guided",)
+    output = Path("output/playwright") / ("p31" if args.all_layouts or args.unmarked else "p28") / uuid4().hex
     output.mkdir(parents=True)
     ref, model = controller()
     print("使用已配置的主控模型", model.model, "报告目录", output, flush=True)
     with TemporaryDirectory(prefix="nasus-ui-") as tmp:
         site = exweb.MultiOriginExWeb()
-        site.handler = test_p28_exweb.GuidedChat
+        site.handler = recovery.UnmarkedChat
         site.ui_agent = True
+        site.ui_vision = args.vision
+        site.ui_controller_id = ref
         site.environment = "多服务本地模拟 · Chromium · 真实 " + model.model
         fixture = site.f = exweb.test_delegate_flow.DelegationTests()
         # Deliberately skip the unittest setups. They install the offline provider.
@@ -142,10 +183,8 @@ def main():
         site.addCleanup(fixture.service.logins.close)
         try:
             site.set_up_servers()
-            exercise(site, "guided", output, model.model)
-            if args.all_layouts:
-                exercise(site, "reused", output, model.model)
-                exercise(site, "blank", output, model.model)
+            for layout in layouts:
+                exercise(site, layout, output, model.model)
         finally:
             site.doCleanups()
 

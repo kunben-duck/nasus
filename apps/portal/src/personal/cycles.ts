@@ -84,6 +84,7 @@ export type NetworkEvent = {
 export const uiDecisionLimit = 32
 export type UiDecision = {
   step: number; goal: string; candidates: number; action: string; outcome: string; prior: boolean; tokens?: number
+  vision?: 'local' | 'image'; evidence?: string[]
 }
 export type Result = {
   ui_decisions?: UiDecision[]
@@ -155,7 +156,7 @@ export type Cycle = CycleSummary & {
   chat?: { task_id: string; turn_id: string }
   delegation?: Delegation
   login_message?: string; login_resume?: '' | 'queued' | 'waiting_fix' | 'awaiting_signoff'
-  auto_ui?: boolean; entry_path?: string; model_planning?: boolean; ui_agent?: boolean; build_source?: 'manual' | 'probe' | 'unknown'
+  auto_ui?: boolean; entry_path?: string; model_planning?: boolean; ui_agent?: boolean; ui_vision?: boolean; build_source?: 'manual' | 'probe' | 'unknown'
   origin: string; build_path: string; build_field: string; auto_regress: boolean; auto_bug: boolean
   allow_writes: boolean; browser_authorized?: boolean; prepare_sessions?: boolean; parallel_review: boolean; cases: TestCase[]
   runs: Run[]; issues: Issue[]; history: { at: string; text: string; run_id?: string; report_id?: string }[]

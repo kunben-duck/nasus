@@ -87,6 +87,8 @@ def create(db, project, command, key, digest, logins):
                     auto_regress=cycle["auto_regress"])
     if command.ui_agent:
         manifest["ui_agent"] = True
+        if command.ui_vision:
+            manifest["ui_vision"] = True
     if cycle.get("browser_origins"):
         manifest["browser_origins"] = cycle["browser_origins"]
     if command.chat:

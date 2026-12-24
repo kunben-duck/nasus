@@ -1,7 +1,7 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const {
-  fromDefaults, changeAddress, requestFor, position, latestActivities, stages, designChecks, withProjectSkills,
+  fromDefaults, changeAddress, requestFor, uiConsent, uiControllerChanged, uiRequest, position, latestActivities, stages, designChecks, withProjectSkills,
   clarificationHistory, collectReplies, selectReply, designContinuation, preparationStatus, sourceLines,
   scenarioRows, hasCoverageGap, diagnosticHistory,
 } = require('../../apps/portal/src/personal/delegation.ts')
@@ -64,9 +64,10 @@ test('P26 UI permission is explicit per target, independent of model planning or
   const send = options => requestFor('p1', design, options, chat)
   assert.equal(send(inherited).ui_agent, undefined)
   assert.equal(send({ ...inherited, ui_agent: 'true' }).ui_agent, undefined)
-  const enabled = { ...inherited, ui_agent: true, model_planning: false }
+  const enabled = { ...inherited, ...uiConsent('c', true, false), model_planning: false }
   const request = send(enabled)
   assert.equal(request.ui_agent, true)
+  assert.equal(request.ui_controller_id, 'c')
   assert.equal(request.model_planning, false)
   assert.equal(request.allow_writes, false)
   assert.equal(send(changeAddress(enabled, 'https://new.example.org')).ui_agent, undefined)
@@ -101,6 +102,53 @@ test('P26 UI decision evidence is distinct from action success and never renders
   const stale = render({ rows: [{ step: 'raw', goal: 'raw', candidates: 'raw', action: 'constructor', outcome: 'raw', tokens: 'raw' }] })
   assert.doesNotMatch(stale, /raw|constructor|Token/)
   assert.match(stale, /未识别/)
+})
+
+test('P30 image diagrams must be selected separately from UI control on this target', async t => {
+  const defaults = fromDefaults({ url, ui_agent: true, ui_vision: true, ui_controller_id: 'old' })
+  const chat = { task_id: 'task', turn_id: 'turn', proposal: { design_id: design.id, design_revision: 2, ui_vision: true } }
+  const send = settings => requestFor('p1', design, settings, chat)
+  const selected = { ...defaults, ...uiConsent('c', true, true) }
+  assert.equal(uiControllerChanged(selected, 'c'), false)
+  assert.equal(uiControllerChanged(selected, 'different'), true)
+  assert.equal(uiControllerChanged(selected, undefined), true)
+  assert.equal(uiControllerChanged(defaults, 'different'), false)
+  assert.equal(send(selected).ui_vision, true)
+  assert.equal(send(selected).ui_controller_id, 'c')
+  assert.equal(send(defaults).ui_controller_id, undefined)
+  assert.equal(send(changeAddress(selected, 'https://new.example.org')).ui_controller_id, undefined)
+  assert.throws(() => send({ ...defaults, ui_agent: true, ui_vision: true }), /主控模型/)
+  assert.deepEqual(uiRequest(uiConsent('c', true, true)), { ui_agent: true, ui_vision: true, ui_controller_id: 'c' })
+  assert.deepEqual(uiRequest(uiConsent('c', false, true)), {})
+  assert.deepEqual(uiRequest(uiConsent(undefined, true, true)), {})
+  for (const settings of [defaults, { ...defaults, ...uiConsent('c', true, false) }, { ...selected, ui_vision: 'true' },
+    { ...selected, ui_agent: false }, changeAddress(selected, 'https://new.example.org'),
+    withProjectSkills(selected, [{ id: 'ui-automation', enabled: false }]).data]) {
+    assert.equal(send(settings).ui_vision, undefined)
+  }
+  const render = await componentRenderer(t, 'UiAgentOption')
+  const model = '选择的模型'
+  assert.doesNotMatch(render({ checked: false, vision: true, model }), /示意图/)
+  const html = render({ checked: true, vision: false, model })
+  assert.equal(html.match(/checked=/g).length, 1)
+  assert.match(html, /核验新会话时，允许向同一主控模型发送脱敏 PNG 示意图/)
+  assert.match(html, /默认在本机比对操作前后的截图，仅发送画面变化摘要.*支持图片输入.*调用次数上限不变/s)
+  assert.equal(render({ checked: true, vision: true, model }).match(/checked=/g).length, 2)
+})
+
+test('P30 UI traces identify local and image-assisted checks with fixed evidence labels', async t => {
+  const render = await componentRenderer(t, 'UiDecisions')
+  const row = { step: 1, goal: 'verify_new', action: 'visual', candidates: 0, outcome: 'observed', prior: false }
+  const html = render({ rows: [
+    { ...row, vision: 'local', evidence: ['empty_editor', 'welcome'] },
+    { ...row, action: 'proceed', vision: 'image', evidence: ['visual_changed', 'pending_id'] },
+    { ...row, goal: 'verify_identity', action: 'recheck', evidence: ['bound_id', 'raw-flag'] },
+    { ...row, vision: 'raw-image', evidence: 'raw-unknown' },
+  ] })
+  assert.match(html, /确认新会话.*复核画面变化.*本机画面对比.*唯一空输入框、出现欢迎区/s)
+  assert.match(html, /继续首问.*脱敏示意图.*画面已变化、首问后核验标识/s)
+  assert.match(html, /核验首问会话.*复查当前页面.*首问后已核实新标识/s)
+  assert.doesNotMatch(html, /raw-/)
 })
 
 test('P24 never submits retired origin grants from templates or old form state', () => {

@@ -12,15 +12,20 @@ from .storage import encode
 MAX_CALLS = 32
 MAX_MOVES = 7
 MODEL_SECONDS = 45
-_GOALS = {"new": "准备新会话", "agent": "打开 Agent 选择", "option": "选择目标 Agent",
+_GOALS = {"verify_new": "确认新会话", "verify_identity": "核验首问会话", "new": "准备新会话", "agent": "打开 Agent 选择", "option": "选择目标 Agent",
           "composer": "定位消息输入框", "submit": "提交本轮问题", "click": "点击已批准目标",
           "fill": "填写已批准字段", "select": "选择已批准选项", "check": "勾选", "uncheck": "取消勾选",
           "inspect": "核对当前页面"}
-_ACTIONS = {**_GOALS, "expand": "展开菜单", "hover": "悬浮查看菜单", "dismiss": "关闭引导",
+_ACTIONS = {**_GOALS, "proceed": "继续首问", "recheck": "复查当前页面", "visual": "复核画面变化", "expand": "展开菜单", "hover": "悬浮查看菜单", "dismiss": "关闭引导",
             "ready": "使用经核验的空白页", "enter": "按回车提交", "wait": "等待重查", "stop": "停止",
             "invalid": "无效选择", "error": "模型调用未完成"}
 _OUTCOMES = {"selected": "已核对目标", "observed": "已重新观察", "changed": "页面变化，重新决策",
              "rejected": "拒绝无效选择", "stopped": "已停止", "error": "未确认", "applied": "已执行"}
+_EVIDENCE = {"title_reset": "标题已重置", "messages_cleared": "旧消息已清空", "empty_editor": "唯一空输入框",
+             "empty_surface": "消息区为空", "welcome": "出现欢迎区", "visual_changed": "画面已变化",
+             "stable": "页面稳定", "pending_id": "首问后核验标识", "bound_id": "首问后已核实新标识",
+             "unchanged": "未确认会话变化", "loading": "页面更新中", "blocked": "有遮挡或验证提示"}
+_VISION = {"local": "本机画面对比", "image": "脱敏示意图"}
 _AUX = {"expand", "hover", "dismiss"}
 _SUPPORTED = {"agent_trigger": "agent", "agent_choice": "option", "send": "composer",
               **{a: a for a in ("click", "fill", "select", "check", "uncheck")}}
@@ -67,13 +72,16 @@ class Navigator:
     """The model chooses intent and target. Only local code can commit a browser action."""
     budget = MAX_MOVES * (MODEL_SECONDS + 3)
 
-    def __init__(self, ws, reference, experience, notify):
+    def __init__(self, ws, reference, experience, notify, *, vision=False):
         self.ws = ws
         self.reference = reference
         self.memory = experience
         self.notify = notify
         self.trace = []
         self.recent = []
+        self.vision = vision
+        self.provisional = False
+        self._previous = None
 
     async def _validate(self, page, scope, handle, kind, *, editor=None):
         from playwright.async_api import Error
@@ -105,25 +113,36 @@ class Navigator:
         }""", editor):
             raise runner._Unavailable("发送按钮与本轮输入框不属于同一表单，未提交。")
 
-    async def _request(self, scope, observation):
+    async def _request(self, scope, observation, *, diagram=None, evidence=None):
         if len(self.trace) >= MAX_CALLS:
             raise runner._Unavailable("已用完本用例的 UI 模型决策次数，未继续操作。")
         prior = bool(observation["experience"] or observation["state"].get("previous_target"))
         row = dict(step=scope.step, goal=observation["goal"], candidates=len(observation["controls"]),
                    action="error", outcome="error", prior=prior)
+        if evidence is not None:
+            row["evidence"] = [flag for flag in _EVIDENCE if flag in evidence]
+            if diagram is not None and self.vision and row["goal"] == "verify_new":
+                row["vision"] = "image"
+            elif observation["state"].get("visual", {}).get("available"):
+                row["vision"] = "local"
         self.trace.append(row)
         self.notify(f"第 {len(self.trace)} 次决策 · {_GOALS[row['goal']]} · 已观察 {row['candidates']} 个控件。")
         scope.check()
         tokens = []
         try:
+            options = {"diagram": diagram} if row.get("vision") == "image" else {}
             async with asyncio.timeout(MODEL_SECONDS):
                 decision = await asyncio.to_thread(cycle_ui_decision.decide, self.ws, self.reference, observation,
-                                                   usage=tokens.append)
+                                                   usage=tokens.append, **options)
         except cycle_ui_decision.InvalidDecision:
             row.update(action="invalid", outcome="rejected")
             return None
         except TimeoutError:
             raise runner._Unavailable(_TIMEOUT) from None
+        except cycle_ui_decision.ImageRejected:
+            self.vision = False
+            self.notify("模型服务拒绝了图像请求，下一次只提供本机画面对比结果。")
+            raise
         except provider.ModelError as exc:
             cause = "结果未知，可能已计费" if exc.unknown else "未取得可用响应"
             raise runner._Unavailable(f"UI 主控模型{cause}，未自动重发或改用本地策略。") from None
@@ -201,7 +220,18 @@ class Navigator:
                 if not turn:
                     learned = self.memory.route(kind, key)
                     initial = key
-                observation_state = dict(state, previous_target=hint) if hint else state
+                observation_state = dict(state)
+                if hint:
+                    observation_state["previous_target"] = hint
+                # Give the controller the result of its last move even across goals.
+                # Only counts and state changes are exported, never prior DOM text.
+                current = {(item.role, item.label, item.zone) for item in items}
+                if self._previous:
+                    old, flags = self._previous
+                    observation_state["changes"] = dict(appeared=len(current - old), gone=len(old - current),
+                                                        menu=state["menu"] != flags["menu"],
+                                                        dialog=state["dialog"] != flags["dialog"])
+                self._previous = current, state
                 observation = dict(goal=kind, target=name, controls=visible, state=observation_state, choices=choices,
                                    experience=learned, recent=self.recent[-6:], feedback=feedback)
                 decision = await self._request(scope, observation)
@@ -286,7 +316,7 @@ class Navigator:
         raise runner._Unavailable("当前步骤多次调整仍无进展，未重新执行已完成的操作。")
 
 
-def covered(case, rows):
+def covered(case, rows, *, provisional=False):
     """Require a revalidated model decision at every modeled point of a successful case."""
     if not isinstance(rows, list) or not 0 < len(rows) <= MAX_CALLS:
         return False
@@ -294,6 +324,23 @@ def covered(case, rows):
                if isinstance(r, dict) and r.get("outcome") == "selected"
                and type(r.get("step")) is int and isinstance(r.get("goal"), str)
                and isinstance(r.get("action"), str)}
+
+    selected = [r for r in rows if isinstance(r, dict) and r.get("outcome") == "selected"]
+    decisions = [r for r in selected if r.get("goal") == "verify_new"]
+    if provisional or decisions:
+        if (len(decisions) != 1 or len(selected) < 3 or decisions[0] is not selected[1]
+                or (selected[0].get("step"), selected[0].get("goal"), selected[0].get("action")) != (1, "new", "new")
+                or (decisions[0].get("step"), decisions[0].get("action")) != (1, "proceed")
+                or sum(r.get("goal") == "new" for r in selected) != 1):
+            return False
+        flags = decisions[0].get("evidence")
+        if not isinstance(flags, list) or not all(isinstance(k, str) for k in flags):
+            return False
+        proof = set(flags)
+        if (not {"stable", "empty_surface", "empty_editor", "bound_id"} <= proof
+                or proof.intersection({"unchanged", "loading", "blocked", "pending_id"})
+                or len(proof.intersection({"title_reset", "messages_cleared", "visual_changed"})) < 2):
+            return False
 
     def sent(index):
         return ((index, "composer", "composer") in choices and
@@ -333,13 +380,17 @@ def report(assessed):
     hints = sum(row.get("prior") is True for _, row in rows)
     lines = ["", "## UI 主控模型决策", "",
              f"共调用 {len(rows)} 次，{hints} 次有已验证的项目经验可参考。目标选择由浏览器复核，执行结果以步骤证据为准。",
-             "", "| 用例 | 步骤 | 目标 | 观察控件数 | 模型选择 | 处理结果 |",
-             "| --- | --- | --- | --- | --- | --- |"]
+             "", "| 用例 | 步骤 | 目标 | 观察控件数 | 模型选择 | 处理结果 | 状态证据 |",
+             "| --- | --- | --- | --- | --- | --- | --- |"]
     tokens = [row["tokens"] for _, row in rows if type(row.get("tokens")) is int and row["tokens"] >= 0]
     if tokens:
         lines.insert(4, f"模型服务返回 {len(tokens)} 次用量记录，共 {sum(tokens)} Token。")
     for number, row in rows:
+        labels = [_VISION.get(str(row.get("vision")))]
+        if isinstance(row.get("evidence"), list):
+            labels.extend(_EVIDENCE.get(str(key)) for key in row["evidence"])
         lines.append(_row(number, row.get("step", "—"), _GOALS.get(str(row.get("goal")), "—"),
                           row.get("candidates", "—"), _ACTIONS.get(str(row.get("action")), "—"),
-                          _OUTCOMES.get(str(row.get("outcome")), "未确认")))
+                          _OUTCOMES.get(str(row.get("outcome")), "未确认"),
+                          "、".join(filter(None, labels)) or "—"))
     return lines

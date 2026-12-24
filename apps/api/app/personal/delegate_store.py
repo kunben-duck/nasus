@@ -61,6 +61,8 @@ def authorization(cycle):
                  design_revision=d["design_revision"], include_code=d["include_code"])
     if cycle.get("ui_agent"):
         scope.update(ui_agent=True, controller=cycle.get("_controller"))
+        if cycle.get("ui_vision"):
+            scope["ui_vision"] = True
     if cycle.get("browser_origins"):
         scope["browser_origins"] = list(cycle["browser_origins"])
     return scope

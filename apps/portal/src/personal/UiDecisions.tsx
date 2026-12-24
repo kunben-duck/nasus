@@ -2,13 +2,21 @@ import { uiDecisionLimit, type UiDecision } from './cycles'
 
 // Show only known action categories and counts. Labels from the page or model stay out of the trace.
 const goals = {
+  verify_new: '确认新会话', verify_identity: '核验首问会话',
   new: '准备新会话', agent: '打开 Agent 选择', option: '选择目标 Agent', composer: '定位消息输入框',
   submit: '提交本轮问题', click: '点击已批准目标', fill: '填写已批准字段', select: '选择已批准选项',
   check: '勾选', uncheck: '取消勾选', inspect: '核对当前页面',
 }
 const actions = {
   ...goals, expand: '展开菜单', hover: '悬浮查看菜单', dismiss: '关闭引导', ready: '使用经核验的空白页',
+  proceed: '继续首问', recheck: '复查当前页面', visual: '复核画面变化',
   enter: '按回车提交', wait: '等待重查', stop: '停止', invalid: '无效选择', error: '模型调用未完成',
+}
+const vision = { local: '本机画面对比', image: '脱敏示意图' }
+const evidence = {
+  title_reset: '标题已重置', messages_cleared: '旧消息已清空', empty_editor: '唯一空输入框', empty_surface: '消息区为空',
+  welcome: '出现欢迎区', visual_changed: '画面已变化', stable: '页面稳定', pending_id: '首问后核验标识',
+  bound_id: '首问后已核实新标识', unchanged: '未确认会话变化', loading: '页面更新中', blocked: '有遮挡或验证提示',
 }
 const outcomes = {
   selected: '已核对目标', observed: '已重新观察', changed: '页面变化，重新决策', rejected: '拒绝无效选择',
@@ -33,6 +41,9 @@ export function UiDecisions({ rows }: { rows?: UiDecision[] }) {
     <p className="cyHint">每条用例每轮最多调用 {uiDecisionLimit} 次模型，可能计费。操作和断言结果请查看步骤证据。</p>
     {usage.length > 0 && <p className="cyHint">模型服务返回 {usage.length} 次用量记录，共 {usage.reduce((sum, n) => sum + n, 0)} Token。</p>}
     {rows.map((row, i) => <p key={i}>第 {count(row.step)} 步 · {label(goals, row.goal)} · 观察到 {count(row.candidates)} 个控件
-      {row.prior && ' · 有项目经验可参考'} · 选择「{label(actions, row.action)}」 · {label(outcomes, row.outcome)}</p>)}
+      {row.prior && ' · 有项目经验可参考'} · 选择「{label(actions, row.action)}」 · {label(outcomes, row.outcome)}
+      {row.vision && ' · ' + label(vision, row.vision)}
+      {Array.isArray(row.evidence) && row.evidence.length > 0 && <span className="cyHint"> · {row.evidence.map(flag =>
+        label(evidence, flag)).join('、')}</span>}</p>)}
   </details>
 }

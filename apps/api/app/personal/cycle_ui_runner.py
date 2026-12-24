@@ -453,7 +453,7 @@ async def _prepare(page, scope, steps, case, snapshot):
     try:
         extra = REPLY_SECONDS + TITLE_SECONDS if env.mode == "existing" else 0
         if scope.navigator and env.mode != "continue":
-            extra += (3 if env.mode == "existing" else 1) * scope.navigator.budget
+            extra += (3 if env.mode == "existing" else 2) * scope.navigator.budget
         async with asyncio.timeout(3 * ACTION_SECONDS + extra):
             while not task.done():
                 await asyncio.wait([task], timeout=LIVE_INTERVAL)

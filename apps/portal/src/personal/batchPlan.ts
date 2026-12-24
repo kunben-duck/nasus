@@ -18,7 +18,7 @@ export type BatchSummary = CaseCounts & {
   browser_origins?: string[]
   created_at: string; updated_at: string; status: keyof typeof batchLabels
   total: number; reported: number; blocked: number; passed_requirements: number; mixed_builds: boolean
-  allow_writes: boolean; ui_agent?: boolean; login_required: boolean; auto_regress: boolean
+  allow_writes: boolean; ui_agent?: boolean; ui_vision?: boolean; login_required: boolean; auto_regress: boolean
 }
 export type BatchItem = CaseCounts & BatchRequirement & {
   cycle_id: string; title: string; status: CycleStatus; stage: Delegation['stage']

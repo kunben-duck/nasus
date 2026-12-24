@@ -52,7 +52,7 @@ def run_ui(service, cycle, case, progress, frame):
         from . import cycle_ui_agent, cycle_experience
         navigator = cycle_ui_agent.Navigator(
             service.ws, cycle["_controller"], case.get("_ui_experience") or cycle_experience.Experience(),
-            case.get("_decision_event", lambda _: None))
+            case.get("_decision_event", lambda _: None), vision=cycle.get("ui_vision") is True)
         case = {**case, "_navigator": navigator}
     if cycle.get("login_required"):
         result = service.logins.execute_ui(cycle, case, progress, frame=frame, stopping=service.stop.is_set)
@@ -62,7 +62,9 @@ def run_ui(service, cycle, case, progress, frame):
                                          frame=frame, stopping=service.stop.is_set, browser_path=path)
     if navigator:
         result["ui_decisions"] = navigator.trace
-        if result["status"] == "passed" and not cycle_ui_agent.covered(case, navigator.trace):
+        if navigator.provisional:
+            result["ui_provisional"] = True
+        if result["status"] == "passed" and not cycle_ui_agent.covered(case, navigator.trace, provisional=navigator.provisional):
             result.update(status="unverified", summary="缺少与浏览器步骤对应的主控模型决策证据。")
     return result
 
