@@ -85,6 +85,8 @@ def create(db, project, command, key, digest, logins):
                     allow_writes=cycle["allow_writes"], prepare_sessions=cycle["prepare_sessions"],
                     login_required=bool(command.login_id),
                     auto_regress=cycle["auto_regress"])
+    if command.ui_agent:
+        manifest["ui_agent"] = True
     if cycle.get("browser_origins"):
         manifest["browser_origins"] = cycle["browser_origins"]
     if command.chat:

@@ -39,7 +39,7 @@ def run_ui(service, cycle, case, progress, frame):
     from . import browser_environment, browser_scope, cycle_ui_runner
     if not cycle.get("authorized") or not cycle.get("browser_authorized"):
         raise Conflict("缺少浏览器操作授权。")
-    browser_scope.authorized(cycle)  # Check integrity of legacy receipts only.
+    browser_scope.authorized(cycle)  # Recheck model consent and legacy receipts at dispatch.
     if case.get("auto_ui"):
         case = {**case, "entry_path": cycle["entry_path"]}
     writes = partial_access(cycle, case.get("basis"), case.get("steps"))
@@ -47,11 +47,24 @@ def run_ui(service, cycle, case, progress, frame):
         raise Conflict("未核实本轮独立会话和写入授权，未操作页面。")
     if writes != cycle["allow_writes"]:
         cycle = {**cycle, "allow_writes": writes}
+    navigator = None
+    if cycle.get("ui_agent") and case.get("auto_ui"):
+        from . import cycle_ui_agent, cycle_experience
+        navigator = cycle_ui_agent.Navigator(
+            service.ws, cycle["_controller"], case.get("_ui_experience") or cycle_experience.Experience(),
+            case.get("_decision_event", lambda _: None))
+        case = {**case, "_navigator": navigator}
     if cycle.get("login_required"):
-        return service.logins.execute_ui(cycle, case, progress, frame=frame, stopping=service.stop.is_set)
-    path, _ = browser_environment.preference(service.ws)
-    return cycle_ui_runner.execute(cycle["origin"], case, progress, allow_writes=cycle["allow_writes"],
-                                   frame=frame, stopping=service.stop.is_set, browser_path=path)
+        result = service.logins.execute_ui(cycle, case, progress, frame=frame, stopping=service.stop.is_set)
+    else:
+        path, _ = browser_environment.preference(service.ws)
+        result = cycle_ui_runner.execute(cycle["origin"], case, progress, allow_writes=cycle["allow_writes"],
+                                         frame=frame, stopping=service.stop.is_set, browser_path=path)
+    if navigator:
+        result["ui_decisions"] = navigator.trace
+        if result["status"] == "passed" and not cycle_ui_agent.covered(case, navigator.trace):
+            result.update(status="unverified", summary="缺少与浏览器步骤对应的主控模型决策证据。")
+    return result
 
 
 def run_http(service, cycle, case, progress, frame):

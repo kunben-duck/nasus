@@ -87,6 +87,10 @@ def _evaluate(cycle, run):
             status, summary, row = "unverified", "用例或执行结果重复，无法确定唯一证据", None
         else:
             status, summary = _result(case, row)
+            if status == "passed" and cycle.get("ui_agent") and case.get("auto_ui"):
+                from . import cycle_ui_agent
+                if not cycle_ui_agent.covered(case, row.get("ui_decisions")):
+                    status, summary = "unverified", "缺少与浏览器步骤对应的主控模型决策证据。"
             if row and any(n["severity"] == "blocked" for n in row.get("network", [])):
                 status = "unverified"
             if case.get("auto_ui") and status != "unverified":
@@ -528,6 +532,9 @@ def make_report(cycle, run):
     if run.get("reason"):
         lines.extend(["", "本轮原因 " + _md(run["reason"])])
     lines.extend(_network(run, assessed))
+    if cycle.get("ui_agent"):
+        from . import cycle_ui_agent
+        lines.extend(cycle_ui_agent.report(assessed))
     if cycle.get("delegation"):
         lines.extend(_delegated_scope(cycle, coverage, assessed))
     if run.get("plan"):

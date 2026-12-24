@@ -53,6 +53,7 @@ class _Traffic:
     the Agent is read-only. Never wait for global network idle on a live app.
     """
     explored_path = ""
+    navigator = None
 
     def __init__(self, origin, writes, stopping):
         self.url = httpx.URL(origin)
@@ -271,7 +272,12 @@ async def _drive(page, origin, step, target, scope, live):
     async def action():
         nonlocal target
         writes = scope.allow_writes
-        if automatic and scope.dynamic and step.action == "click":
+        selected = None
+        if automatic and scope.navigator:
+            from . import cycle_ui_agent
+            if kind := cycle_ui_agent.goal(step, scope.dynamic):
+                selected = await scope.navigator.pick(page, scope, kind, step.selector)
+        elif automatic and scope.dynamic and step.action == "click":
             intent = cycle_dynamic.click_action(scope.dynamic, step.selector)
             if intent != "click":
                 # The menu can be replaced during preview. Only retry observation.
@@ -282,15 +288,15 @@ async def _drive(page, origin, step, target, scope, live):
             await scope.dynamic.check_upload(scope)
         if dynamic:
             scope.anchor = None
-            return await cycle_dynamic.perform(page, scope, step)
+            return await cycle_dynamic.perform(page, scope, step, selected=selected)
         if scope.anchor and step.action == "expect_text":
             return await cycle_targets.anchor_assertion(page, scope.anchor, step, target, automatic=automatic)
         if automatic and scope.explored_path and step.action == "click":
             result = await cycle_targets.perform(page, origin, step.model_dump(), target, writes=writes,
-                                                 explored_path=scope.explored_path)
+                                                 explored_path=scope.explored_path, selected=selected)
         elif automatic:
             result = await cycle_targets.perform(page, origin, step.model_dump(), target, writes=writes,
-                                                 dialogue=scope.dynamic)
+                                                 dialogue=scope.dynamic, selected=selected)
         else:
             result = await _perform(page, origin, step, target, writes=writes)
         if not assertion:
@@ -301,6 +307,10 @@ async def _drive(page, origin, step, target, scope, live):
     job = asyncio.create_task(action())
     try:
         extra = scope.dynamic.wait_seconds() if dynamic else 0
+        if scope.navigator and not assertion:
+            from . import cycle_ui_agent
+            if cycle_ui_agent.goal(step, scope.dynamic):
+                extra += (2 if step.action == "send" else 1) * scope.navigator.budget
         async with asyncio.timeout(ACTION_SECONDS + extra + 1):
             while not job.done():
                 await asyncio.wait([job], timeout=LIVE_INTERVAL)
@@ -362,6 +372,11 @@ async def _discover(page, step, scope, snapshot):
     scope.check()
     if cycle_business.requires_write([step]) and not scope.allow_writes:
         raise _Unavailable("此操作需要写入授权，未操作页面。")
+    if scope.navigator:
+        from . import cycle_ui_agent
+        if cycle_ui_agent.goal(step, scope.dynamic):
+            # The target is selected from a fresh observation after preview.
+            return None
     action = scope.dynamic.action if scope.dynamic else step.action
     if scope.dynamic and action == "click":
         action = cycle_dynamic.click_action(scope.dynamic, step.selector)
@@ -410,6 +425,7 @@ async def _run_steps(page, scope, origin, steps, progress, frame, *, case=None):
     """One plan, one set of evidence rules for both browser modes."""
     from . import cycle_business, cycle_dynamic
     scope.dynamic = cycle_dynamic.State() if cycle_business.dynamic(steps) else None
+    scope.navigator = (case or {}).get("_navigator")
     if scope.dynamic and case and case.get("_ui_experience") is not None:
         scope.dynamic.experience = case["_ui_experience"]
         scope.dynamic.notify = case.get("_ui_event")
@@ -436,6 +452,8 @@ async def _prepare(page, scope, steps, case, snapshot):
     task = asyncio.create_task(env.prepare(page, scope, steps))
     try:
         extra = REPLY_SECONDS + TITLE_SECONDS if env.mode == "existing" else 0
+        if scope.navigator and env.mode != "continue":
+            extra += (3 if env.mode == "existing" else 1) * scope.navigator.budget
         async with asyncio.timeout(3 * ACTION_SECONDS + extra):
             while not task.done():
                 await asyncio.wait([task], timeout=LIVE_INTERVAL)
@@ -500,6 +518,11 @@ async def _execute_steps(page, scope, origin, steps, progress, frame, case=None)
                 if announce:
                     announce("会话准备 · 入口已打开，开始核对会话。")
                 actual = await _prepare(page, scope, steps, case, snapshot)
+            if index == 1 and status == "passed" and scope.navigator and not scope.navigator.trace:
+                from . import cycle_ui_agent
+                if not any(cycle_ui_agent.goal(s, None) for s in steps[1:]):
+                    # A read-only inspection with no intermediate control action.
+                    await scope.navigator.pick(page, scope, "inspect")
             await scope.settle()
             image = await _capture(page, target, scope)
             scope.check()

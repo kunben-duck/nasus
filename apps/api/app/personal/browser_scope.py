@@ -1,4 +1,4 @@
-"""Read-only validation of stored P23 authorizations and retained run evidence.
+"""Validation of model-driven UI grants, legacy P23 permissions and retained evidence.
 
 New UI operations do not grant or intercept browser services. An old sealed
 result must still match its original grant and predecessor on re-evaluation.
@@ -27,19 +27,38 @@ def normalize(values, primary):
     return sorted(origins)
 
 
+def agent_grant(cycle):
+    """Standalone approved cases have no delegated requirement authorization."""
+    keys = ("id", "project_id", "origin", "entry_path", "build_path", "build_field", "auto_ui",
+            "authorized", "browser_authorized", "allow_writes", "login_required", "model_planning",
+            "parallel_review", "auto_regress", "auto_bug", "ui_agent", "_controller")
+    return {key: cycle.get(key) for key in keys}
+
+
 def authorized(cycle):
     """Check the durable grant again at the browser boundary, never trust a case or model."""
+    grant = cycle.get("_authorization", {})
+    if not isinstance(grant, dict):
+        raise Conflict("浏览器授权记录无效，已停止执行。")
     origins = cycle.get("browser_origins", [])
-    if not origins and not cycle.get("_browser_authorization") and not cycle.get("_authorization", {}).get("browser_origins"):
+    agent = cycle.get("ui_agent") or "_ui_authorization" in cycle or grant.get("ui_agent")
+    legacy = origins or cycle.get("_browser_authorization") or grant.get("browser_origins")
+    if not agent and not legacy:
         return []
+
+    permitted = cycle.get("authorized") and cycle.get("browser_authorized")
     if "delegation" in cycle:
         from . import delegate_store
-        matches = cycle_runner._same(cycle.get("_authorization"), delegate_store.authorization(cycle))
+        permitted = permitted and cycle_runner._same(grant, delegate_store.authorization(cycle))
     else:
-        expected = dict(origin=cycle["origin"], allow_writes=cycle["allow_writes"], browser_origins=origins)
-        matches = cycle_runner._same(cycle.get("_browser_authorization"), expected)
-    if (not matches or not cycle.get("authorized") or not cycle.get("browser_authorized")
-            or not isinstance(origins, list) or origins != normalize(origins, cycle["origin"])):
+        if agent:
+            permitted = permitted and cycle_runner._same(cycle.get("_ui_authorization"), agent_grant(cycle))
+        if legacy:
+            expected = dict(origin=cycle["origin"], allow_writes=cycle["allow_writes"], browser_origins=origins)
+            permitted = permitted and cycle_runner._same(cycle.get("_browser_authorization"), expected)
+    if agent and (not permitted or cycle.get("ui_agent") is not True or not cycle.get("_controller")):
+        raise Conflict("UI 执行模型或目标与本周期授权记录不一致，已停止执行。")
+    if legacy and (not permitted or not isinstance(origins, list) or origins != normalize(origins, cycle["origin"])):
         raise Conflict("浏览器服务范围与本周期授权不一致，已停止执行。")
     return origins
 

@@ -273,7 +273,7 @@ export type ProjectDefaults = Partial<Pick<Target, 'environment' | 'build_path' 
 
 export type Settings = {
   target: Target; url: string; allow_writes: boolean
-  prepare_sessions?: boolean
+  prepare_sessions?: boolean; ui_agent?: boolean
   login: LoginChoice
   include_code: boolean; model_planning: boolean; remember: boolean
 }
@@ -283,6 +283,7 @@ export function withProjectSkills(settings: Settings, skills: ProjectSkill[] = [
   const off = new Set(disabled.map(skill => skill.id))
   const data = {
     ...settings,
+    ...(off.has('ui-automation') && { ui_agent: false }),
     ...(settings.prepare_sessions && { prepare_sessions: settings.allow_writes && !off.has('ui-automation') }),
     include_code: settings.include_code && !off.has('code-analysis'),
     target: { ...settings.target, parallel_review: settings.target.parallel_review && !off.has('parallel-review') },
@@ -290,7 +291,7 @@ export function withProjectSkills(settings: Settings, skills: ProjectSkill[] = [
   return { data, off, disabled }
 }
 
-// Project defaults never carry permission to mutate data or the identity of a past build.
+// Never restore write or UI model consent or a previous build from project defaults.
 export function fromDefaults(defaults: ProjectDefaults): Settings {
   const target = {
     ...blankTarget, environment: defaults.environment ?? '', build_path: defaults.build_path ?? '',
@@ -306,7 +307,7 @@ export function fromDefaults(defaults: ProjectDefaults): Settings {
 
 export function changeAddress(data: Settings, url: string): Settings {
   return {
-    ...data, url, allow_writes: false, prepare_sessions: false,
+    ...data, url, allow_writes: false, prepare_sessions: false, ui_agent: false,
     login: data.login === 'off' ? 'off' : 'required',
     target: { ...data.target, build: '', environment: '', build_path: '', build_field: 'build', auto_regress: false },
   }
@@ -346,6 +347,7 @@ export function authorization(projectId: string, settings: Settings, chat?: Chat
     ...(chat && { chat: { task_id: chat.task_id, turn_id: chat.turn_id } }),
     ...loginBinding(settings.login, projectId, url),
     authorized: true, browser_authorized: true, allow_writes, include_code, remember, model_planning,
+    ...(settings.ui_agent === true && { ui_agent: true }),
     ...(allow_writes && settings.prepare_sessions && { prepare_sessions: true }),
     auto_bug: target.auto_bug, auto_regress: target.auto_regress, parallel_review: target.parallel_review,
     ...(target.environment.trim() && { environment: target.environment.trim() }),

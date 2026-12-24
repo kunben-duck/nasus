@@ -59,6 +59,8 @@ def authorization(cycle):
             "login_required", "model_planning", "parallel_review", "auto_regress", "auto_bug")
     scope = dict({k: cycle.get(k) for k in keys}, design_id=d["design_id"],
                  design_revision=d["design_revision"], include_code=d["include_code"])
+    if cycle.get("ui_agent"):
+        scope.update(ui_agent=True, controller=cycle.get("_controller"))
     if cycle.get("browser_origins"):
         scope["browser_origins"] = list(cycle["browser_origins"])
     return scope
@@ -84,6 +86,8 @@ def start(db, cycle, command):
                                  agent_actions=[],
                                  design_id=command.design_id, design_revision=command.design_revision,
                                  requirement=text, answers=[], include_code=command.include_code))
+    if command.ui_agent and "ui-automation" not in cycle["_skills"]:
+        raise Conflict("使用主控模型操作页面前，请在项目中启用浏览器自动化。")
     cycle["_authorization"] = authorization(cycle)
     cycle["title"] = command.title.strip() or "全程测试 · " + " ".join(text.split())[:70]
     if command.remember:

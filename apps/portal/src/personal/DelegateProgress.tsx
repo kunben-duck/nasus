@@ -247,7 +247,8 @@ function canOfferGrant(cycle: Cycle) {
 }
 
 function CurrentGrant({ cycle }: { cycle: Cycle }) {
-  return <p className="cyHint">本周期权限 · {cycle.browser_authorized && '浏览器已授权 · '}Agent 写入{cycle.allow_writes ? '已授权' : '未授权'} · 独立会话准备{cycle.prepare_sessions ? '已授权' : '未授权'}</p>
+  return <p className="cyHint">本周期权限 · {cycle.browser_authorized && '浏览器已授权 · '}Agent 写入{cycle.allow_writes ? '已授权' : '未授权'} · 独立会话准备{cycle.prepare_sessions ? '已授权' : '未授权'}
+    {cycle.ui_agent && ' · 已授权模型驱动 UI 执行'}</p>
 }
 
 function blockedByGrant(cycle: Cycle, cause?: Stop['cause']) {
@@ -553,7 +554,7 @@ export function DelegateSupplement({ cycle, disabled, send, cancel }: Controls &
     {cycle.browser_authorized && <PageNetworkNotice />}
     <p>按原计划重跑本需求的全部用例，保留历史证据并重新生成报告。
       {cycle.allow_writes && '操作可能再次写入或删除数据。'}
-      {(cycle.parallel_review || cycle.model_planning) && '模型调用可能产生费用。'}</p>
+      {(cycle.parallel_review || cycle.model_planning || cycle.ui_agent) && '模型调用可能产生费用。'}</p>
     <label>补测说明<textarea rows={3} value={note} maxLength={1000}
       onChange={e => { update(e.target.value); agree(false) }} /></label>
     <label className="cyCheck"><input type="checkbox" checked={consent} onChange={e => agree(e.target.checked)} />

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, errorText, pending, type Design, type Summary } from './api'
-import type { RoleProps } from './tasks'
+import { uiController, type RoleProps } from './tasks'
+import { UiAgentOption } from './UiAgentOption'
 import { cyclePath } from './cycles'
 import { batchLimit, batchRequest, planError, planItem, priorities, type BatchRequirement, type RequirementRef } from './batchPlan'
 import { changeAddress, fromDefaults, requestFor, withProjectSkills, type ChatOrigin, type ProjectDefaults } from './delegation'
@@ -67,12 +68,12 @@ function DelegateForm({ projectId, project, initialId, batch, chat, reconcile, d
   const active = models.find(m => m.active)
   const analyst = models.find(m => m.id === (config?.analyst ?? active?.id))
   const generator = models.find(m => m.id === (config?.generator ?? active?.id))
-  const controller = models.find(m => m.id === (config?.controller ?? active?.id ?? analyst?.id))
+  const controller = uiController(models, config)
   const authenticated = loginReady(data.login, projectId, url)
   const noExecutor = off.has('ui-automation') && off.has('api-testing')
-  const ready = !catalog.loading && !catalog.error && !noExecutor && selected && url.trim() && config && analyst && generator && authenticated
+  const ready = !catalog.loading && !catalog.error && !noExecutor && selected && url.trim() && config && analyst && generator && authenticated && (!data.ui_agent || controller)
   const changeLogin = useCallback((login: LoginChoice) => {
-    set(previous => ({ ...previous, login, allow_writes: false }))
+    set(previous => ({ ...previous, login, allow_writes: false, ui_agent: false }))
     warn('')
   }, [])
   const usingDefaults = defaults.url && defaults.url === url
@@ -106,13 +107,13 @@ function DelegateForm({ projectId, project, initialId, batch, chat, reconcile, d
     </div>
     <section className="csBlock">
       {rows && members ? <BatchFields rows={rows} members={members} choices={chat ? undefined : designs}
-        update={next => { plan(next); set({ ...data, allow_writes: false }); warn('') }} />
+        update={next => { plan(next); set({ ...data, allow_writes: false, ui_agent: false }); warn('') }} />
       : chat ? <strong>本轮需求 · {design?.title} · v{chat.proposal.design_revision}</strong> : <div className="csLine">
         <label className="csGrow">测试需求<select aria-label="测试需求" value={design?.id ?? ''}
           onChange={e => {
             const id = e.target.value
             select({ id, revision: designs.find(d => d.id === id)?.revision })
-            set({ ...data, allow_writes: false })
+            set({ ...data, allow_writes: false, ui_agent: false })
             warn('')
           }}>
           <option value="">请选择已保存的需求</option>
@@ -150,6 +151,8 @@ function DelegateForm({ projectId, project, initialId, batch, chat, reconcile, d
           : '不新建测试会话，操作可能使用被测系统当前打开的会话。'}</p>
       </>}
       {!off.has('ui-automation') && <p className="cyHint">上传和发送消息需要写入授权。nasus 会按需求中的文件名生成测试文件，不读取你的本地文件。下载时会核对文件名和大小。</p>}
+      {!off.has('ui-automation') && <UiAgentOption checked={data.ui_agent === true} model={controller?.name}
+        disabled={catalog.loading || !authenticated} onChange={ui_agent => set({ ...data, ui_agent })} />}
       <label className="csCheck"><input type="checkbox" checked={target.auto_bug}
         onChange={e => set({ ...data, target: { ...target, auto_bug: e.target.checked } })} />
         断言失败时自动创建本地缺陷单</label>
@@ -166,7 +169,7 @@ function DelegateForm({ projectId, project, initialId, batch, chat, reconcile, d
       </details>
       <label className="csCheck"><input type="checkbox" checked={remember}
         onChange={e => set({ ...data, remember: e.target.checked })} />
-        保存为项目默认设置，下次预填环境与测试选项，写入权限需重新选择</label>
+        保存为项目默认设置，下次预填环境与测试选项，写入权限和模型驱动 UI 执行需重新选择</label>
       {!off.has('ui-automation') && <p className="cyHint">{remember
         ? '通过验证后，记住本项目在该环境定位对话控件的方法。下次会重新核对页面，定位经验不含对话内容和会话标识。'
         : '本次任务不读取或更新项目的控件定位经验。'}</p>}
@@ -209,7 +212,8 @@ function DelegateForm({ projectId, project, initialId, batch, chat, reconcile, d
           : 'Agent 仅执行只读操作。涉及写入的步骤会受阻。'}</p>
         <p>{target.auto_regress ? '等待修复期间将轮询构建，发现新版本后自动回归。'
           : '未开启自动回归。可在更多设置中配置构建检查路径，也可在修复后手动发起回归。'}</p>
-        {(target.parallel_review || model_planning) && <p>已开启额外模型调用
+        {(target.parallel_review || model_planning || data.ui_agent) && <p>已开启额外模型调用
+          {data.ui_agent && ' · 模型驱动 UI 执行'}
           {target.parallel_review && ' · 失败归因和回归覆盖'}{model_planning && ' · 辅助设计决策、浏览器用例理解和只读用例排序'}</p>}
       </div>
       {error && <p className="csWarn" role="alert">{error}</p>}

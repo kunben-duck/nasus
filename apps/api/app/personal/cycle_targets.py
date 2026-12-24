@@ -358,7 +358,8 @@ async def _control(target):
     return control
 
 
-async def perform(page, origin: str, step: dict, target, *, explored_path="", dialogue=None, writes=False):
+async def perform(page, origin: str, step: dict, target, *, explored_path="", dialogue=None, writes=False,
+                  selected=None):
     """Apply exactly one bounded intent. Only objective assertion mismatches fail."""
     from playwright.async_api import Error
     action = step["action"]
@@ -370,7 +371,7 @@ async def perform(page, origin: str, step: dict, target, *, explored_path="", di
         else:
             # Offline matching also supports a standalone, networkless document.
             expected = "about:blank" if page.url == "about:blank" else origin
-            control = await _control(target)
+            control = selected or await _control(target)
             await check_origin(control, expected)
             if action == "click":
                 if explored_path and not await control.evaluate(r"""(el, [expected, name]) =>
@@ -379,7 +380,7 @@ async def perform(page, origin: str, step: dict, target, *, explored_path="", di
                     (!el.target || el.target === '_self') && !el.closest('[data-nasus-mask]')
                 """, [origin + explored_path, step["selector"]]):
                     raise runner._Unavailable("入口链接已变化，未点击未核对的目标。")
-                if dialogue:
+                if dialogue and selected is None:
                     from . import cycle_chat_controls, cycle_dynamic
                     kind = cycle_dynamic.click_action(dialogue, step["selector"])
                     if kind != "click":

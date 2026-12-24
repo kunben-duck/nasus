@@ -491,6 +491,14 @@ async def _verify_agent(page, scope):
         await asyncio.sleep(0.1)
 
 
+async def enter_to_send(control):
+    return await control.evaluate(r"""el =>
+        el.enterKeyHint === 'send' || el.getAttribute('aria-keyshortcuts') === 'Enter' ||
+        /(?:enter|回车)\s*(?:键)?\s*(?:发送|提交|to send)/i.test(
+          [el.placeholder, el.title, el.getAttribute('aria-description')].join(' '))
+    """)
+
+
 async def _compose(page, control, scope, message, selector):
     from . import cycle_environment
     state = scope.dynamic
@@ -516,12 +524,10 @@ async def _compose(page, control, scope, message, selector):
         await targets.check_origin(control, scope.url)
     # Use only an explicit send button or a field advertising Enter-to-send.
     # Never try both routes when no reply appears.
-    send_by_key = await control.evaluate(r"""el =>
-        el.enterKeyHint === 'send' || el.getAttribute('aria-keyshortcuts') === 'Enter' ||
-        /(?:enter|回车)\s*(?:键)?\s*(?:发送|提交|to send)/i.test(
-          [el.placeholder, el.title, el.getAttribute('aria-description')].join(' '))
-    """)
-    if send_by_key and not await targets._count(await _candidate(page, "submit", "", state)):
+    send_by_key = await enter_to_send(control)
+    if scope.navigator:
+        button = await scope.navigator.pick(page, scope, "submit", editor=control, enter=send_by_key)
+    elif send_by_key and not await targets._count(await _candidate(page, "submit", "", state)):
         button = None
     else:
         button = await targets._control(await resolve(page, "submit", "", state))
@@ -539,14 +545,18 @@ async def _compose(page, control, scope, message, selector):
     if button:
         if not await button.evaluate("el => el.isConnected"):
             state.recover("发送按钮已重绘，正在复核当前唯一入口，未重复填写。")
-            button = await targets._control(await resolve(page, "submit", "", state))
+            button = (await scope.navigator.pick(page, scope, "submit", editor=control) if scope.navigator else
+                      await targets._control(await resolve(page, "submit", "", state)))
             await _verify_agent(page, scope)
             if scope.environment:
                 await cycle_environment.verify_before_send(page, scope)
             if not await control.evaluate("""(el, value) => el.isConnected &&
                     (el.matches('input,textarea') ? el.value : el.innerText) === value""", current):
                 raise runner._Unavailable("发送入口重绘后输入内容已变化，未重复填写或发送。")
-        await chat.verify_click(button, "submit", "")
+        if scope.navigator:
+            await scope.navigator.validate_submit(page, scope, button, control)
+        else:
+            await chat.verify_click(button, "submit", "")
     if state.immediate_topic:
         await _same_document(state)
         state.query = message
@@ -590,6 +600,8 @@ async def _await_reply(page, scope, state, button, control, prior, message):
     if button:
         await button.click()
     else:
+        if not await enter_to_send(control):
+            raise runner._Unavailable("输入框的回车发送提示已变化，未尝试其他提交方式。")
         await control.press("Enter")
     state.turns += 1
     state.status = f"第 {state.turns} 轮已发送，等待新的独立回复。"
@@ -677,7 +689,7 @@ async def _upload(page, scope, target, name):
     return "已向文件控件提供内存生成的测试文件，业务结果以页面断言为准。"
 
 
-async def perform(page, scope, step):
+async def perform(page, scope, step, *, selected=None):
     state, action = scope.dynamic, scope.dynamic.action
     if action in _TITLES:
         return await _compare(page, scope, step)
@@ -699,12 +711,12 @@ async def perform(page, scope, step):
 
     # Re-resolve after the preview. Retrying discovery is harmless, repeating
     # an uncertain mutation is not. Use one pinned element for each operation.
-    target = await resolve(page, action, step.selector, state)
+    target = None if selected else await resolve(page, action, step.selector, state)
     await scope.check_page(page)
     scope.check()
     if action == "upload":
         return await _upload(page, scope, target, step.value)
-    control = await targets._control(target)
+    control = selected or await targets._control(target)
     await targets.check_origin(control, scope.url)
     if action == "send":
         return await _send(page, control, scope, step.value, step.selector)

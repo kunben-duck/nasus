@@ -92,6 +92,8 @@ class AutoOptions(Contract):
     allow_writes: bool = False
     auto_bug: bool = False
     model_planning: bool = False
+    # Omit false to keep pre-P26 idempotency receipts byte-for-byte compatible.
+    ui_agent: bool = Field(default=False, exclude_if=lambda value: not value)
     parallel_review: bool = False
 
 
@@ -417,11 +419,20 @@ def new(db, project, command, *, logins=None):
     if isinstance(command, Delegate):
         from . import delegate_store
         delegate_store.start(db, cycle, command)
-        return cycle
-    bind(db, cycle, command.cases, browser_authorized=command.browser_authorized)
-    queue(cycle, "initial", cycle["build"], "已授权自主 UI 测试" if automatic else "已授权初测")
-    if cycle["browser_authorized"]:
-        record(cycle, "已授权独立浏览器操作与本机画面记录 · " + ("允许 Agent 写入" if cycle["allow_writes"] else "Agent 仅做只读操作"))
+    else:
+        bind(db, cycle, command.cases, browser_authorized=command.browser_authorized)
+        if cycle.get("ui_agent"):
+            controller = one(db, """SELECT coalesce(controller,(SELECT id FROM models WHERE active=1),analyst)
+                                    FROM agent_settings""")[0]
+            if not controller:
+                raise Conflict("模型驱动 UI 执行需要先配置主控模型。")
+            cycle["_controller"] = controller
+            cycle["_ui_authorization"] = browser_scope.agent_grant(cycle)
+        queue(cycle, "initial", cycle["build"], "已授权自主 UI 测试" if automatic else "已授权初测")
+        if cycle["browser_authorized"]:
+            record(cycle, "已授权独立浏览器操作与本机画面记录 · " + ("允许 Agent 写入" if cycle["allow_writes"] else "Agent 仅做只读操作"))
+    if cycle.get("ui_agent"):
+        record(cycle, "已授权主控模型根据脱敏的页面控件和状态选择 UI 操作。本周期和回归可能多次调用模型并计费。")
     return cycle
 
 

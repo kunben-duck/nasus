@@ -58,6 +58,51 @@ test('changing the target drops write permission and requires a new build probe'
   assert.throws(() => requestFor('p1', design, updated), /构建检查路径/)
 })
 
+test('P26 UI permission is explicit per target, independent of model planning or any chat proposal', () => {
+  const inherited = fromDefaults({ url, ui_agent: true, model_planning: true })
+  const chat = { task_id: 'task', turn_id: 'turn', proposal: { design_id: design.id, design_revision: 2, ui_agent: true } }
+  const send = options => requestFor('p1', design, options, chat)
+  assert.equal(send(inherited).ui_agent, undefined)
+  assert.equal(send({ ...inherited, ui_agent: 'true' }).ui_agent, undefined)
+  const enabled = { ...inherited, ui_agent: true, model_planning: false }
+  const request = send(enabled)
+  assert.equal(request.ui_agent, true)
+  assert.equal(request.model_planning, false)
+  assert.equal(request.allow_writes, false)
+  assert.equal(send(changeAddress(enabled, 'https://new.example.org')).ui_agent, undefined)
+  const skill = { id: 'ui-automation', enabled: false }
+  assert.equal(send(withProjectSkills(enabled, [skill]).data).ui_agent, undefined)
+})
+
+test('P26 new UI execution shows the selected controller and explains disclosure before opting in', async t => {
+  const { uiController } = require('../../apps/portal/src/personal/tasks.ts')
+  const models = [{ id: 'a', name: '分析' }, { id: 'c', name: '主控' }, { id: 'd', name: '启用', active: true }]
+  assert.equal(uiController(models, { controller: 'c', analyst: 'a' }).name, '主控')
+  assert.equal(uiController(models, { analyst: 'a' }).name, '启用')
+  assert.equal(uiController(models.slice(0, 2), { analyst: 'a' }).name, '分析')
+  const render = await componentRenderer(t, 'UiAgentOption')
+  assert.match(render({ checked: false }), /disabled=.*请先在模型设置中配置主控模型/s)
+  const html = render({ checked: false, model: '选择的模型' })
+  assert.doesNotMatch(html, /checked=|disabled=/)
+  assert.match(html, /aria-describedby=.*选择的模型.*每条用例每轮最多调用 32 次模型，可能计费/s)
+  assert.match(html, /脱敏的可见控件短标签、角色、页面状态、已授权的目标控件名/)
+  assert.match(html, /不会发送原始网页、截图、网址、输入值、对话内容或预期正文/)
+})
+
+test('P26 UI decision evidence is distinct from action success and never renders untrusted raw values', async t => {
+  const render = await componentRenderer(t, 'UiDecisions')
+  assert.equal(render({}), '')
+  assert.equal(render({ rows: [] }), '')
+  const choice = { step: 2, goal: 'agent', candidates: 5, action: 'expand', outcome: 'changed', prior: true, tokens: 10 }
+  const html = render({ rows: [choice, { ...choice, action: 'agent', outcome: 'selected', prior: false, tokens: 20 }] })
+  assert.match(html, /UI 主控模型 · 2 次决策 · 1 次有项目经验可参考/)
+  assert.match(html, /操作和断言结果请查看步骤证据.*2 次用量记录，共 30 Token/s)
+  assert.match(html, /第 2 步 · 打开 Agent 选择 · 观察到 5 个控件.*展开菜单.*页面变化，重新决策.*已核对目标/s)
+  const stale = render({ rows: [{ step: 'raw', goal: 'raw', candidates: 'raw', action: 'constructor', outcome: 'raw', tokens: 'raw' }] })
+  assert.doesNotMatch(stale, /raw|constructor|Token/)
+  assert.match(stale, /未识别/)
+})
+
 test('P24 never submits retired origin grants from templates or old form state', () => {
   const legacy = { browser_origins: ['https://old.example.org'], browserServices: 'https://old.example.org' }
   const settings = fromDefaults({ url, ...legacy })

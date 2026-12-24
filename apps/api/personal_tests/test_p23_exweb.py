@@ -76,6 +76,8 @@ class ExWeb(original.ChatPage):
 @unittest.skipUnless(os.environ.get("NASUS_PERSONAL_CHROMIUM"), "Requires local Chromium.")
 class MultiOriginExWeb(unittest.TestCase):
     handler = ExWeb
+    ui_agent = False
+    environment = ENVIRONMENT
     title = "Ex-Web 普通对话与知识问答 · P24"
 
     def setUp(self):
@@ -83,6 +85,9 @@ class MultiOriginExWeb(unittest.TestCase):
         self.addCleanup(self.f.doCleanups)
         self.f.setUp()
         self.addCleanup(self.f.service.logins.close)
+        self.set_up_servers()
+
+    def set_up_servers(self):
         self.chats = {}
         self.ui, self.api, self.answers, self.assets = [self.server() for _ in range(4)]
         for server in (self.ui, self.api, self.answers, self.assets):
@@ -125,7 +130,7 @@ class MultiOriginExWeb(unittest.TestCase):
             proposal = agent_store.detail(db, chat["id"])["messages"][1]["test_proposal"]
         link = dict(task_id=chat["id"], turn_id=chat["turn_id"])
         command = cycle_store.Delegate(**proposal, chat=link, url=self.url, login_id=identifier,
-                                       title=self.title, environment=ENVIRONMENT,
+                                       title=self.title, environment=self.environment, ui_agent=self.ui_agent,
                                        authorized=True, browser_authorized=True, allow_writes=True,
                                        prepare_sessions=True)
         f.id = f.service.dispatch(f.pid, command, new_id())["id"]

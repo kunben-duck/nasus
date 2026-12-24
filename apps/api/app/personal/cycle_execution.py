@@ -151,6 +151,10 @@ def _case(service, cycle, case, requires, instances=None):
         with service.ws.transaction(write=True) as db:
             event(db, cycle, *node, "progress", f"页面恢复 · {text}")
 
+    def decision_event(text):
+        with service.ws.transaction(write=True) as db:
+            event(db, cycle, *node, "progress", f"UI 主控 · {text}")
+
     def prepare_event(text):
         # Never include a browser marker, route, title or the test data in an event.
         with service.ws.transaction(write=True) as db:
@@ -169,7 +173,8 @@ def _case(service, cycle, case, requires, instances=None):
             case = {**case, "_instances": instances, "_prepare_event": prepare_event}
         if browser and case.get("auto_ui"):
             experience = cycle_experience.Experience.load(service.ws, cycle)
-            case = {**case, "_ui_experience": experience, "_ui_event": ui_event}
+            case = {**case, "_ui_experience": experience, "_ui_event": ui_event,
+                    "_decision_event": decision_event}
         result = _invoke(cycle, skill, action, service, cycle, case, progress, frame)
     if result["case_id"] != cid:
         raise Conflict("用例执行结果与本轮授权编号不一致。")

@@ -31,6 +31,12 @@ export type TaskSummary = {
 export type Role = 'controller' | 'analyst' | 'generator'
 export type Capability = { tools: boolean; message: string }
 export type ModelRoles = Record<Role, string | null> & { capabilities: Record<string, Capability> }
+export function uiController(models: Model[], config?: ModelRoles) {
+  if (!config) return
+  const id = config.controller ?? models.find(m => m.active)?.id ?? config.analyst
+  return models.find(m => m.id === id)
+}
+
 export type RoleProps = { models: Model[]; config?: ModelRoles; roleError: string; reloadRoles: () => void }
 export type TaskPoint = { title: string; source: string; included: boolean }
 export type TaskDraft = {

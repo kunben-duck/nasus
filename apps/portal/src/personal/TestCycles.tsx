@@ -2,7 +2,9 @@ import { lazy, Suspense, useEffect, useEffectEvent, useState } from 'react'
 import { downloadReport } from './api'
 import { useCycle, useReading } from './useCycle'
 import { CycleSetup, SupplementSetup } from './CycleSetup'
+import { uiController } from './tasks'
 import { AutoCycleSetup } from './AutoCycleSetup'
+import { UiDecisions } from './UiDecisions'
 import { CycleOutput, type OutputTarget } from './CycleOutput'
 import { BatchList, BatchProgress } from './CycleBatches'
 import { initialBatch } from './batchPlan'
@@ -62,7 +64,7 @@ function ProjectCycles({ projectId, project, onAsk, route, navigate, enabled, sy
   if (mode === 'start' && enabled) return <DelegateSetup {...delegation} project={project} projectId={projectId}
     initialId={designId ?? ''} done={navigate} cancel={() => navigate('')} />
   if (creating === 'auto') return <div className="cySetup"><AutoCycleSetup projectId={projectId}
-    onDone={navigate} onCancel={() => create(undefined)} /></div>
+    controller={uiController(delegation.models, delegation.config)?.name} onDone={navigate} onCancel={() => create(undefined)} /></div>
   if (creating) return <div className="cySetup"><CycleSetup projectId={projectId}
     onDone={navigate} onCancel={() => create(undefined)} /></div>
   if (route && !['start', 'start-batch'].includes(mode)) return <CyclePage id={mode} projectId={projectId}
@@ -211,6 +213,7 @@ function CycleDetails({ cycle, path, onAsk, start, supplement, initialTab, ...co
       </div>}
       {cycle.auto_ui && <div className="cyLine">
         <small>{cycle.delegation ? '全程测试' : '自主 UI 测试'} · {cycle.origin}{cycle.entry_path}</small>
+        {cycle.ui_agent && <small>已授权模型驱动 UI 执行</small>}
         {cycle.build_source === 'unknown' && <small>构建版本未核实</small>}
         {!preparing && <button className="cyLink" onClick={() => show('plan')}>
           查看执行计划 · 已生成 {cycle.cases.filter(c => c.steps.length).length} / {cycle.cases.length} 条
@@ -303,6 +306,7 @@ export function RunControls({ cycle, send, disabled }: Controls & { cycle: Cycle
       {cycle.login_required && <p>本次将复用专用窗口的登录，登录失效时暂停并等待你重新登录。</p>}
       {browser && <p>本次将{cycle.login_required ? '使用专用浏览器' : '重新启动隔离浏览器'}，并在本机保存新的操作画面。</p>}
       {cycle.auto_ui && browser && <p>已生成的步骤保持不变，执行时重新识别页面元素。未生成计划的用例将重新解析。</p>}
+      {cycle.ui_agent && browser && <p>本次沿用模型驱动 UI 执行授权，主控模型将收到脱敏的页面摘要，可能多次调用并计费。</p>}
       {cycle.model_planning && cycle.cases.some(c => !c.steps.length) &&
         <p>本地无法解析的用例将发送给分析模型，可能产生费用。</p>}
       {writes && <p className="cyWarn">本次可能再次提交写入请求。请先检查上次的执行结果和测试数据。</p>}
@@ -348,6 +352,7 @@ function Results({ cycle, run, focus, inspect }: {
           <small>{run.retained_case_ids?.includes(row.case_id) ? '保留原有结果 · ' : run.priority.includes(row.case_id) ? '优先回归 · ' : ''}{row.duration_ms} ms</small>
         </summary>
         <p>{row.summary}</p>
+        <UiDecisions rows={row.ui_decisions} />
         {row.network && <NetworkEvidence rows={row.network} />}
         {row.status === 'unverified' && <p className="cyHint">{item?.auto_ui && !row.steps.length
           ? '请在测试范围中查看执行计划，核对用例中的操作与预期结果。' : '证据不足，请核对环境和构建后再验证。'}</p>}
@@ -382,6 +387,7 @@ function Plan({ cycle }: { cycle: Cycle }) {
         : cycle.auto_ui ? '未通过接口核实构建版本' : '构建标识由人工指定'}</p>
       {cycle.delegation && <p>全程测试 · 本次需求 v{cycle.delegation.design_revision} · nasus 自动纳入 {cycle.delegation.generated} 条 · 复用 {cycle.delegation.reused} 条</p>}
       {cycle.auto_ui && supportsBrowser(cycle) && <p>浏览器步骤 · {cycle.model_planning ? '允许分析模型辅助理解用例' : '仅在本地解析用例'} · 回归时沿用已生成步骤并重新识别页面元素</p>}
+      {cycle.ui_agent && <p>UI 执行 · 已授权主控模型根据脱敏的页面状态选择操作，系统在本机校验授权和结果。</p>}
       {supportsBrowser(cycle) && <p>本机隔离浏览器 · 已授权操作与画面记录</p>}
       {supportsBrowser(cycle) && <PageNetworkNotice />}
       <p>{cycle.allow_writes ? '已授权计划中的写入步骤' : 'Agent 仅执行只读操作'} · {cycle.parallel_review ? '已授权并行评审' : '未启用并行评审'}</p>

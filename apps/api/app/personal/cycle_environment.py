@@ -191,8 +191,14 @@ class Environment:
         async def blank():
             return await probe.pin(page, scope)
 
-        handle, strategy = await cycle_entry.discover(
-            page, scope, self.emit, experience, blank=blank if probe else None)
+        if scope.navigator:
+            handle = await scope.navigator.pick(page, scope, "new", probe=probe)
+            if handle is None:
+                return
+            strategy = ""
+        else:
+            handle, strategy = await cycle_entry.discover(
+                page, scope, self.emit, experience, blank=blank if probe else None)
         if handle is None:
             experience.remember("new", strategy)
             return
@@ -204,7 +210,10 @@ class Environment:
             probe.prior.update(prior)
             probe.transition = bool(previous)
         self.emit("仅点击一次新建会话，核对新实例、消息区和标题。")
-        await cycle_entry.activate(page, scope, handle)
+        if scope.navigator:
+            await scope.navigator.activate_new(page, scope, handle)
+        else:
+            await cycle_entry.activate(page, scope, handle)
         end = monotonic() + runner.ASSERT_SECONDS
         seen, since, title = "", monotonic(), None
         while monotonic() < end:
@@ -254,8 +263,11 @@ class Environment:
     async def _seed(self, page, scope, steps):
         self.emit("正在独立会话中发送一次已授权的测试消息，建立已有会话前提。")
         selector = next((s.selector for s in steps if s.action == "send"), "")
-        target = await cycle_dynamic.resolve(page, "send", selector)
-        control = await cycle_targets._control(target)
+        if scope.navigator:
+            control = await scope.navigator.pick(page, scope, "composer", selector)
+        else:
+            target = await cycle_dynamic.resolve(page, "send", selector)
+            control = await cycle_targets._control(target)
         await verify(page, scope)
         await cycle_dynamic._send(page, control, scope, SEED, selector)
         # Preparation is never evidence that an actual case turn has passed.

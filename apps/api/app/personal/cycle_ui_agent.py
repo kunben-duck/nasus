@@ -1,0 +1,345 @@
+"""One short-lived, page-grounded decision loop per approved automatic browser case."""
+from __future__ import annotations
+
+import asyncio
+from contextlib import suppress
+from hashlib import sha256
+import re
+
+from . import cycle_environment, cycle_targets, cycle_ui_decision, cycle_ui_sight, cycle_ui_runner as runner, provider
+from .storage import encode
+
+MAX_CALLS = 32
+MAX_MOVES = 7
+MODEL_SECONDS = 45
+_GOALS = {"new": "准备新会话", "agent": "打开 Agent 选择", "option": "选择目标 Agent",
+          "composer": "定位消息输入框", "submit": "提交本轮问题", "click": "点击已批准目标",
+          "fill": "填写已批准字段", "select": "选择已批准选项", "check": "勾选", "uncheck": "取消勾选",
+          "inspect": "核对当前页面"}
+_ACTIONS = {**_GOALS, "expand": "展开菜单", "hover": "悬浮查看菜单", "dismiss": "关闭引导",
+            "ready": "使用经核验的空白页", "enter": "按回车提交", "wait": "等待重查", "stop": "停止",
+            "invalid": "无效选择", "error": "模型调用未完成"}
+_OUTCOMES = {"selected": "已核对目标", "observed": "已重新观察", "changed": "页面变化，重新决策",
+             "rejected": "拒绝无效选择", "stopped": "已停止", "error": "未确认", "applied": "已执行"}
+_AUX = {"expand", "hover", "dismiss"}
+_SUPPORTED = {"agent_trigger": "agent", "agent_choice": "option", "send": "composer",
+              **{a: a for a in ("click", "fill", "select", "check", "uncheck")}}
+_TIMEOUT = "UI 主控模型请求超时，调用结果未知，可能已计费，未自动重发。"
+
+
+def goal(step, state):
+    if step.action == "click" and state:
+        from . import cycle_dynamic
+        return _SUPPORTED[cycle_dynamic.click_action(state, step.selector)]
+    return _SUPPORTED.get(step.action)
+
+
+def _target(name):
+    # Never send a case value, assertion, locator, arbitrary URL or identifying string.
+    from . import cycle_runner
+    if not name:
+        return ""
+    if (not re.fullmatch(r"[\w\u4e00-\u9fff ·（）()\-]{1,36}", name)
+            or re.search(r"\d{4}|[a-zA-Z0-9_\-]{24}|密码|验证码|密钥|password|token|secret|credential", name, re.I)):
+        raise runner._Unavailable("目标名称不适合提交给模型，未发送页面观察。")
+    try:
+        cycle_runner._check_input(name)
+    except ValueError:
+        raise runner._Unavailable("目标名称可能含有敏感信息，未提交给模型。") from None
+    return name
+
+
+def _signature(item):
+    return item.role, item.label, item.zone, tuple(item.actions)
+
+
+def _digest(value):
+    return sha256(encode(value).encode()).hexdigest()
+
+
+async def _check(page, scope):
+    await cycle_environment._check_page(page, scope)
+    if scope.environment and scope.phase != "prepare":
+        await cycle_environment.verify(page, scope)
+
+
+class Navigator:
+    """The model chooses intent and target. Only local code can commit a browser action."""
+    budget = MAX_MOVES * (MODEL_SECONDS + 3)
+
+    def __init__(self, ws, reference, experience, notify):
+        self.ws = ws
+        self.reference = reference
+        self.memory = experience
+        self.notify = notify
+        self.trace = []
+        self.recent = []
+
+    async def _validate(self, page, scope, handle, kind, *, editor=None):
+        from playwright.async_api import Error
+
+        await _check(page, scope)
+        for item in await cycle_ui_sight.observe(page, scope, kind, editor=editor):
+            if kind in item.actions:
+                with suppress(Error):
+                    if await item.locator.evaluate("(el, old) => el === old && el.isConnected", handle, timeout=300):
+                        return
+        raise runner._Unavailable("模型选择的目标在操作前发生变化，未点击或重发。")
+
+    async def _ensure_no_draft(self, page):
+        from . import cycle_chat_controls
+        if await page.locator(cycle_chat_controls._EDITS).filter(visible=True).evaluate_all(
+                "nodes => nodes.some(el => (el.value ?? el.innerText).length)"):
+            raise runner._Unavailable("当前输入框仍有草稿，未切换会话。")
+
+    async def activate_new(self, page, scope, handle):
+        await self._validate(page, scope, handle, "new")
+        await self._ensure_no_draft(page)
+        await cycle_environment._click(page, scope, handle)
+
+    async def validate_submit(self, page, scope, handle, editor):
+        await self._validate(page, scope, handle, "submit", editor=editor)
+        if not await handle.evaluate("""(button, editor) => {
+            const owner = el => el.form || el.closest('form');
+            return editor.isConnected && button.isConnected && owner(button) === owner(editor);
+        }""", editor):
+            raise runner._Unavailable("发送按钮与本轮输入框不属于同一表单，未提交。")
+
+    async def _request(self, scope, observation):
+        if len(self.trace) >= MAX_CALLS:
+            raise runner._Unavailable("已用完本用例的 UI 模型决策次数，未继续操作。")
+        prior = bool(observation["experience"] or observation["state"].get("previous_target"))
+        row = dict(step=scope.step, goal=observation["goal"], candidates=len(observation["controls"]),
+                   action="error", outcome="error", prior=prior)
+        self.trace.append(row)
+        self.notify(f"第 {len(self.trace)} 次决策 · {_GOALS[row['goal']]} · 已观察 {row['candidates']} 个控件。")
+        scope.check()
+        tokens = []
+        try:
+            async with asyncio.timeout(MODEL_SECONDS):
+                decision = await asyncio.to_thread(cycle_ui_decision.decide, self.ws, self.reference, observation,
+                                                   usage=tokens.append)
+        except cycle_ui_decision.InvalidDecision:
+            row.update(action="invalid", outcome="rejected")
+            return None
+        except TimeoutError:
+            raise runner._Unavailable(_TIMEOUT) from None
+        except provider.ModelError as exc:
+            cause = "结果未知，可能已计费" if exc.unknown else "未取得可用响应"
+            raise runner._Unavailable(f"UI 主控模型{cause}，未自动重发或改用本地策略。") from None
+        except Exception:
+            raise runner._Unavailable("UI 主控模型不可用，请检查模型配置。未自动重发。") from None
+        finally:
+            if tokens:
+                row["tokens"] = tokens[0]
+        row["action"] = decision["action"]
+        return decision
+
+    async def _view(self, page, scope, kind, name, probe, enter, editor):
+        await _check(page, scope)
+        candidates = await cycle_ui_sight.observe(page, scope, kind, name, editor=editor)
+        state = await page.evaluate("""() => {
+            const visible = css => [...document.querySelectorAll(css)].some(el =>
+                !el.closest('[hidden],[inert],[aria-hidden=true]') && el.getClientRects().length &&
+                el.checkVisibility({opacityProperty:true, visibilityProperty:true}));
+            return {loading: document.readyState==='loading'||visible('main[aria-busy=true],[data-testid=app-loading]'),
+                dialog: visible('dialog[open],[role=dialog],[role=alertdialog],[aria-modal=true]'),
+                menu: visible('[role=listbox],[role=menu],[aria-expanded=true]')};
+        }""")
+        if kind == "submit":
+            if scope.write_count:
+                raise runner._Unavailable("填写时已观察到本轮问题的写入请求，未重复发送。")
+            # Verify the actual bound input. Only the result may leave the browser.
+            verified = editor and scope.composing and await editor.evaluate(r"""(el, value) =>
+                el.isConnected && !el.closest('[data-nasus-mask],[hidden],[inert],[aria-hidden=true]') &&
+                (el.matches('input,textarea') ? el.value : el.innerText).replace(/\r\n/g, '\n') ===
+                    value.replace(/\r\n/g, '\n')""", scope.composing)
+            if not verified:
+                raise runner._Unavailable("未确认输入内容与本轮问题一致，未重复填写或发送。")
+            state["draft_verified"] = True
+        choices = ["wait", "stop"]
+        if not state["dialog"] and not state["loading"]:
+            if probe and await probe._blank(page, scope):
+                choices.append("ready")
+            if enter:
+                from . import cycle_dynamic
+                if await cycle_dynamic.enter_to_send(editor):
+                    choices.append("enter")
+            if kind == "inspect":
+                choices.append("inspect")
+        state["fresh_ready"] = "ready" in choices
+        state["writes_allowed"] = scope.allow_writes
+        return candidates, state, choices
+
+    async def pick(self, page, scope, kind, name="", *, probe=None, enter=False, editor=None):
+        """Observe after every move. Never replay a business action on an uncertain result."""
+        from playwright.async_api import Error
+        name = _target(name)
+        feedback = ""
+        tried = set()
+        path = []
+        learned = []
+        invalid = waits = 0
+        for turn in range(MAX_MOVES):
+            items, state, choices = await self._view(page, scope, kind, name, probe, enter, editor)
+            # Scope IDs to this snapshot. Pin each candidate before waiting on the network.
+            visible, pinned = [], {}
+            for n, item in enumerate(items, 1):
+                code = f"c{turn + 1}x{n}"
+                actions = [a for a in item.actions if (a == kind or (a in _AUX and scope.allow_writes))
+                           and (a, _signature(item)) not in tried and not state["loading"]]
+                if actions:
+                    handles = await item.locator.element_handles()
+                    if len(handles) != 1:
+                        continue
+                    pinned[code] = (item, handles[0])
+                visible.append(dict(id=code, label=item.label, role=item.role, zone=item.zone, actions=actions))
+            try:
+                key = _digest([kind, name, state, sorted(_signature(v) for v in items)])
+                targets = {code: _digest(_signature(item)) for code, (item, _) in pinned.items()}
+                hint = self.memory.suggested_target(key, targets)
+                if not turn:
+                    learned = self.memory.route(kind, key)
+                    initial = key
+                observation_state = dict(state, previous_target=hint) if hint else state
+                observation = dict(goal=kind, target=name, controls=visible, state=observation_state, choices=choices,
+                                   experience=learned, recent=self.recent[-6:], feedback=feedback)
+                decision = await self._request(scope, observation)
+                await _check(page, scope)
+                row = self.trace[-1]
+                if not decision:
+                    invalid += 1
+                    if invalid > 1:
+                        raise runner._Unavailable("主控模型连续返回无效选择，未执行该操作。")
+                    feedback = "invalid_choice"
+                    self.notify("上次选择不在可用动作内，重新观察后只纠正当前决策。")
+                    continue
+                action, code = decision["action"], decision["id"]
+                if action == "stop":
+                    row["outcome"] = "stopped"
+                    raise runner._Unavailable("模型未确认安全可行的下一步，已停止当前用例。")
+                if action == "wait":
+                    waits += 1
+                    row["outcome"] = "observed"
+                    if waits > 2:
+                        raise runner._Unavailable("多次观察仍无法确认操作目标，未继续等待。")
+                    await asyncio.sleep(.6 * waits)
+                    feedback = "waited"
+                    self.recent.append(action)
+                    continue
+                latest, now, available = await self._view(page, scope, kind, name, probe, enter, editor)
+                handle = None
+                valid = action in available and not code
+                if code in pinned:
+                    item, handle = pinned[code]
+                    equivalent = [other for other in latest if _signature(item) == _signature(other)]
+                    valid = False
+                    offered = any(v["id"] == code and action in v["actions"] for v in visible)
+                    if len(equivalent) == 1 and offered and state == now:
+                        with suppress(Error):
+                            valid = await equivalent[0].locator.evaluate(
+                                "(el, old) => el === old && el.isConnected", handle, timeout=500)
+                if not valid:
+                    row["outcome"] = "changed"
+                    feedback = "page_changed"
+                    self.notify("页面在决策期间发生变化，丢弃旧目标，重新观察当前步骤。")
+                    continue
+                if action == "ready" and not await probe.pin(page, scope):
+                    row["outcome"] = "changed"
+                    feedback = "fresh_state_changed"
+                    continue
+                if handle:
+                    await cycle_targets.check_origin(handle, scope.url)
+                    if await handle.evaluate(runner._SENSITIVE):
+                        raise runner._Unavailable("当前控件受保护，未执行模型选择的操作。")
+                if code and len(targets) > 1:
+                    self.memory.learn_target(key, targets[code])
+                self.recent.append(action)
+                path.append(action)
+                if action in _AUX:
+                    if not handle or not scope.allow_writes or action not in item.actions:
+                        raise runner._Unavailable("当前授权不允许这项页面辅助操作。")
+                    tried.add((action, _signature(item)))
+                    await _check(page, scope)
+                    if kind == "new":
+                        await self._ensure_no_draft(page)
+                    if action == "hover":
+                        await cycle_targets.activation(handle, writes=True)
+                        await handle.hover(timeout=2000)
+                    else:
+                        await cycle_environment._click(page, scope, handle)
+                    row["outcome"] = "applied"
+                    self.notify(f"模型选择{_ACTIONS[action]}，已操作并重新观察页面。")
+                    await asyncio.sleep(.25)
+                    feedback = "observe_after_" + action
+                    continue
+                row["outcome"] = "selected"
+                self.memory.learn_route(kind, initial, path)
+                self.notify(f"主控模型选择{_ACTIONS[action]}，已按当前页面复核。")
+                if handle:
+                    del pinned[code]
+                return handle
+            finally:
+                for _, handle in pinned.values():
+                    with suppress(Error):
+                        await handle.dispose()
+        raise runner._Unavailable("当前步骤多次调整仍无进展，未重新执行已完成的操作。")
+
+
+def covered(case, rows):
+    """Require a revalidated model decision at every modeled point of a successful case."""
+    if not isinstance(rows, list) or not 0 < len(rows) <= MAX_CALLS:
+        return False
+    choices = {(r.get("step"), r.get("goal"), r.get("action")) for r in rows
+               if isinstance(r, dict) and r.get("outcome") == "selected"
+               and type(r.get("step")) is int and isinstance(r.get("goal"), str)
+               and isinstance(r.get("action"), str)}
+
+    def sent(index):
+        return ((index, "composer", "composer") in choices and
+                any((index, "submit", action) in choices for action in ("submit", "enter")))
+
+    mode = (case.get("environment") or {}).get("mode")
+    if mode in ("fresh", "existing"):
+        if not any((1, "new", action) in choices for action in ("new", "ready")):
+            return False
+        if mode == "existing" and not sent(1):
+            return False
+    modeled = mode in ("fresh", "existing")
+    for index, step in enumerate(case["steps"], 1):
+        action = step["action"]
+        if action not in _SUPPORTED:
+            continue
+        modeled = True
+        if action == "send":
+            if not sent(index):
+                return False
+        elif action == "click":
+            if not any((index, name, name) in choices for name in ("click", "agent", "option")):
+                return False
+        elif (index, action, action) not in choices:
+            return False
+    return modeled or (1, "inspect", "inspect") in choices
+
+
+def report(assessed):
+    from .cycle_quality import _row
+
+    rows = [(case["number"], step) for case, result, *_ in assessed
+            if result and isinstance(result.get("ui_decisions"), list)
+            for step in result["ui_decisions"] if isinstance(step, dict)]
+    if not rows:
+        return []
+    hints = sum(row.get("prior") is True for _, row in rows)
+    lines = ["", "## UI 主控模型决策", "",
+             f"共调用 {len(rows)} 次，{hints} 次有已验证的项目经验可参考。目标选择由浏览器复核，执行结果以步骤证据为准。",
+             "", "| 用例 | 步骤 | 目标 | 观察控件数 | 模型选择 | 处理结果 |",
+             "| --- | --- | --- | --- | --- | --- |"]
+    tokens = [row["tokens"] for _, row in rows if type(row.get("tokens")) is int and row["tokens"] >= 0]
+    if tokens:
+        lines.insert(4, f"模型服务返回 {len(tokens)} 次用量记录，共 {sum(tokens)} Token。")
+    for number, row in rows:
+        lines.append(_row(number, row.get("step", "—"), _GOALS.get(str(row.get("goal")), "—"),
+                          row.get("candidates", "—"), _ACTIONS.get(str(row.get("action")), "—"),
+                          _OUTCOMES.get(str(row.get("outcome")), "未确认")))
+    return lines
