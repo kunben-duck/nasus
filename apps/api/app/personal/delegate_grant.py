@@ -4,7 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 
 from . import (controller_plan, cycle_execution, cycle_quality, cycle_store as store, delegate_acceptance,
-               delegate_dependencies, delegate_runtime, delegate_scope, delegate_store)
+               delegate_assertions, delegate_dependencies, delegate_resume, delegate_runtime, delegate_scope, delegate_store)
 from .storage import Conflict, new_id
 
 
@@ -118,34 +118,11 @@ def _restore_rules(d):
         raise Conflict("原验收条件或原文证据未通过核对，不能补充写入授权。")
 
 
-def _regroup_dialogues(cycle):
-    """Rebuild from the original brief after a pre-execution stop and a new session grant."""
-    from . import delegate_dialogue
-
-    d = cycle["delegation"]
-    if "ui-automation" not in cycle.get("_skills", {}):
-        return
-    rows = delegate_dialogue.contract(cycle)
-    if not rows:
-        return
-    # The complete original brief was just parsed without dropping any line.
-    # Never reinterpret an unresolved decision or reuse a stale generated case.
-    rules = [row["source"] for row in rows]
-    if d["answers"]:
-        cards, pending = delegate_acceptance.bound_turns(delegate_store.requirement(cycle), d["answers"], rules), []
-    else:
-        cards, pending = delegate_acceptance.prepare(d["requirement"], rules, [], retry=False)
-    if pending or not delegate_acceptance.valid(dict(d, criteria=rules, acceptance=cards)):
-        return
-    d.update(dialogue_contract=True, criteria=rules, acceptance=cards)
-    cycle["_work"].update(independent=rows)
-    cycle["_work"]["quality"]["criteria"] = rules
-    d.setdefault("repairs", []).append("已按独立会话授权重新核对原文，把同一次提问的操作和断言合并后交给独立复核。")
-
-
 def _apply(db, cycle, prepare):
     d = cycle["delegation"]
     cycle.update(allow_writes=True, prepare_sessions=prepare)
+    cycle["_authorization"] = delegate_store.authorization(cycle)
+    d.pop("recovery_exhausted", None)
     if not delegate_store.preparing(cycle):
         _resume_partial(cycle)
         delegate_scope.validate(db, cycle["project_id"], cycle["_work"]["context"])
@@ -158,8 +135,13 @@ def _apply(db, cycle, prepare):
             cycle["_work"] = dict(context=work["context"], requires=work.get("requires", []),
                                   quality=dict(summary=d["summary"], risks=d["risks"], questions=[],
                                                criteria=d["criteria"]))
-            if regroup:
-                _regroup_dialogues(cycle)
+            if regroup and (rows := delegate_resume.regroup_dialogues(cycle)):
+                cycle["_work"]["independent"] = rows
+            elif d.get("p7"):
+                # Restoring an old grant can bring back several independently
+                # reviewed ACs that share a single clarification.
+                delegate_assertions.bind(d)
+            cycle["_work"]["quality"]["criteria"] = d["criteria"]
             controller_plan.reset(cycle, "保留需求分析、原文与业务决策，按补充授权重新核验测试设计")
         if cycle["status"] == "blocked":
             cycle.update(status="queued", _active=False)

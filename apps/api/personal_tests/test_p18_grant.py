@@ -2,7 +2,7 @@
 import unittest
 from unittest.mock import patch
 
-from apps.api.app.personal import cycle_events, cycle_store, delegate_checks, delegate_store
+from apps.api.app.personal import cycle_events, cycle_runner, cycle_store, delegate_checks, delegate_store
 from apps.api.app.personal.storage import Conflict, new_id
 from apps.api.personal_tests import test_delegate_p14 as fixture
 from apps.api.personal_tests.test_p16_isolation import DRAFT
@@ -137,12 +137,15 @@ class GrantFlow(unittest.TestCase):
 
     def test_expired_login_requires_rebinding_before_supplemental_work(self):
         f = self.f
-        self.plan.start()
-        previous = f.run_once("blocked")
-        with f.ws.transaction(write=True) as db:
-            cycle = cycle_store.get(db, f.pid, f.id)
-            cycle.update(login_required=True, _login_id="expired")
-            cycle_store.save(db, cycle)
+        # Bind login at launch. Expire the mock window after the first read.
+        def authorized_read(cycle, case, progress):
+            self.assertEqual(cycle["_login_id"], "expired")
+            return cycle_runner.execute(cycle["origin"], case, progress)
+
+        with patch.object(f.service.logins, "require"), \
+                patch.object(f.service.logins, "execute_http", side_effect=authorized_read):
+            self.plan.start(login_id="expired")
+            previous = f.run_once("blocked")
         self.authorize(f.read())
         waiting = f.read()
         self.assertEqual((waiting["status"], waiting["login_resume"]), ("waiting_login", "queued"))

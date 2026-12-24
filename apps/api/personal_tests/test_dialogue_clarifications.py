@@ -3,7 +3,7 @@ from copy import deepcopy
 import unittest
 from unittest.mock import patch
 
-from apps.api.app.personal import (cycle_execution, cycle_store, delegate_acceptance, delegate_coverage,
+from apps.api.app.personal import (controller_plan, cycle_execution, cycle_store, delegate_acceptance, delegate_coverage,
                                    delegate_dialogue, delegate_scope, delegate_store, delegate_strategy,
                                    dialogue_titles, provider)
 from apps.api.personal_tests import test_delegate_acceptance, test_delegate_flow, test_p18_grant
@@ -75,9 +75,9 @@ def start(test, url):
 
 
 class ClarifiedDesign(unittest.TestCase):
-    def test_reviewed_heading_survives_general_planning_after_retry(self):
-        # A free-form introduction takes the general analysis route. The
-        # semantic reviewer keeps the heading in each original quotation.
+    def test_reviewed_heading_survives_retry_without_reanalysis(self):
+        # A free-form introduction bypasses the dedicated dialogue parser.
+        # Restore the exact reviewed quotes without repeating paid planning.
         review = test_delegate_acceptance.AcceptanceCycleTests()
         self.addCleanup(review.doCleanups)
         review.setUp()
@@ -97,13 +97,13 @@ class ClarifiedDesign(unittest.TestCase):
         current = execute.call_args.args[1]
         d = current["delegation"]
         self.assertFalse(d.get("dialogue_contract"))
-        self.assertEqual(f.calls, ["analysis", "planning", "review"])
+        self.assertEqual(f.calls, ["review"])
         instruction = transport.call_args.args[2]["messages"][0]["content"]
         self.assertIn("不要同时要求新旧两种结果", instruction)
         self.assertNotIn("各条用例已获授权", instruction)
-        self.assertEqual(len(review.semantic), 1)
+        self.assertFalse(review.semantic)
         self.assertTrue(delegate_acceptance.valid(d))
-        self.assertEqual([(s["source"], s["attempts"]) for s in d["strategies"]], [("local", 1)] * 2)
+        self.assertEqual([(s["source"], s["attempts"]) for s in d["strategies"]], [("local", 3)] * 2)
         for case, card in zip(current["cases"], review.criteria, strict=True):
             self.assertEqual(case["basis"], "\n".join(card["evidence"]))
             self.assertEqual(case["environment"]["initial_title"], "")
@@ -128,12 +128,18 @@ class ClarifiedDesign(unittest.TestCase):
                 self.assertFalse(recover("场景一：禁止发送"))
 
     def test_new_session_grant_rebuilds_the_same_two_turns_from_the_stopped_cycle(self):
+        self._grant_session(BRIEF)
+
+    def test_new_session_grant_after_general_planning_uses_the_same_bound_assertions(self):
+        self._grant_session("需求：" + BRIEF)
+
+    def _grant_session(self, brief):
         grant = test_p18_grant.GrantFlow()
         self.addCleanup(grant.doCleanups)
         grant.setUp()
         f = grant.f
         with f.ws.transaction(write=True) as db:
-            db.execute("UPDATE designs SET requirement=? WHERE id='req'", (BRIEF,))
+            db.execute("UPDATE designs SET requirement=? WHERE id='req'", (brief,))
         f.start(allow_writes=True, prepare_sessions=False)
         with f.ws.transaction(write=True) as db:
             snapshot(db, f)
@@ -147,7 +153,35 @@ class ClarifiedDesign(unittest.TestCase):
         self.assertEqual(current["runs"][-1]["id"], old["runs"][-1]["id"])
         self.assertEqual(current["delegation"]["answers"], ANSWERS)
         self.assertEqual([row["steps"][-1]["action"] for row in current["cases"]], ["expect_topic"] * 2)
+        self.assertEqual([len(c["assertions"]) for c in current["delegation"]["acceptance"]], [3, 3])
         self.assertEqual(f.calls, ["review"])
+
+    def test_already_answered_objection_cannot_freeze_an_actionless_third_criterion(self):
+        review = test_delegate_acceptance.AcceptanceCycleTests()
+        self.addCleanup(review.doCleanups)
+        review.setUp()
+        f = review.f
+        review.brief("需求：" + BRIEF)
+        f.start(allow_writes=True, prepare_sessions=True)
+        with f.ws.transaction(write=True) as db:
+            review.criteria = snapshot(db, f)
+            # Recreate a worker finishing the last round of clarification.
+            cycle = cycle_store.get(db, f.pid, f.id)
+            delegate_store._reset(cycle["delegation"])
+            cycle.update(status="queued", _work={})
+            controller_plan.reset(cycle, "核对新增业务决策")
+            cycle_store.save(db, cycle)
+        review.extra.update(questions=["普通对话标题？"])
+        with patch.object(cycle_execution, "execute") as execute:
+            self.assertTrue(f.service.run_next())
+        self.assertEqual(execute.call_count, 1, f.read()["delegation"]["issue"])
+        d = execute.call_args.args[1]["delegation"]
+        self.assertEqual(f.calls, ["analysis", "review"])
+        self.assertFalse(f.decision_calls)
+        self.assertEqual(d["answers"], ANSWERS)
+        self.assertFalse(d["questions"])
+        self.assertEqual([len(c["assertions"]) for c in d["acceptance"]], [3, 3])
+        self.assertIn("按断言组装用例", [a["action"] for a in d["agent_actions"]])
 
     def test_submitting_the_last_answers_rechecks_shared_rules_without_a_manual_retry(self):
         f = test_delegate_flow.DelegationTests()

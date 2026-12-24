@@ -20,6 +20,11 @@
 .dgHistory section + section { margin-top:10px; padding-top:10px; border-top:1px solid var(--line) }
 .dgHistory li,.dgNeed li,.dgBody p,.dgNeed p { white-space:pre-wrap; overflow-wrap:anywhere }
 .dgHistory p,.dgNeed p { margin:6px 0 }
+.dgAgent summary { overflow-wrap:anywhere }
+.dgAgent .dgBody ol { padding-left:32px; margin:0; font-variant-numeric:tabular-nums }
+.dgAgent li::marker { color:var(--blue) }
+.dgAgent li + li { border-top:1px solid var(--line); padding-top:8px; margin-top:8px }
+.dgAgent p { margin:3px 0; color:var(--muted) }
 .dgImpacts { min-width:0; padding:10px 12px; background:var(--cyAlert); border-radius:10px; overflow-wrap:anywhere }
 .dgImpacts h3 { margin:0 0 6px; font-size:13px; color:var(--cyWaiting) }
 .dgImpacts small { display:block; line-height:1.65 }
@@ -42,6 +47,10 @@
 .dgCondition:is([data-status=conflict],[data-status=missing]) .dgReason { color:var(--cyWaiting); font-weight:550 }
 .dgCondition blockquote { border-left:2px solid var(--line); padding-left:10px; margin:8px 0 0 }
 .dgCondition blockquote p { margin:2px 0 0 }
+.dgCondition .dgAssertions { margin:8px 0 }
+.dgAssertions ul { list-style:none; padding:0; margin:6px 0 }
+.dgAssertions li { margin:6px 0; padding:4px 10px; border-left:2px solid var(--blue); overflow-wrap:anywhere }
+.dgAssertions small { color:var(--muted) }
 .dgDisputes { background:var(--raised); border-radius:10px; padding:0 12px; margin:8px 0; max-height:40dvh; overflow:auto }
 .dgBody .dgChecks { list-style:none; padding-left:10px; border-left:2px solid var(--line); margin:4px 0 10px }
 .dgChecks li { display:flex; flex-wrap:wrap; gap:0 12px; margin:3px 0 }

@@ -1,9 +1,7 @@
 """Checkpointed design completion. Only grounded cases may join the ordinary review."""
 from __future__ import annotations
 
-import re
-
-from . import (controller_plan, cycle_intent, delegate_checks as checks, delegate_decisions as decisions,
+from . import (controller_loop, controller_plan, cycle_intent, delegate_checks as checks, delegate_decisions as decisions,
                delegate_dependencies, delegate_environment,
                delegate_http, delegate_preflight, delegate_repair as repair, delegate_store, delegate_strategy as strategy)
 from .agent_generation import InvalidResult, ReviewObjection, UnsafeProposal
@@ -49,8 +47,8 @@ def dependencies(service, cycle):
 
 
 def stop(d, work, message):
-    # This is not a business question. A manual retry starts a fresh review;
-    # it cannot advance an incomplete checkpoint straight into execution.
+    # A technical gap is input to the controller's recovery decision. It
+    # cannot authorize a business action or advance directly to execution.
     d.update(questions=[], issue=message)
     work["design_stop"] = message
 
@@ -189,6 +187,15 @@ def reviewed(work):
     job["objections"] = []
 
 
+def observe(service, cycle):
+    job = cycle["_work"]["strategy"]
+    controller_plan.require(cycle, "case-generation")
+    browser = _node(service, cycle, "analyst", "前置浏览器探索")
+    job["observations"] = delegate_preflight.inspect(service, cycle, controller_loop.ui_rules(job), browser)
+    job["inspected"] = True
+    cycle["_work"]["requires"] = [browser.done(f"获得 {len(job['observations'])} 条控件线索，未执行测试操作")]
+
+
 def advance(service, cycle, d, work, brief):
     job = work["strategy"]
     if not job["remaining"]:
@@ -197,15 +204,7 @@ def advance(service, cycle, d, work, brief):
         return _finish(service, cycle, d, work)
     if "_skills" in cycle:
         controller_plan.require(cycle, "case-generation")
-    if "observations" not in job:
-        ui = [item["rule"] for item in job["remaining"]
-              if not re.search(r"\b(?:GET|POST|PUT|PATCH|DELETE)\s+/", item["rule"], re.I)]
-        job["observations"] = []
-        if ui and cycle.get("browser_authorized") and "ui-automation" in cycle.get("_skills", {}):
-            browser = _node(service, cycle, "analyst", "前置浏览器探索")
-            job["observations"] = delegate_preflight.inspect(service, cycle, ui, browser)
-            work["requires"] = [browser.done(f"获得 {len(job['observations'])} 条控件线索，未执行测试操作")]
-            return
+    job.setdefault("observations", [])
     retries = job.setdefault("corrections", {})
     fields = job.setdefault("field_retries", {})
     first = job["remaining"][0]["id"]

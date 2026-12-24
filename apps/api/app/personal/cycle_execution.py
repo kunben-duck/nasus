@@ -4,7 +4,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 
-from . import (case_output, controller_actions, controller_plan, cycle_events, cycle_frames, cycle_quality, cycle_schedule,
+from . import (case_output, controller_actions, controller_loop, controller_plan, cycle_events, cycle_frames, cycle_quality, cycle_schedule,
                cycle_store as store, cycle_ui, delegate_runtime, node_output)
 from .storage import Conflict, new_id
 
@@ -311,6 +311,8 @@ def execute(service, cycle, check_build):
                         if not batch:
                             break
                         controller_plan.begin_batch(current, batch)
+                        controller_loop.record(current, "执行用例", "只调度本轮未完成且依赖已核对的用例",
+                                               "、".join(case["number"] for case in batch))
                         if instances is not None:
                             names = "、".join(case["number"] for case in batch)
                             mode = "并行" if len(batch) > 1 else "单独"
@@ -394,6 +396,8 @@ def execute(service, cycle, check_build):
         report = latest["report"] = _invoke(current, "test-report", cycle_quality.make_report, current, latest)
         summary = (f"通过 {report['passed']}/{report['total']} · 失败 {report['failed']}"
                    f" · 未验证 {report['unverified']}")
+        if "_skills" in current:
+            controller_loop.record(current, "生成报告", summary)
         event(db, current, *report_node, "report.created", summary, {"id": report["id"]})
         event(db, current, *report_node, "activity.completed", "已归档本轮报告")
         latest["gate_id"] = new_id()

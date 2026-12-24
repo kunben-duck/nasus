@@ -41,12 +41,13 @@ class PreparationReport(unittest.TestCase):
             cycle_quality.render_report(cycle, cycle["runs"][-1])
         self.f.visit.assert_not_called()
 
-    def test_legacy_stop_reads_without_reexecution_and_retry_resets_dialogue_state(self):
+    def test_legacy_stop_reads_without_reexecution_and_no_progress_cannot_reset_design(self):
         self.blocked()
         with self.f.ws.transaction(write=True) as db:
             old = cycle_store.get(db, self.f.pid, self.f.id)
             old.pop("_preparation_report")
-            old["delegation"]["dialogue_contract"] = True
+            old["delegation"].pop("recovery_exhausted", None)
+            old.pop("_authorization", None)
             cycle_store.save(db, old)
         calls = len(self.f.calls)
         cycle = self.f.read()
@@ -55,10 +56,17 @@ class PreparationReport(unittest.TestCase):
         self.f.action("retry")
         queued = self.f.read()
         self.assertEqual(queued["status"], "queued")
-        self.assertEqual(queued["delegation"]["stage"], "analysis")
-        self.assertNotIn("dialogue_contract", queued["delegation"])
+        self.assertEqual(queued["delegation"]["stage"], "planning")
+        self.assertEqual(queued["delegation"]["acceptance"], cycle["delegation"]["acceptance"])
+        self.assertEqual(queued["delegation"]["strategies"], cycle["delegation"]["strategies"])
         self.assertFalse(queued["allow_writes"])
         self.assertEqual(queued["preparation_report"], dict(cycle["preparation_report"], current=False))
+        stopped = self.f.run_once("blocked")
+        self.assertTrue(stopped["delegation"]["recovery_exhausted"])
+        self.assertEqual(stopped["delegation"]["strategies"], cycle["delegation"]["strategies"])
+        self.assertIn("不会重复请求模型", stopped["preparation_report"]["markdown"])
+        with self.assertRaises(Conflict):
+            self.f.action("retry")
         self.assertEqual(len(self.f.calls), calls)
         self.f.visit.assert_not_called()
 

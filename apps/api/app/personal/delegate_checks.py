@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from . import (case_quality, cycle_intent, cycle_planning, cycle_ui, delegate_acceptance, delegate_html,
+from . import (case_quality, cycle_intent, cycle_planning, cycle_ui, delegate_acceptance, delegate_assertions, delegate_html,
                delegate_http, delegate_store)
 from .design import Case
 from .storage import Conflict
@@ -162,6 +162,8 @@ def compile_case(ws, cycle, row, notify, *, feedback="", output_limit=None):
     except ValueError as exc:
         raise NeedsInput(str(exc)[:240]) from None
     if steps is not None:
+        if not delegate_assertions.matches(cycle["delegation"], source, steps):
+            raise NeedsInput("接口断言与验收条件不一致。")
         return dict(auto_ui=False, steps=steps, plan_source="local")
     from . import delegate_strategy
     if delegate_strategy.needs_design(source):
@@ -174,6 +176,8 @@ def compile_case(ws, cycle, row, notify, *, feedback="", output_limit=None):
         raise NeedsInput(error)
     cycle_ui.check_coverage(steps, content, cycle["entry_path"])
     _validate_targets(steps, source, cycle["allow_writes"], requirement=requirement)
+    if not delegate_assertions.matches(cycle["delegation"], source, steps):
+        raise NeedsInput("浏览器断言与验收条件不一致。")
     return dict(auto_ui=True, steps=steps, plan_source=mode)
 
 

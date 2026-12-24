@@ -3,14 +3,14 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 
-from . import (agent_service, controller_actions, controller_plan, cycle_execution as execution, cycle_intent,
+from . import (agent_service, controller_actions, controller_loop, controller_plan, cycle_execution as execution, cycle_intent,
                cycle_store as store,
-               delegate_acceptance as acceptance, delegate_batch, delegate_checks as checks, delegate_clarify,
+               delegate_acceptance as acceptance, delegate_assertions, delegate_batch, delegate_checks as checks, delegate_clarify,
                delegate_contract, delegate_coverage, delegate_decision_review, delegate_decisions as decisions, delegate_grant,
                delegate_dependencies, delegate_design as design, delegate_dialogue, delegate_environment,
                delegate_explore, delegate_html, delegate_strategy,
                delegate_model as model, delegate_planning,
-               delegate_recovery, delegate_repair as repair, delegate_scope as scope,
+               delegate_recovery, delegate_repair as repair, delegate_resume, delegate_scope as scope,
                delegate_store as state, model_diagnostics, node_output, planning, provider)
 from .agent_generation import InvalidResult, PlanFormatError, ReviewObjection, UnboundPoints, UnsafeProposal
 from .storage import Conflict, new_id
@@ -52,11 +52,11 @@ class Node:
         try:
             key = self.service.ws.model_keys.get(ref)
         except provider.ModelError as exc:
-            if function is model.schedule and not exc.unknown:
+            if function in (model.schedule, model.route) and not exc.unknown:
                 return None
             raise
         if not key:
-            if function is model.schedule:
+            if function in (model.schedule, model.route):
                 return None
             raise Conflict("请在模型设置中检查凭据。")
 
@@ -170,6 +170,9 @@ def _decide(service, cycle, d, work, brief):
         # Do not guess the URL or convert an inaccessible page to a business failure.
         design.stop(d, work, "已核对入口目标，但当前无法唯一定位链接，未执行。")
     elif resume == "analysis":
+        # A question about a shared outcome may have been resolved from
+        # existing evidence. Bind it to the affected actions only now.
+        delegate_assertions.bind(d, resolved=True)
         if not d["criteria"] or not acceptance.valid(d):
             raise checks.NeedsInput("仍缺少可验证的操作或预期，请核对原文。")
         work["quality"].update(questions=[], criteria=d["criteria"])
@@ -401,6 +404,9 @@ def _semantic(service, cycle, d, work, brief):
     d.update(**assessment, history_count=len(work["context"]["history"]), code_summary=work["context"]["code_summary"],
              p7=True, acceptance=cards)
     d["questions"] = assessment["questions"] = delegate_clarify.pending(d, d["questions"], brief, reviewer)
+    if delegate_assertions.bind(d):
+        assessment["criteria"] = rules = d["criteria"]
+        cards = d["acceptance"]
     work.pop("semantic")
     work.update(quality=assessment, requires=[reviewer.done(f"已核对 {len(cards)} 项验收条件和原文依据")])
     if d["questions"]:
@@ -417,8 +423,6 @@ def _planning(service, cycle, d, work, brief):
         design.dependencies(service, cycle)
         if d["stage"] != "planning" or work.get("design_stop"):
             return
-    if work.get("strategy"):
-        return design.advance(service, cycle, d, work, brief)
     batched = (d.get("p7") and (work.get("planning_jobs") or len(d["criteria"]) > delegate_planning.BATCH_SIZE)
                and not any(k in d for k in ("exploration", "html_probe")) and not work.get("independent")
                and (work.get("planning_jobs") or repair.explicit_ui_plan(d) is None))
@@ -850,7 +854,17 @@ def _tick(service, snapshot):
             delegate_grant.checkpoint(db, cycle)
             store.save(db, cycle)
         d, work = cycle["delegation"], cycle["_work"]
-        if d["stage"] == "admission" and len(work["plans"]) == len(work["rows"]):
+        decision = controller_loop.decide(cycle)
+        controller_loop.record(cycle, decision.action, decision.reason, decision.target)
+        if decision.operation == "recover":
+            if delegate_resume.recover(cycle):
+                store.save(db, cycle, bump=False)
+                return cycle
+            d["recovery_exhausted"] = True
+            controller_loop.record(cycle, "保留覆盖缺口", "现有证据和权限无法支持新的修复方案，停止重复设计")
+            state.block(db, cycle, work["design_stop"])
+            return None
+        if decision.operation == "publish":
             _publish(db, cycle)
             store.save(db, cycle)
             return cycle
@@ -862,16 +876,20 @@ def _tick(service, snapshot):
         store.save(db, cycle, bump=False)
     try:
         args = (service, cycle, d, work, state.requirement(cycle))
-        if work.get("clarify"):
+        if decision.operation == "clarify":
             _decide(*args)
-            if skill and not work.get("clarify"):
-                controller_plan.complete_step(cycle, stage)
+        elif decision.operation == "choose":
+            controller_loop.choose(Node(service, cycle, "controller", "主控选择设计方案"), cycle)
+        elif decision.operation == "observe":
+            design.observe(service, cycle)
+        elif decision.operation == "strategy":
+            design.advance(*args)
         elif skill:
             controller_plan.invoke(cycle, skill, *args)
-            if not work.get("clarify"):
-                controller_plan.complete_step(cycle, stage)
         else:
             _HANDLERS[stage](*args)
+        if skill and not work.get("clarify") and decision.operation not in ("choose", "observe"):
+            controller_plan.complete_step(cycle, stage)
         if d["questions"] and not d.get("pending_decisions"):
             # Local case-repair diagnostics cannot manufacture business questions.
             design.stop(d, work, "测试设计未通过质量检查。" + d["questions"][0])
@@ -894,6 +912,7 @@ def _tick(service, snapshot):
             note = work["feedback"]
         if skill:
             controller_plan.change(cycle, reason)
+        controller_loop.record(cycle, "自动纠错", reason)
         retry = Node(service, cycle, "controller", "自动纠错")
         if isinstance(exc, InvalidResult) and exc.path:
             work["field_retry"] = dict(path=exc.path, category=exc.category, scope=repair._retry_key(d, work),
@@ -905,13 +924,14 @@ def _tick(service, snapshot):
     with service.ws.transaction(write=True) as db:
         current = execution._current(db, cycle)
         work["in_flight"] = False
+        if (current["status"] == "running" and not service.stop.is_set()
+                and not controller_loop.advanced(current, d, work)):
+            design.stop(d, work, "本次处理未增加有效证据或推进任务，已停止重复调用。")
         current.update(delegation=d, _work=work)
         if skill:
             current["runs"][-1]["plan"] = controller_plan.plan(cycle)
-        if work.get("design_stop"):
-            state.block(db, current, work["design_stop"])
-            return None
         if d["questions"]:
+            controller_loop.record(current, "等待业务决策", "现有证据仍无法确定业务规则", f"{len(d['questions'])} 项")
             state.block(db, current, delegate_clarify.reason(d, d["questions"]), questions=d["questions"])
             return None
         store.save(db, current, bump=False)

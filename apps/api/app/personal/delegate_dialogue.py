@@ -82,29 +82,35 @@ def _row(source, heading, cycle, index):
     return dict(point=title, source=source, content=content), signature, mode
 
 
-def _amended(cycle, rows, modes):
-    """Apply only complete, mode-specific title changes. Never discard an unknown answer."""
-    d = cycle["delegation"]
+def _amendments(d, words):
+    """Bind every live decision, including answers captured before the current version."""
     answers = d["answers"]
     lines = [line for text in answers for line in text.splitlines() if line.strip()]
-    if not lines or len(set(modes)) != len(rows) or initial_title(d["requirement"]) is not None:
-        return []
+    if not lines or not all(words.values()) or initial_title(d["requirement"]) is not None:
+        return None
     for item in d.get("decisions", []):
         if item.get("status") == "superseded":
             continue
         answer = item.get("answer")
         if item.get("status") != "resolved" or not answer:
-            return []
+            return None
         # One saved answer may cover several lines. Reused evidence still
         # has to be an exact excerpt of the brief or a submitted answer.
         if item.get("source") == "requirement" and answer in d["requirement"]:
             continue
         if not any(f"\n{answer}\n" in f"\n{text}\n" for text in answers):
-            return []
+            return None
+    return dialogue_titles.bind(lines, words)
+
+
+def _amended(cycle, rows, modes):
+    """Apply only complete, mode-specific title changes. Never discard an unknown answer."""
+    if len(set(modes)) != len(rows):
+        return []
     words = {mode: dialogue_titles.keyword(row["content"]["steps"][0]["expected"])
              for mode, row in zip(modes, rows)}
-    bound = dialogue_titles.bind(lines, words)
-    if not bound or not all(words.values()):
+    bound = _amendments(cycle["delegation"], words)
+    if not bound:
         return []
     result = []
     for i, (mode, row) in enumerate(zip(modes, rows), 1):
@@ -215,3 +221,56 @@ def contract(cycle):
     except (ValueError, InvalidResult):
         return []
     return rows
+
+
+def grouped_evidence(d, brief):
+    """Reattach a shared title amendment split off as an actionless AC.
+
+    Keep existing action IDs and every original quote. A new rule may join
+    only the turn(s) the title binder explicitly identifies. Never merge an
+    unrelated result, renumber a surviving turn or discard a scoped decision.
+    """
+    if (not d.get("answers") or d.get("questions") or d.get("pending_decisions")
+            or d.get("deferred_criteria") or "标题" not in brief or "回复" not in brief):
+        return None
+    cards = d["acceptance"]
+    turns, words, extra = [], {}, []
+    for card in cards:
+        spans = [s for s in card["evidence"] if s["source"] == "需求原文"]
+        if not spans:
+            extra.append(card)
+            continue
+        if extra:
+            return None
+        source = delegate_acceptance.basis(brief, spans)
+        content = cycle_business.plan(source, "")
+        if not content or len(content["steps"]) != 1:
+            return None
+        steps = cycle_intent.plan(content, "/")
+        mode = cycle_business.dialogue_mode(steps, "")
+        if not mode or mode in words or not cycle_business.first_turn(steps):
+            return None
+        words[mode] = dialogue_titles.keyword(content["steps"][0]["expected"])
+        turns.append((mode, card, spans))
+    if not turns or not (bound := _amendments(d, words)):
+        return None
+    orphan_ids = {c["id"] for c in extra}
+    if any(orphan_ids.intersection(dec.get("criteria", [])) for dec in d.get("decisions", [])):
+        return None
+    rules, merged = [], []
+    for mode, card, original in turns:
+        quotes = [s["quote"] for s in original] + bound[mode]
+        spans = delegate_acceptance._spans(brief, quotes, d["answers"])
+        if ([s["quote"] for s in spans] != quotes or spans[:len(original)] != original
+                or any(s not in spans for s in card["evidence"])
+                or any(s not in spans for c in extra for s in c["evidence"])):
+            return None
+        rule = delegate_acceptance.basis(brief, spans)
+        revised = cycle_business.plan(rule, "")
+        if not revised or not any(op["action"] == "expect_topic" for op in cycle_intent.plan(revised, "/")):
+            return None
+        rules.append(rule)
+        merged.append(dict(card, evidence=spans,
+                           statement=rule if card["status"] == "fallback" else card["statement"]))
+    if rules != d["criteria"] and delegate_coverage.checklist(brief, rules, answers=d["answers"]) == rules:
+        return rules, merged

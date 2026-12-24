@@ -206,8 +206,9 @@ def valid(d):
                     or spans != _spans(brief, [s["quote"] for s in spans], d["answers"])
                     or any(not case_quality.quoted(s["quote"], brief) for s in spans)):
                 return False
-        return True
-    except (KeyError, TypeError, IndexError, AttributeError):
+        from . import delegate_assertions
+        return delegate_assertions.valid(d)
+    except (KeyError, TypeError, IndexError, AttributeError, ValueError):
         return False
 
 

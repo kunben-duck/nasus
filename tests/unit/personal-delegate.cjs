@@ -220,7 +220,7 @@ test('P13 asks only unresolved questions, preserves decisions and surfaces cover
   assert.equal(form.match(/type="radio"/g).length, 2)
   assert.equal(form.match(/type="checkbox"/g).length, 2)
   assert.equal(form.match(/<textarea/g).length, 3)
-  assert.doesNotMatch(form, /checked=|Q-100|Q-200|授权重试测试准备|按已有信息继续/)
+  assert.doesNotMatch(form, /checked=|Q-100|Q-200|继续测试准备|从断点继续设计|按已有信息继续/)
   assert.match(form, /disabled="">提交并继续/)
   const deferred = { ...data, clarification_rounds: 2, deferred_questions: ['缺少标题长度上限'] }
   assert.equal(preparationStatus({ ...cycle, delegation: deferred }), '待核对规则')
@@ -286,14 +286,14 @@ test('P14 distinguishes inferred steps and unsupported scenarios from actual res
   assert.equal(preparationStatus(limited), '测试设计受限')
   assert.deepEqual(designContinuation(limited), { action: 'retry' })
   const blocked = panel(limited)
-  assert.match(blocked, /当前没有可独立执行的场景.*暂不支持该执行操作.*授权重试测试准备/s)
+  assert.match(blocked, /当前没有可独立执行的场景.*暂不支持该执行操作.*从断点继续设计/s)
   assert.doesNotMatch(blocked, /textarea|提交并继续|补充待核对规则/)
   const mixed = panel({ ...cycle, delegation: { ...limited.delegation, issue: '', pending_decisions: [pending[0]],
     questions: [pending[0].question], strategies: [...delegation.strategies,
       { id: 'AC-003', source: 'model', status: 'pending', reason: '保存判定不一致' }] } })
   assert.match(mixed, /待核对 1 项.*第 1 轮澄清.*已回答 0 \/ 1.*Q-001.*需求冲突/s)
   assert.equal(mixed.match(/<textarea/g).length, 1)
-  assert.doesNotMatch(mixed, /授权重试测试准备/)
+  assert.doesNotMatch(mixed, /继续测试准备|从断点继续设计/)
 })
 
 test('P15 keeps corrected implementations and node history separate from business rules and actual results', async t => {
@@ -310,7 +310,7 @@ test('P15 keeps corrected implementations and node history separate from busines
   const retrying = panel()
   assert.match(retrying, /自主纠错中 1 项.*业务规则.*查询后应显示订单号.*第 1 步控件未匹配.*建议 · 重新定位查询控件/s)
   assert.equal(retrying.match(/第 1 步控件未匹配/g).length, 1)
-  assert.doesNotMatch(retrying, /待核对|执行通过|提交并继续|textarea|重试测试准备/)
+  assert.doesNotMatch(retrying, /待核对|执行通过|提交并继续|textarea|继续测试准备|从断点继续设计/)
   Object.assign(strategy, { status: 'designed', attempts: 2, activity_id: 'n2', action: '点击查询按钮',
     expected: '显示订单号', reason: '已核对控件', suggestion: '' })
   const scene = { id, rule, status: 'ready', depends_on: ['AC-001'], code: 'ready', reason: '已核对依赖。' }
@@ -473,7 +473,7 @@ test('P17 exposes only safe diagnostic paths and explanations, linked to node ou
   cycle.status = 'blocked'
   const blocked = panel()
   assert.match(blocked, /dgFields" open.*已拦截 1 次.*独立复核.*复核.*敏感字段.*\$\.headers/s)
-  assert.equal((blocked.match(/授权重试测试准备/g) ?? []).length, 1)
+  assert.equal((blocked.match(/继续测试准备/g) ?? []).length, 1)
   assert.doesNotMatch(blocked, /private-value|textarea|允许写入/)
 })
 
@@ -501,13 +501,13 @@ test('the shared progress panel presents current questions, prior replies and op
   assert.doesNotMatch(offered, /已识别出可执行的只读请求/)
   assert.match(offered, /<button type="button" class="primary">按已有信息继续<\/button>/)
   assert.match(offered, /disabled="">提交并继续/)
-  assert.doesNotMatch(offered, /授权重试测试准备/)
+  assert.doesNotMatch(offered, /继续测试准备|从断点继续设计/)
   const legacy = render({ clarifications: undefined })
   assert.match(legacy, /第 3 轮澄清 · 2 项待核对.*本轮仍缺少判定依据.*检查哪个字段？.*预期取值是什么？/s)
   assert.match(legacy, /上海.*仅检查配送/s)
-  assert.doesNotMatch(legacy, /按已有信息继续|授权重试测试准备|检查哪些业务？/)
+  assert.doesNotMatch(legacy, /按已有信息继续|继续测试准备|从断点继续设计|检查哪些业务？/)
   const retry = render({ questions: [], issue: '模型响应未知' })
-  assert.match(retry, /模型响应未知.*重复计费.*授权重试测试准备/s)
+  assert.match(retry, /模型响应未知.*重复计费.*确认重试模型调用/s)
   assert.doesNotMatch(retry, /按已有信息继续|提交并继续|textarea/)
   assert.match(render({ questions: [], issue: '运行中断', response_unknown: true }), /重复计费/)
   const known = render({ questions: [], issue: '验收条件缺少对应的需求原文。', response_unknown: false })
@@ -515,7 +515,7 @@ test('the shared progress panel presents current questions, prior replies and op
   assert.doesNotMatch(known, /重复计费|结果未知/)
   const permission = render({ requires_new_cycle: true, issue: '没有写入权限' })
   assert.match(permission, /没有写入权限.*打开原需求/s)
-  assert.doesNotMatch(permission, /提交并继续|授权重试测试准备|textarea/)
+  assert.doesNotMatch(permission, /提交并继续|继续测试准备|从断点继续设计|textarea/)
   const resumed = render({ can_continue: true }, 'running')
   assert.match(resumed, /查看澄清记录/)
   assert.doesNotMatch(resumed, /按已有信息继续|提交并继续|textarea/)
@@ -557,7 +557,7 @@ test('P7 separates each reviewed statement from evidence and surfaces only busin
   assert.equal(decision.match(/广州与上海的规则冲突/g).length, 1)
   assert.equal(decision.match(/未给出超时分钟数/g).length, 1)
   assert.match(decision, /请补充加急订单的配送时间。/)
-  assert.doesNotMatch(decision, /AC-001|AC-002|<details|重复计费|授权重试测试准备/)
+  assert.doesNotMatch(decision, /AC-001|AC-002|<details|重复计费|继续测试准备|从断点继续设计/)
   const complete = render({
     stage: 'execution', questions: [], criteria: ['配送'], acceptance: [accepted],
     coverage: [{ criterion: '配送', checks: [{ case_id: 'shipping', step: 1 }] }],
@@ -659,11 +659,11 @@ test('P19 preparation diagnostics stay separate from execution and preserve retr
   }
   const page = render(cycle)
   assert.match(page, /测试准备诊断报告.*下载诊断报告.*本轮未执行用例，不能准出。直接受限 2 项，连带影响 3 项。.*先处理直接原因/s)
-  assert.match(page, /补充独立会话准备授权.*确认补充授权并继续.*授权重试测试准备/s)
+  assert.match(page, /补充独立会话准备授权.*确认补充授权并继续.*从断点继续设计/s)
   assert.doesNotMatch(page, /签署准出|已执行用例|本次运行满足客观检查条件/)
   const queued = render({ ...cycle, status: 'queued', preparation_report: { ...preparation_report, current: false } })
   assert.match(queued, /上次准备受阻时的诊断报告.*下载诊断报告/s)
-  assert.doesNotMatch(queued, /本轮未执行用例|先处理直接原因|授权重试测试准备/)
+  assert.doesNotMatch(queued, /本轮未执行用例|先处理直接原因|从断点继续设计|继续测试准备/)
 })
 
 test('a preparation stop names the rejected expectations beside retry without suggesting more grants', async t => {
@@ -685,8 +685,8 @@ test('a preparation stop names the rejected expectations beside retry without su
   const html = render({ cycle, inspect() {} })
   const decision = html.slice(html.indexOf('<fieldset class="dgNeed"'))
   assert.match(decision, /AC-001、AC-002、AC-003 · 第 1 步预期未能在需求依据中定位。.*expected_evidence.*AC-001 已尝试 2 次.*查看 AC-001 策略节点输出/s)
-  assert.match(decision, /同源写入已授权 · 独立会话准备已授权.*对照验收原文.*重新评估需求.*授权重试测试准备/s)
-  assert.doesNotMatch(html, /补充写入授权|补充独立会话准备授权|请先处理直接原因|<textarea/)
+  assert.match(decision, /同源写入已授权 · 独立会话准备已授权.*对照验收原文.*已保留验收条件和已有回答.*按原授权自动执行.*从断点继续设计/s)
+  assert.doesNotMatch(html, /补充写入授权|补充独立会话准备授权|请先处理直接原因|<textarea|重新评估需求|授权重试/)
   assert.match(decision, /测试设计受限 · 用例预期未匹配验收原文/)
   assert.doesNotMatch(decision, /当前没有可独立执行的场景/)
   assert.match(html, /查看全部原因与证据/)
@@ -715,4 +715,81 @@ test('legacy stops identify a direct cause before dependent rows and honor grant
     const partial = { ...delegation, issue: '模型调用中断。', ...changes }
     assert.doesNotMatch(decision({ ...cycle, delegation: partial }), /当前没有可独立执行的场景|诊断代码/)
   }
+})
+
+test('P20 stops identical retries but preserves the cause, model billing warning and real grant controls', async t => {
+  const render = await progressRenderer(t)
+  const blocked = { id: 'AC-001', status: 'blocked', depends_on: [], code: 'expected_evidence', reason: '未匹配原文。' }
+  const delegation = {
+    stage: 'planning', design_id: 'req', design_revision: 1, requirement: '对话', risks: [], criteria: [], points: [],
+    answers: ['首次提问前会话无标题'], questions: [], scenarios: [blocked], recovery_exhausted: true,
+    can_recheck: true, can_redesign: true, issue: '当前没有可独立执行的场景。',
+  }
+  const cycle = { status: 'blocked', cases: [], runs: [{ id: 'run' }], entry_path: '/chat', delegation }
+  const page = render(cycle)
+  assert.equal(preparationStatus(cycle), '已停止重复尝试')
+  assert.equal(designContinuation(cycle), undefined)
+  assert.match(page, /测试设计受限.*AC-001 · 未匹配原文。.*expected_evidence.*已停止重复尝试.*当前进度已保留.*查看原需求/s)
+  assert.doesNotMatch(page, /重新推导测试设计|继续测试准备|从断点继续设计|可直接重试|确认重试模型调用|授权重试|<textarea/)
+  const missing = { ...cycle, can_grant_writes: true, delegation: { ...delegation,
+    scenarios: [{ ...blocked, code: 'write_denied', reason: '未授权写入。' }] } }
+  assert.match(render(missing), /补充写入授权.*确认补充授权并继续.*核对上方“补充写入授权”/s)
+  assert.equal(designContinuation(missing), undefined)
+  const unknown = { ...cycle, delegation: { ...delegation, response_unknown: true } }
+  assert.equal(preparationStatus(unknown), '模型响应未知')
+  assert.match(render(unknown), /上次模型调用结果未知.*重复计费/s)
+  assert.doesNotMatch(render(unknown), /确认重试模型调用|继续测试准备|从断点继续设计/)
+  const resumed = { ...cycle, browser_authorized: true, allow_writes: true, prepare_sessions: true,
+    delegation: { ...delegation, recovery_exhausted: false, can_recheck: false,
+    can_redesign: false, deferred_questions: ['未验证'] } }
+  assert.deepEqual(designContinuation(resumed), { action: 'retry' })
+  assert.match(render(resumed), /从断点继续设计/)
+  const running = render({ ...resumed, status: 'running' })
+  assert.match(running, /本周期权限 · 浏览器已授权 · 同源写入已授权 · 独立会话准备已授权/)
+  assert.doesNotMatch(running, /从断点继续设计|确认补充授权|继续测试准备|授权重试/)
+  assert.doesNotMatch(render(resumed), /已停止重复尝试|授权重试|重新评估需求/)
+})
+
+test('P21 maps every assertion to its local evidence including both rounds of title clarification', async t => {
+  const render = await progressRenderer(t)
+  const requirement = '普通对话\n回复包含巴黎'
+  const answers = ['收到回复后标题立即更新', '从首问提取主题词']
+  const evidence = [requirement.split('\n')[1], ...answers].map((quote, index) => {
+    const start = [requirement, ...answers].join('\n').indexOf(quote)
+    return { quote, start, end: start + quote.length, source: index ? '第 ' + index + ' 次补充' : '需求原文' }
+  })
+  const assertions = [
+    { id: 'AC-001-A01', type: 'expect_reply', value: '巴黎', step: 1, evidence: [1] },
+    { id: 'AC-001-A02', type: 'expect_changed', selector: '会话标题', step: 1, evidence: [2] },
+    { id: 'AC-001-A03', type: 'expect_topic', selector: '会话标题', step: 1, evidence: [2, 3] },
+  ]
+  const delegation = { stage: 'planning', design_revision: 1, requirement, answers, risks: [], questions: [], points: [],
+    criteria: ['普通对话'], acceptance: [{ id: 'AC-001', statement: '普通对话', status: 'verified', evidence, assertions }] }
+  const page = render({ status: 'running', delegation, cases: [] })
+  assert.match(page, /验收断言 · 3 项.*AC-001-A01 · 第 1 步.*核对最新回复.*巴黎.*依据 · #1 需求原文 · 第 2 行/s)
+  assert.match(page, /AC-001-A02.*检查内容已变化.*会话标题.*依据 · #2 第 1 次补充 · 第 1 行/s)
+  assert.match(page, /AC-001-A03.*核对首问回复时的标题主题.*依据 · #2 第 1 次补充 · 第 1 行、#3 第 2 次补充 · 第 1 行/s)
+  assert.match(page, /原文证据 · 3 段.*#3 第 2 次补充 · 第 1 行.*从首问提取主题词/s)
+  assert.doesNotMatch(page, /执行通过|已准出|授权重试|主 Agent 决策/)
+  const http = { ...delegation, acceptance: [{ ...delegation.acceptance[0], assertions: [
+    { id: 'A1', type: 'expect_status', value: '200', step: 1, evidence: [1] },
+    { id: 'A2', type: 'expect_json', selector: 'location', value: '巴黎', step: 1, evidence: [9] },
+  ] }] }
+  assert.match(render({ status: 'running', delegation: http, cases: [] }),
+    /核对 HTTP 状态码.*200.*核对 JSON 字段.*location · 巴黎.*未找到证据 #9/s)
+})
+
+test('P22 shows the latest Agent decision and its persisted reasons separately from business decisions', async t => {
+  const render = await progressRenderer(t)
+  const actions = [
+    { step: 4, action: '复用验收条件', target: 'AC-001', reason: '已有两轮补充' },
+    { step: 5, action: '局部纠错', target: 'AC-002', reason: '原文依据跨段', raw: 'private-value' },
+  ]
+  const delegation = { stage: 'review', design_revision: 1, requirement: '对话', answers: [], risks: [], points: [],
+    questions: [], criteria: [], agent_actions: actions }
+  const page = render({ status: 'running', delegation, cases: [] })
+  assert.match(page, /主 Agent 决策 · 2 条.*最新 · 局部纠错 · AC-002.*value="5".*原文依据跨段.*value="4".*复用验收条件.*AC-001.*已有两轮补充/s)
+  assert.deepEqual(actions.map(item => item.step), [4, 5])
+  assert.doesNotMatch(page, /private-value|业务决策|已准出|继续测试准备/)
+  assert.doesNotMatch(render({ status: 'running', delegation: { ...delegation, agent_actions: [] }, cases: [] }), /主 Agent 决策/)
 })

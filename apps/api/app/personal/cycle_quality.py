@@ -5,8 +5,8 @@ import html
 import re
 from collections import Counter
 
-from . import (case_quality, cycle_intent, cycle_runner, cycle_ui, delegate_acceptance, delegate_coverage, delegate_explore,
-               delegate_html, delegate_http)
+from . import (case_quality, cycle_intent, cycle_runner, cycle_ui, delegate_acceptance, delegate_assertions, delegate_coverage,
+               delegate_explore, delegate_html, delegate_http)
 from .storage import Conflict
 
 _STATES = {"pending": "待确认提单", "open": "待处理", "working": "处理中", "fixed": "待验证",
@@ -255,7 +255,8 @@ def _assertions(cycle, case):
             original = delegate_http.plan(case["content"], source, allow_writes=cycle.get("allow_writes", False))
     except (ValueError, KeyError, TypeError, IndexError):
         return {}
-    if not cycle_runner._same(plan, original):
+    if (not cycle_runner._same(plan, original)
+            or not delegate_assertions.matches(cycle["delegation"], case.get("basis"), plan)):
         return {}
     indices = {}
     for index, op in enumerate(plan, 1):
@@ -402,9 +403,20 @@ def _delegated_scope(cycle, coverage, assessed=()):
                       "| 编号 | 导航检查 | 探索依据 | 复核说明 |" if explored else
                       "| 编号 | 验收条件 | 对应原文 | 复核说明 |", "| --- | --- | --- | --- |"])
         for card in d["acceptance"]:
-            for span in card["evidence"]:
+            for i, span in enumerate(card["evidence"], 1):
                 origin = f"{span['source']} · 第 {span['start'] + 1} 至 {span['end']} 字 · {span['quote']}"
+                if card.get("assertions"):
+                    origin = f"片段 {i} · " + origin
                 lines.append(_row(card["id"], card["statement"], origin, card["reason"]))
+        if any(card.get("assertions") for card in d["acceptance"]):
+            labels = dict(cycle_ui.LABELS, expect_status="核对 HTTP 状态码", expect_json="核对 JSON 字段")
+            lines.extend(["", "### 结构化断言与原文依据", "",
+                          "| 断言编号 | 原步骤 | 断言 | 对象 | 预期值 | 本项原文片段 |",
+                          "| --- | --- | --- | --- | --- | --- |"])
+            for card in d["acceptance"]:
+                for check in card["assertions"]:
+                    lines.append(_row(check["id"], check["step"], labels[check["type"]], check["selector"] or "—",
+                                      check["value"] or "—", "、".join(map(str, check["evidence"]))))
     if coverage is not None:
         numbers = {c["case_id"]: c["number"] for c in cycle["cases"]}
         lines.extend(["", "### 验收条件与断言证据", "",

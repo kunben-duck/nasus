@@ -82,6 +82,8 @@ def _snapshot(cycle):
         parts.append("原授权范围不适用，请核对需求和测试环境后重新发起")
     elif d.get("can_redesign"):
         parts.append("可在原消息中选择“重新推导测试设计”")
+    elif d.get("recovery_exhausted"):
+        parts.append("已保留验收条件和进度。现有依据下已停止重复设计，请查看受限原因")
     elif d.get("deferred_questions"):
         parts.append(f"有 {len(d['deferred_questions'])} 项尚未验证，存在覆盖缺口，暂不能准出")
     elif d.get("can_recheck"):

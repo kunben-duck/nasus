@@ -161,7 +161,7 @@ function DelegateForm({ projectId, project, initialId, batch, chat, reconcile, d
           引用本项目已授权的代码分析摘要，辅助评估变更影响</label>
         <label className="csCheck"><input type="checkbox" checked={model_planning}
           onChange={e => set({ ...data, model_planning: e.target.checked })} />
-          允许模型辅助理解浏览器用例，并为多条独立只读用例安排执行顺序</label>
+          允许主控模型在已校验的方案中选择下一步设计动作、辅助理解浏览器用例，并为独立只读用例排序</label>
       </details>
       <label className="csCheck"><input type="checkbox" checked={remember}
         onChange={e => set({ ...data, remember: e.target.checked })} />
@@ -181,7 +181,7 @@ function DelegateForm({ projectId, project, initialId, batch, chat, reconcile, d
         {noExecutor && <p className="csWarn" role="alert">请在项目技能中启用浏览器自动化或接口测试。</p>}
         {!config ? <p>{roleError ? <>{roleError} <button type="button" onClick={reloadRoles}>重新读取模型</button></> : '正在读取模型配置…'}</p>
           : analyst && generator
-          ? <p>分析 · {analyst.name} · 用例生成 · {generator.name}{model_planning && controller && ' · 主控排序 · ' + controller.name}</p>
+          ? <p>分析 · {analyst.name} · 用例生成 · {generator.name}{model_planning && controller && ' · 主控规划 · ' + controller.name}</p>
           : <p className="csWarn">请先在模型设置中添加并启用支持 JSON 输出的模型。</p>}
         <p>将向所选外部模型发送需求和补充说明{!off.has('history-search') && '、相关已确认用例'}{include_code && '、项目代码分析摘要'}。模型调用可能计费。</p>
         <p>nasus 会根据需求原文和已确认的规则补全测试操作和预期。遇到业务信息缺失或需求冲突时会请你确认。
@@ -205,7 +205,7 @@ function DelegateForm({ projectId, project, initialId, batch, chat, reconcile, d
         <p>{target.auto_regress ? '等待修复期间将轮询构建，发现新版本后自动回归。'
           : '未开启自动回归。可在更多设置中配置构建检查路径，也可在修复后手动发起回归。'}</p>
         {(target.parallel_review || model_planning) && <p>已开启额外模型调用
-          {target.parallel_review && ' · 失败归因和回归覆盖'}{model_planning && ' · 辅助理解浏览器用例并为独立只读用例排序'}</p>}
+          {target.parallel_review && ' · 失败归因和回归覆盖'}{model_planning && ' · 辅助设计决策、浏览器用例理解和只读用例排序'}</p>}
       </div>
       {error && <p className="csWarn" role="alert">{error}</p>}
       <div className="csTools">

@@ -1,5 +1,5 @@
 import { lazy, Suspense, useState } from 'react'
-import type { Action, Cycle, PreparationReport } from './cycles'
+import { browserLabels, type Action, type Cycle, type PreparationReport } from './cycles'
 import { cycleRoles } from './nodeOutput'
 import { ClarificationPanel, DecisionHistory } from './ClarificationPanel'
 import {
@@ -19,26 +19,58 @@ type Controls = {
 const verdicts = {
   verified: '语义一致', fallback: '已采用原文', conflict: '需求冲突', missing: '业务信息缺失',
 }
+const assertionLabels = { ...browserLabels, expect_status: '核对 HTTP 状态码', expect_json: '核对 JSON 字段' }
 
 function Condition({ item, lines, expanded }: { item: Acceptance; lines: number[]; expanded?: boolean }) {
-  const { id, statement, evidence, status, reason } = item
+  const { id, statement, evidence, status, reason, assertions } = item
   const explored = evidence[0]?.source === '只读探索设计'
-  const quotes = evidence.map(({ source, start, end, quote }, index) => {
+  const locations = evidence.map(({ source, start, end }, index) => {
     const first = lines[start], last = lines[end - 1]
-    return <blockquote key={index}>
-      <small>{source}{first && last && <> · 第 {first}{last > first && '–' + last} 行</>}</small>
-      <p>{quote}</p>
-    </blockquote>
+    const range = first && last ? ' · 第 ' + first + (last > first ? '–' + last : '') + ' 行' : ''
+    return (assertions?.length ? '#' + (index + 1) + ' ' : '') + source + range
   })
+  const quotes = evidence.map(({ quote }, index) => <blockquote key={index}>
+    <small>{locations[index]}</small><p>{quote}</p>
+  </blockquote>)
   return <div className="dgCondition" data-status={status}>
     <div className="dgVerdict"><strong>{id}</strong><span>{explored ? '自主探索' : verdicts[status]}</span></div>
     <p>{statement}</p>
     {reason && <p className="dgReason">{reason}</p>}
+    {!!assertions?.length && <details className="dgAssertions">
+      <summary>验收断言 · {assertions.length} 项</summary>
+      <ul>{assertions.map(({ id: key, step, type, selector, value, evidence: refs }) =>
+        <li key={key}>
+          <small>{key} · 第 {step} 步</small>
+          <div><strong>{assertionLabels[type] ?? type}</strong>{selector && ' · ' + selector}
+            {value ? ' · ' + (type === 'expect_reply' ? '包含“' + value + '”' : value)
+              : type === 'expect_value' && ' · 空值'}</div>
+          <small>依据 · {refs.map(ref => locations[ref - 1] ?? '未找到证据 #' + ref).join('、') || '未关联原文'}</small>
+        </li>)}</ul>
+    </details>}
     {evidence.length > 0 && (expanded ? quotes : <details>
       <summary>{explored ? '探索依据' : '原文证据'} · {evidence.length} 段</summary>
       {quotes}
     </details>)}
   </div>
+}
+
+function AgentHistory({ data }: { data: Delegation }) {
+  const actions = data.agent_actions
+  const latest = actions?.at(-1)
+  if (!actions || !latest) return null
+  return <details className="dgHistory dgAgent">
+    <summary>主 Agent 决策 · {actions.length} 条
+      <span role="status"> · 最新 · {latest.action}{latest.target && ' · ' + latest.target}</span>
+    </summary>
+    <div className="dgBody">
+      <ol reversed aria-label="本周期主 Agent 决策记录">
+        {actions.slice().reverse().map(({ step, action, reason, target }) => <li key={step} value={step}>
+          <strong>{action}</strong>{target && ' · ' + target}
+          {reason && <p>{reason}</p>}
+        </li>)}
+      </ol>
+    </div>
+  </details>
 }
 
 const designStatus = { designed: '已补全设计', pending: '待核对', unsupported: '执行能力受限', retrying: '自主纠错中' }
@@ -213,7 +245,19 @@ function canOfferGrant(cycle: Cycle) {
     && !cycle.signature && !cycle.stale_reason && !!cycle.entry_path && !!cycle.runs?.length
 }
 
-function WriteGrant({ cycle, send, disabled }: Controls) {
+function CurrentGrant({ cycle }: { cycle: Cycle }) {
+  return <p className="cyHint">本周期权限 · {cycle.browser_authorized && '浏览器已授权 · '}
+    同源写入{cycle.allow_writes ? '已授权' : '未授权'} · 独立会话准备{cycle.prepare_sessions ? '已授权' : '未授权'}</p>
+}
+
+function blockedByGrant(cycle: Cycle, cause?: Stop['cause']) {
+  const writes = !cycle.allow_writes && (cause?.code === 'write_denied' || /未授权.*写入/.test(cause?.reason ?? ''))
+  const sessions = !cycle.prepare_sessions && cause?.code === 'shared_target'
+    && (cause.reason.includes('会话') || cause.suggestion?.includes('独立会话'))
+  return writes || sessions
+}
+
+function WriteGrant({ cycle, send, disabled, stop }: Controls & { stop?: Stop }) {
   const [confirmed, confirm] = useState(false)
   const [prepare, choose] = useState(true)
   if (cycle.write_grant_pending) return <p role="status" className="cyHint">
@@ -222,7 +266,7 @@ function WriteGrant({ cycle, send, disabled }: Controls) {
   const run = cycle.runs?.at(-1)
   const d = cycle.delegation
   if (!canOfferGrant(cycle) || !run || !d) return null
-  return <details className="dgHistory" open={cycle.status === 'blocked'}>
+  return <details className="dgHistory" open={cycle.status === 'blocked' && (!stop?.cause || blockedByGrant(cycle, stop.cause))}>
     <summary>{cycle.allow_writes ? '补充独立会话准备授权' : '补充写入授权'}</summary>
     <fieldset className="dgBody" disabled={disabled}>
       <strong>需求 v{d.design_revision} · 构建 {cycle.build}</strong>
@@ -312,6 +356,8 @@ export function DelegateProgress({ cycle, inspect, ...controls }: Controls & Ins
           <span>{i < current ? <i aria-hidden="true">check</i> : i + 1}</span>{label}
         </li>)}
     </ol>
+    {!stop && cycle.browser_authorized && !cycle.stale_reason && data.stage !== 'execution' && <CurrentGrant cycle={cycle} />}
+    <AgentHistory data={data} />
     {cycle.preparation_report && <PreparationDiagnostic key={cycle.preparation_report.at}
       report={cycle.preparation_report} summarized={!!stop?.cause} />}
     <details className="dgAssessment">
@@ -372,7 +418,7 @@ export function DelegateProgress({ cycle, inspect, ...controls }: Controls & Ins
     </details>}
     {!canRedesign(data) && !cycle.preparation_report?.current && <CoverageGaps data={data} lines={lines} />}
     <WriteGrant key={JSON.stringify([cycle.id, cycle.runs?.at(-1)?.id, data.design_id, data.design_revision,
-      cycle.origin, cycle.entry_path, cycle.build, cycle.allow_writes])} cycle={cycle} {...controls} />
+      cycle.origin, cycle.entry_path, cycle.build, cycle.allow_writes])} cycle={cycle} stop={stop} {...controls} />
     {needsInput && <Decision key={cycle.id + '/' + cycle.revision} cycle={cycle} lines={lines}
       stop={stop} inspect={inspect} {...controls} />}
   </section>
@@ -390,16 +436,13 @@ function BlockedReason({ cycle, cause, inspect }: Inspector & { cycle: Cycle; ca
   const activity = strategy?.activity_id
   const prefix = id + ' · '
   const reason = cause?.reason.startsWith(prefix) ? cause.reason.slice(prefix.length) : cause?.reason
-  const writes = !cycle.allow_writes && (cause?.code === 'write_denied' || /未授权.*写入/.test(reason ?? ''))
-  const sessions = !cycle.prepare_sessions && cause?.code === 'shared_target'
-    && (reason?.includes('会话') || cause.suggestion?.includes('独立会话'))
   let advice = cause?.suggestion || cycle.preparation_report?.next_step || '请在上方查看该场景的原文与执行策略。'
-  if (writes || sessions) {
+  if (blockedByGrant(cycle, cause)) {
     advice = canOfferGrant(cycle)
-      ? '如测试环境允许，请核对上方“' + (cycle.allow_writes ? '补充独立会话准备授权' : '补充写入授权') + '”并确认继续。普通重试不会增加权限。'
-      : '请核对本轮目标与授权范围。普通重试不会增加权限。'
+      ? '如测试环境允许，请核对上方“' + (cycle.allow_writes ? '补充独立会话准备授权' : '补充写入授权') + '”并确认继续。'
+      : '请核对本轮目标与授权范围。恢复进度不会增加权限。'
   } else if (cause?.code === 'expected_evidence') {
-    advice = '请对照验收原文核对用例预期。原文明确时可直接重试。若需修订需求，请保存新版本后重新发起。'
+    advice = '请对照验收原文核对受限断言的依据。若业务规则有变，请保存需求新版本后再发起测试。'
   }
   return <>
     {cause && <>
@@ -412,7 +455,7 @@ function BlockedReason({ cycle, cause, inspect }: Inspector & { cycle: Cycle; ca
           onClick={() => inspect(activity)}>查看 {id} 策略节点输出</button>}
       </div>
     </>}
-    <p>同源写入{cycle.allow_writes ? '已授权' : '未授权'} · 独立会话准备{cycle.prepare_sessions ? '已授权' : '未授权'}</p>
+    <CurrentGrant cycle={cycle} />
     {cause && <p>{advice}</p>}
   </>
 }
@@ -452,13 +495,14 @@ function Decision({ cycle, disabled, send, lines, stop, inspect }: Controls & In
       }} />
   }
   const recheck = canContinue && data.can_recheck
+  const exhausted = data.recovery_exhausted && !clarify
   const showIssue = data.issue && !data.questions.includes(data.issue)
     && !(stop?.cause && (data.issue.includes('当前没有可独立执行的场景') || data.issue === stop.cause.reason))
   return <fieldset className="dgNeed" disabled={disabled}>
     <h3>{stop?.cause?.code === 'expected_evidence' ? '测试设计受限 · 用例预期未匹配验收原文'
       : stop ? '当前没有可独立执行的场景' : recheck ? '复核已有澄清记录'
       : canContinue ? '可以按已有信息继续' : clarify ? `第 ${data.answers.length + 1} 轮澄清 · ${data.questions.length} 项待核对`
-      : '测试准备受阻，等待手动重试'}</h3>
+      : exhausted ? '测试准备受限' : '测试准备已暂停'}</h3>
     {showIssue && <p className="dgIssue" role="status">{data.issue}</p>}
     {stop && <BlockedReason cycle={cycle} cause={stop.cause} inspect={inspect} />}
     {clarify && !canContinue && !!pending?.length && <section className="dgDisputes" aria-label="待核对的验收条件和原文证据">
@@ -471,18 +515,26 @@ function Decision({ cycle, disabled, send, lines, stop, inspect }: Controls & In
     {clarify && <>
       <label>补充说明{canContinue && '（选填）'}<textarea rows={3} maxLength={1000} value={answer}
         placeholder="只需补充影响执行或判断结果的关键规则、数据或预期" onChange={e => reply(e.target.value)} /></label>
-      <p>如提交补充，nasus 会重新评估需求，可能将内容发送给已选模型。</p>
+      <p>提交后 nasus 会复核补充内容涉及的规则，可能将内容发送给已选模型。</p>
     </>}
-    {continuation?.action === 'retry' && !stop && <p>{unknown
-      ? '重试可能重复计费，请先核对上次调用记录。' : '请核对错误后再重试，nasus 会从未完成的节点继续。'}</p>}
-    <p>{stop && '重试会重新评估需求，'}{!canContinue && '校验通过后将按原授权自动执行。'}模型调用可能计费。
-      {cycle.allow_writes && '本次任务允许写入或删除数据。'}</p>
-    <div className="cyLine">
-      {continuation && <button type="button" className="primary" disabled={!!note}
-        onClick={() => void send(continuation)}>{recheck ? '复核已有回答' : canContinue ? '按已有信息继续' : '授权重试测试准备'}</button>}
-      {clarify && <button type="button" className={canContinue && !note ? '' : 'primary'} disabled={!note}
-        onClick={() => void send({ action: 'clarify', note })}>提交并继续</button>}
-    </div>
+    {unknown && <p className="dgIssue">上次模型调用结果未知，重试可能重复计费，请先核对上次调用记录。</p>}
+    {exhausted ? <>
+      <p role="status">已停止重复尝试。当前进度已保留，相同条件下不会再次生成测试设计。</p>
+      {data.design_id && <a href={'#' + data.design_id}>查看原需求</a>}
+    </> : <>
+      {continuation?.action === 'retry' && !unknown && <p>{stop
+        ? '已保留验收条件和已有回答，继续时只处理受限场景。'
+        : '请先核对错误，nasus 会从未完成的节点继续。'}</p>}
+      <p>{!canContinue && '校验通过后将按原授权自动执行。'}模型调用可能计费。
+        {cycle.allow_writes && '本次任务允许写入或删除数据。'}</p>
+      <div className="cyLine">
+        {continuation && <button type="button" className="primary" disabled={!!note}
+          onClick={() => void send(continuation)}>{recheck ? '复核已有回答' : canContinue ? '按已有信息继续'
+            : unknown ? '确认重试模型调用' : stop ? '从断点继续设计' : '继续测试准备'}</button>}
+        {clarify && <button type="button" className={canContinue && !note ? '' : 'primary'} disabled={!note}
+          onClick={() => void send({ action: 'clarify', note })}>提交并继续</button>}
+      </div>
+    </>}
   </fieldset>
 }
 

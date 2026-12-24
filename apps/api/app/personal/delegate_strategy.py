@@ -311,6 +311,21 @@ def _normalize(rule, content):
             raw = re.sub(r"^(?:(?:预期(?:结果)?|断言)[：:]|(?:验证|核对|检查)[：:]?)\s*", "", step["expected"], count=1)
             if span := delegate_evidence.locate(rule, raw):
                 step["expected"] = span["quote"]
+    # Separate, verbatim results are sometimes joined with different
+    # punctuation. Restore the canonical excerpts only if every operation
+    # and assertion, including their order and source step, stayed identical.
+    if "\n" not in rule or all(case_quality.quoted(s["expected"], rule) for s in content["steps"]):
+        return
+    original = source_steps(rule)
+    if len(original) != len(content["steps"]):
+        return
+    try:
+        if cycle_intent.plan(content, "/") != cycle_intent.plan(dict(steps=original), "/"):
+            return
+    except ValueError:
+        return
+    for step, reference in zip(content["steps"], original, strict=True):
+        step["expected"] = reference["expected"]
 
 
 def needs_design(rule):

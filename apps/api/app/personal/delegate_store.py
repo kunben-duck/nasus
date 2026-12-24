@@ -43,6 +43,22 @@ def _initial():
 def _reset(d):
     d.update(_initial())
     d.pop("dialogue_contract", None)
+    d.pop("assertion_version", None)
+    d.pop("recovery_exhausted", None)
+
+
+def authorization(cycle):
+    """Consent is scoped to the target and requirement, independent of the current plan.
+
+    A login handle can be renewed and a regression has its own build binding.
+    Neither a model proposal nor a preparation checkpoint can change this scope.
+    """
+    d = cycle["delegation"]
+    keys = ("id", "project_id", "origin", "entry_path", "build_path", "build_field",
+            "authorized", "browser_authorized", "allow_writes", "prepare_sessions",
+            "login_required", "model_planning", "parallel_review", "auto_regress", "auto_bug")
+    return dict({k: cycle.get(k) for k in keys}, design_id=d["design_id"],
+                design_revision=d["design_revision"], include_code=d["include_code"])
 
 
 def start(db, cycle, command):
@@ -62,8 +78,10 @@ def start(db, cycle, command):
     cycle.update(browser_authorized=True, _model=models[0], _generator=models[1], _work={},
                  _controller=models[2], _skills=skill_registry.snapshot(db, pid),
                  delegation=dict(_initial(), p6=True, batched_planning=True, repairs=[], coverage=[], decisions=[], clarification_rounds=0,
+                                 agent_actions=[],
                                  design_id=command.design_id, design_revision=command.design_revision,
                                  requirement=text, answers=[], include_code=command.include_code))
+    cycle["_authorization"] = authorization(cycle)
     cycle["title"] = command.title.strip() or "全程测试 · " + " ".join(text.split())[:70]
     if command.remember:
         cycle["_template"] = {name: cycle[name] for name in _TEMPLATE}
@@ -90,6 +108,8 @@ def execution_basis(cycle):
 
 def stale(db, cycle):
     d = cycle["delegation"]
+    if "_authorization" in cycle and not cycle_runner._same(cycle["_authorization"], authorization(cycle)):
+        return "目标或权限与本周期的授权记录不一致，已停止执行。"
     try:
         text = delegate_scope.requirement(db, cycle["project_id"], d["design_id"], d["design_revision"])
         if text != d["requirement"]:
@@ -183,21 +203,24 @@ def continue_design(cycle, command):
         note = ("已逐题保存业务决策，增量核对 " + "、".join(delta["affected"]) if delta
                 else "已补充需求，将重新评估并复核覆盖")
     elif command.action == "retry" and not d["questions"]:
+        if d.get("recovery_exhausted"):
+            raise Conflict("相同依据下可用的恢复方案已用尽，保留已完成的工作。请查看受限原因。")
+        if (cycle["cases"] or cycle["runs"][-1]["results"] or cycle["runs"][-1].get("activities")):
+            raise Conflict("已有执行记录，不能通过测试准备重试重新提交操作。")
         # Older versions saved only this exact error, without usage or a retry strategy.
         legacy_cut = d["issue"] == "模型输出被截断，请检查模型和网关的输出限制。" and not d.get("response_unknown")
         d["issue"] = ""
         note = "已确认重试，从未完成的设计节点继续"
         work = cycle["_work"]
-        if work.pop("design_stop", None):
-            cycle["_work"] = dict(requires=work.get("requires", []))
-            _reset(d)
-            d.pop("deferred_questions", None)
-            d.pop("deferred_criteria", None)
-            note = "重新评估执行能力和可验证范围"
+        if work.get("design_stop"):
+            # Preserve even an older failed strategy. The controller evaluates
+            # possible repairs at a fresh checkpoint before any model request.
+            note = "沿用本周期授权和已复核的验收条件，仅恢复受限场景"
         # An increased limit was for one automatic attempt only. In particular,
         # a gateway that rejected it must not be sent the same override on resume.
         work.pop("output_limit", None)
-        if (d.get("p6") and not d.get("p7") and d["stage"] in ("planning", "generation", "review", "admission")
+        if (not work.get("design_stop") and d.get("p6") and not d.get("p7")
+                and d["stage"] in ("planning", "generation", "review", "admission")
                 and not cycle["cases"] and not cycle["runs"][-1]["results"] and "quality" in work):
             rules = delegate_coverage.checklist(requirement(cycle), d["criteria"], answers=d["answers"])
             if rules != d["criteria"] and any(delegate_coverage.ui_step(rule) for rule in rules):
@@ -208,11 +231,12 @@ def continue_design(cycle, command):
                                       quality={**work["quality"], "criteria": rules})
                 note = "已按原需求与补充重新核对连续操作，从测试点设计继续"
                 d["repairs"].append(note)
-        if legacy_cut and cycle["_work"] is previous:
+        if legacy_cut and not work.get("design_stop") and cycle["_work"] is previous:
             from . import delegate_repair
             note += "，" + delegate_repair.compact_retry(d, work)
     else:
         raise Conflict("请核对待答问题或从未完成的节点重试。")
+    cycle.setdefault("_authorization", authorization(cycle))
     d["response_unknown"] = False
     cycle.update(status="queued", _active=False)
     if "_skills" in cycle:

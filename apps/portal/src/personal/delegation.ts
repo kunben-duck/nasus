@@ -1,5 +1,5 @@
 import type { Summary } from './api'
-import type { Action, Candidate, Cycle, CycleStatus } from './cycles'
+import type { Action, Candidate, Cycle, CycleStatus, UIStep } from './cycles'
 import { blankTarget, buildOptions, startAddress, type Target } from './cycleConfig.ts'
 import { loginBinding, type LoginChoice } from './cycleLogin.ts'
 import type { OutputEvent } from './nodeOutput'
@@ -9,6 +9,10 @@ import type { ProjectSkill } from './skills'
 export type Acceptance = {
   id: string; statement: string; status: 'verified' | 'fallback' | 'conflict' | 'missing'; reason: string
   evidence: { quote: string; start: number; end: number; source: string }[]
+  assertions?: {
+    id: string; type: Extract<UIStep['action'], `expect_${string}`> | 'expect_status' | 'expect_json'; step: number
+    selector: string; value: string; evidence: number[] // one-based references within this AC
+  }[]
 }
 
 export type StrategyAttempt = {
@@ -68,6 +72,8 @@ export type Delegation = {
   clarifications?: { stage: string; questions: string[]; answer: string; replies?: Reply[] }[]
   pending_decisions?: PendingDecision[]
   decisions?: BusinessDecision[]
+  agent_actions?: { step: number; action: string; reason: string; target: string }[]
+  recovery_exhausted?: boolean
   deferred_questions?: string[]
   deferred_criteria?: { card: Acceptance; rule: string }[]
   clarification_rounds?: number
@@ -177,14 +183,15 @@ export function collectReplies(items: PendingDecision[], drafts: Map<string, Rep
 
 // Only the host can identify an old technical question that can now be handled automatically.
 export function canRedesign(data: Delegation) {
-  return data.can_recheck === true && data.can_redesign === true && !data.response_unknown
+  return data.can_recheck === true && data.can_redesign === true && !responseUnknown(data) && !data.recovery_exhausted
 }
 
 export function designContinuation({ status, delegation }: Pick<Cycle, 'status' | 'delegation'>): Omit<Action, 'revision'> | undefined {
-  if (status !== 'blocked' || !delegation || delegation.stage === 'execution' || delegation.requires_new_cycle) return
+  if (status !== 'blocked' || !delegation || delegation.stage === 'execution'
+      || delegation.requires_new_cycle || delegation.recovery_exhausted) return
   if (canRedesign(delegation)) return { action: 'continue_design' }
   if (delegation.pending_decisions?.length) return
-  if (delegation.response_unknown) return delegation.questions.length ? undefined : { action: 'retry' }
+  if (responseUnknown(delegation)) return delegation.questions.length ? undefined : { action: 'retry' }
   if (delegation.can_continue === true || delegation.can_recheck === true) return { action: 'continue_design' }
   if (!delegation.questions.length) return { action: 'retry' }
 }
@@ -197,7 +204,11 @@ export function responseUnknown(data: Delegation) {
 // keep the original error visible when preparation stopped for a different reason.
 export function preparationStop(cycle: Cycle) {
   const data = cycle.delegation
-  if (!data || designContinuation(cycle)?.action !== 'retry' || responseUnknown(data)
+  if (!data || responseUnknown(data) || data.requires_new_cycle) return
+  if (data.recovery_exhausted) {
+    // The last failure is still actionable evidence even when retry is disabled.
+    if (cycle.status !== 'blocked' || data.stage === 'execution' || data.questions.length) return
+  } else if (designContinuation(cycle)?.action !== 'retry'
       || (!cycle.preparation_report?.current && !hasCoverageGap(data))) return
   const scenes = data.scenarios ?? []
   if (scenes.some(s => s.status === 'ready')) return
@@ -223,7 +234,8 @@ export function preparationStatus({ status, delegation }: Pick<Cycle, 'status' |
   if (delegation.requires_new_cycle) return '需重新核对范围'
   if (status !== 'blocked') return
   if (canRedesign(delegation)) return '可重新推导测试设计'
-  if (delegation.response_unknown) return '模型响应未知'
+  if (responseUnknown(delegation)) return '模型响应未知'
+  if (delegation.recovery_exhausted && !delegation.questions.length) return '已停止重复尝试'
   if (hasCoverageGap(delegation)) return delegation.questions.length ? '待核对规则' : '测试设计受限'
   if (delegation.can_recheck && !delegation.pending_decisions?.length) return '可复核已有回答'
   if (delegation.can_continue) return '可按已有信息继续'

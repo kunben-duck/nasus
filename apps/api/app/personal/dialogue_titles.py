@@ -71,6 +71,18 @@ def split(expected, mode):
     return expected, None
 
 
+def applies_to(line):
+    """Return the typed checks governed by one validated amendment."""
+    text = line.strip().rstrip("。.")
+    if _EMPTY.fullmatch(text):
+        return ("expect_changed",)
+    if _IMMEDIATE.fullmatch(text):
+        return ("expect_changed", "expect_topic")
+    if _TOPIC.fullmatch(text):
+        return ("expect_topic",)
+    raise ValueError("无法绑定当前标题补充。")
+
+
 def topic_match(query, title):
     """Positive local evidence only. Do not infer semantic equivalence from a changed heading."""
     def clean(value):
