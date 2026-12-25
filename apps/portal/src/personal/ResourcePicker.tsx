@@ -125,8 +125,8 @@ export function ResourcePicker({ projectId, project, taskId, initial, requiremen
       <button type="button" disabled={offset + pageSize >= total} onClick={() => setOffset(offset + pageSize)}>下一页</button>
     </div>}
     <ResourceChips items={selected} remove={remove} />
-    <small>{requirementsOnly ? '可多选需求进行批量测试。统一授权后才会将需求交给外部模型。'
-      : '引用' + resourceLabels[kind] + '后，发送消息时会向外部模型提供' + context[kind] + '。'}</small>
+    <small>{requirementsOnly ? '可多选需求进行批量测试。统一授权后才会将需求交给所选模型。'
+      : '引用' + resourceLabels[kind] + '后，发送消息时会向所选模型提供' + context[kind] + '。'}</small>
     <footer>
       <small role="status">已选 {selected.length} / {limit}</small>
       <button type="button" onClick={close}>取消</button>

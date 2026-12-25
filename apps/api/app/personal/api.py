@@ -49,10 +49,10 @@ def _model_validation_message(exc: RequestValidationError) -> str:
         "name": "显示名称不能为空，最多 100 个字符。",
         "url": "模型地址不能为空，最多 500 个字符。",
         "model": "模型名称不能为空，最多 160 个字符。",
-        "api_key": "API Key 不能为空，最多 2048 个字符。",
+        "api_key": "API Key 应为不超过 2048 个字符的文本，本地模型可以留空。",
     }
     for error in exc.errors():
-        if error["type"] == "http_consent":
+        if error["type"] in {"http_consent", "local_consent", "model_key_required"}:
             return error["msg"]
         location = error.get("loc", ())
         if len(location) == 2 and location[0] == "body" and location[1] in fields:

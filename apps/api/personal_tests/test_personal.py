@@ -330,8 +330,8 @@ class PersonalTests(unittest.TestCase):
         result = self.workspace.detail(identifier)
         self.assertEqual((result["status"], result["points"]), ("failed", []))
 
-    def test_external_only_and_keyring_failure(self):
-        for url in ("ftp://example.org", "https://localhost", "https://127.0.0.1", "https://[::1]",
+    def test_invalid_endpoints_and_keyring_failure(self):
+        for url in ("ftp://example.org", "https://127.0.0.2", "https://0.0.0.0", "https://[::]",
                     "https://u:p@example.org", "https://example.org?key=value"):
             with self.assertRaises(ValueError):
                 provider.ModelConfig(name="test", model="test", url=url)

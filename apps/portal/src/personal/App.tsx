@@ -277,7 +277,7 @@ export function App() {
     if ((isMessage || isDecision) && taskPending(task?.status)) return false
     if (isMessage && !commandBody.message.trim()) return false
     if (!isMessage && commandBody.action === 'retry' &&
-      !window.confirm('重试会再次调用外部模型。上次请求可能已经计费，继续可能产生额外费用。确定重试吗？')) return false
+      !window.confirm('重试会再次调用所选模型。上次请求可能已经计费，继续可能产生额外费用。确定重试吗？')) return false
     const operation = isMessage ? 'messages' : isDecision ? 'decisions' : 'actions'
     const target = creating ? 'tasks' : 'tasks/' + task?.id + '/' + operation
     const body = creating ? { project: project.trim(), ...commandBody } : { ...commandBody, revision: task?.revision }

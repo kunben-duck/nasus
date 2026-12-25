@@ -55,7 +55,7 @@ class Node:
             if function in (model.schedule, model.route) and not exc.unknown:
                 return None
             raise
-        if not key:
+        if not key and not config.is_local:
             if function in (model.schedule, model.route):
                 return None
             raise Conflict("请在模型设置中检查凭据。")

@@ -218,7 +218,7 @@ export function TaskPanel({ task, project, projectId, models, config, roleError,
     {testError && <p className="error" role="alert">{testError}</p>}
     {options.parallel_review && <small className="resourceNotice">仅本轮开启。两名分析员会分别核查需求质量和用例覆盖，将增加模型调用和费用。</small>}
     {invalid && <p className="error" role="alert">请移除无效或多余的引用，最多可选 {limit} 份本项目资料。</p>}
-    {!testing && !!resources.length && <small className="resourceNotice">发送时将向外部模型提供所选 {resources.length} 份资料的相关内容。</small>}
+    {!testing && !!resources.length && <small className="resourceNotice">发送时将向所选模型提供这 {resources.length} 份资料的相关内容。</small>}
     {!comparison && resources.filter(r => r.kind === 'code' || r.kind === 'report').length > 1 &&
       <small className="resourceNotice">如需重新分析变更或补测，请在「比较范围」指定要比较的目录或报告。</small>}
     <ChatPromptInput testId="personal-task-prompt" prompt={prompt} setPrompt={setPrompt} busy={disabled}
@@ -229,7 +229,7 @@ export function TaskPanel({ task, project, projectId, models, config, roleError,
       runPrompt={() => form.current?.requestSubmit()} />
     <footer>
       <button type="button" className="provider" onClick={settings} aria-label="模型设置" title="模型设置">
-        <i aria-hidden="true">tune</i>{testing ? '测试模型设置' : controller.id ? '主控 · ' + controller.name : '配置外部模型'}</button>
+        <i aria-hidden="true">tune</i>{testing ? '测试模型设置' : controller.id ? '主控 · ' + controller.name : '配置模型'}</button>
       {!task && !testing && <select aria-label="任务模式" value={mode} disabled={busy}
         onChange={e => setOptions({ ...options, mode: e.target.value as TaskMode })}>
         <option value="auto">{modes.auto}</option><option value="staged">{modes.staged}</option>
@@ -252,7 +252,7 @@ export function TaskPanel({ task, project, projectId, models, config, roleError,
     <h1>新建对话<i aria-hidden="true">auto_awesome</i></h1>
     <p className="muted">{boundaries}</p>
     {composer}
-    {!testing && <p className="muted">普通对话会将相关项目内容发送给所选外部模型，可能产生费用。</p>}
+    {!testing && <p className="muted">普通对话会将相关项目内容发送给所选模型，可能产生费用。</p>}
     {roleError && <div className="error" role="alert">{roleError}<button onClick={reloadRoles}>重新读取模型设置</button></div>}
     {untested && !testing && <button className="codeEntry" onClick={settings}>普通对话需先配置主控与分析模型并测试工具调用。全程测试可使用支持 JSON 的模型。</button>}
     <button className="codeEntry" disabled={busy || !project.trim()} onClick={showCode}>接入代码或分析变更</button>

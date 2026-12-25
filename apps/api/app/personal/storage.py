@@ -208,6 +208,12 @@ class Workspace:
             # Additive preferences preserve existing projects and their frozen cycles.
             db.execute("""CREATE TABLE IF NOT EXISTS browser_preference (
                 id INTEGER PRIMARY KEY CHECK(id=1), path TEXT NOT NULL, revision INTEGER NOT NULL)""")
+            # Existing models, including keyed local models, must still unlock
+            # their OS credential. Only a successful keyless setup adds a row.
+            db.execute("""CREATE TABLE IF NOT EXISTS keyless_local_models (
+                model_id TEXT PRIMARY KEY REFERENCES models(id) ON DELETE CASCADE)""")
+            for row in db.execute("SELECT model_id FROM keyless_local_models"):
+                self.model_keys.register_keyless(row["model_id"])
             db.execute("""CREATE TABLE IF NOT EXISTS disabled_skills (
                 project_id TEXT NOT NULL REFERENCES projects, skill_id TEXT NOT NULL,
                 PRIMARY KEY(project_id,skill_id))""")
@@ -236,16 +242,22 @@ class Workspace:
 
     def add_model(self, config: provider.Connection) -> str:
         key = config.api_key.get_secret_value().strip()
-        if not key:
+        if not key and not config.is_local:
             raise Conflict("请输入 API Key。")
         provider.test_connection(config, key)
         identifier = new_id()
-        provider.save_key(identifier, key)
+        if key:
+            provider.save_key(identifier, key)
         with self.transaction(write=True) as db:
             db.execute("""INSERT INTO models(id,name,model,url,active)
                           VALUES(?,?,?,?,NOT EXISTS(SELECT 1 FROM models))""",
                        (identifier, config.name, config.model, config.url))
-        self.model_keys.remember(identifier, key)
+            if not key:
+                db.execute("INSERT INTO keyless_local_models(model_id) VALUES(?)", (identifier,))
+        if key:
+            self.model_keys.remember(identifier, key)
+        else:
+            self.model_keys.register_keyless(identifier)
         return identifier
 
     def activate(self, identifier):

@@ -200,7 +200,7 @@ function DelegateForm({ projectId, project, initialId, batch, chat, reconcile, d
           : analyst && generator
           ? <p>分析 · {analyst.name} · 用例生成 · {generator.name}{model_planning && controller && ' · 主控规划 · ' + controller.name}</p>
           : <p className="csWarn">请先在模型设置中添加并启用支持 JSON 输出的模型。</p>}
-        <p>将向所选外部模型发送需求和补充说明{!off.has('history-search') && '、相关已确认用例'}{include_code && '、项目代码分析摘要'}。模型调用可能计费。</p>
+        <p>将向所选模型发送需求和补充说明{!off.has('history-search') && '、相关已确认用例'}{include_code && '、项目代码分析摘要'}。模型调用可能计费。</p>
         <p>nasus 会根据需求原文和已确认的规则补全测试操作和预期。遇到业务信息缺失或需求冲突时会请你确认。
           分批并行设计、独立复核和自动纠错可能额外调用模型并产生费用。</p>
         {!off.has('ui-automation') && <p>设计阶段，nasus 可先只读查看授权入口，将与需求匹配的可见控件名称和角色发送给所选模型，辅助推导操作。探索时不点击、不填写、不提交。</p>}

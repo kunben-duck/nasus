@@ -1,11 +1,27 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, errorText, type Model } from './api'
+import { isLocalModel, modelSubmission, usesHttp } from './modelEndpoint'
 import { modelLabel, roleLabels, roles, type Capability, type ModelRoles, type RoleProps } from './tasks'
 
 type Props = RoleProps & { saved: (value: ModelRoles) => void; refresh: () => Promise<void>; close: () => void }
 
-function usesHttp(url: string) {
-  return /^http:\/\//i.test(url.trim())
+function ModelFields() {
+  const [local, setLocal] = useState(false)
+  return <>
+    <label>显示名称<input name="name" placeholder="例如：需求评审" maxLength={100} required /></label>
+    <label>模型 URL<input name="url" type="url" placeholder="https://api.example.com/v1" required
+      onChange={e => setLocal(isLocalModel(e.currentTarget.value))} /></label>
+    <small role="status" className={local ? 'good' : 'muted'}>{local
+      ? '本地模型 · 直连本机，不经过代理'
+      : '本机支持 127.0.0.1、localhost 和 [::1]，可指定端口。例如 http://127.0.0.1:11434/v1'}</small>
+    <label>模型名称<input name="model" required /></label>
+    <label>API Key{local && '（可选）'}<input key={local ? 'local' : 'remote'} name="api_key"
+      autoComplete="new-password" type="password" maxLength={2048} required={!local} /></label>
+    <p className="muted">{local
+      ? '服务无需认证时请留空，nasus 不会发送 API Key。'
+      : '支持 OpenAI 兼容的基础地址或完整的 /chat/completions 地址。建议使用 HTTPS。HTTP 会明文传输 API Key 和请求内容。'}
+      填写的密钥将在测试成功后存入系统凭据库。</p>
+  </>
 }
 
 export function ModelSettings({ models, config, saved, roleError, reloadRoles, refresh, close }: Props) {
@@ -43,10 +59,8 @@ export function ModelSettings({ models, config, saved, roleError, reloadRoles, r
 
   function saveModel(form: HTMLFormElement) {
     if (busy) return
-    const data = Object.fromEntries(new FormData(form))
-    const http = usesHttp(String(data.url))
-    if (http && !window.confirm('此网关使用明文 HTTP。测试和后续调用会明文传输 API Key 及请求内容，可能包括需求、代码和用例。建议使用 HTTPS。确认继续测试并保存吗？')) return
-    void save('models', http ? { ...data, allow_http: true } : data)
+    const data = modelSubmission(new FormData(form), message => window.confirm(message))
+    if (data) void save('models', data)
   }
 
   function saveRoles(form: HTMLFormElement) {
@@ -63,7 +77,7 @@ export function ModelSettings({ models, config, saved, roleError, reloadRoles, r
   }
 
   function testTools(model: Model) {
-    if (!config || !window.confirm('测试「' + model.name + '」的工具调用能力需要两次外部模型调用，可能产生费用。继续吗？')) return
+    if (!config || !window.confirm('测试「' + model.name + '」的工具调用能力需要调用模型两次，可能产生费用。继续吗？')) return
     setTesting(model.id)
     void perform(async () => {
       const result = await api<Capability>('models/' + model.id + '/capabilities', {})
@@ -73,30 +87,27 @@ export function ModelSettings({ models, config, saved, roleError, reloadRoles, r
 
   return <dialog className="modelSettings" ref={dialog} onClose={close} aria-label="模型设置" onCancel={e => { if (busy) e.preventDefault() }}>
     <header>
-      <h2>{adding ? '添加外部模型' : '模型设置'}</h2>
+      <h2>{adding ? '添加模型' : '模型设置'}</h2>
       <button className="icon" aria-label="关闭" disabled={busy} onClick={close}><i>close</i></button>
     </header>
     {adding ? <form autoComplete="off" onSubmit={e => {
       e.preventDefault()
       saveModel(e.currentTarget)
     }}>
-      <label>显示名称<input name="name" placeholder="例如：需求评审" maxLength={100} required /></label>
-      <label>外部模型 URL<input name="url" type="url" placeholder="https://api.example.com/v1" required /></label>
-      <label>模型名称<input name="model" required /></label>
-      <label>API Key<input name="api_key" autoComplete="new-password" type="password" required /></label>
-      <p className="muted">支持 OpenAI 兼容的基础地址或完整的 /chat/completions 地址。建议使用 HTTPS。HTTP 会明文传输 API Key 和请求内容。测试成功后，密钥存入系统凭据库。</p>
+      <ModelFields />
       <footer>
         <button type="button" disabled={busy} onClick={() => { setAdding(false); setError('') }}>返回</button>
         <button className="primary" disabled={busy}>{busy ? '正在测试…' : '测试并保存'}</button>
       </footer>
     </form> : <>
-      <p className="muted">启用的模型是全局默认。工具调用测试会访问外部模型两次，可能计费。未配置时仍能保存需求和编辑已有用例。</p>
-      {!models.length && <p>尚未配置外部模型</p>}
+      <p className="muted">启用的模型是全局默认。工具调用测试会调用模型两次，可能计费。未配置时仍能保存需求和编辑已有用例。</p>
+      {!models.length && <p>尚未配置模型</p>}
       {models.map(m => {
         const capability = config?.capabilities[m.id]
         const label = modelLabel(m, models)
         return <section className="modelRow" key={m.id} aria-label={label}>
           <div><strong>{label}</strong><small>{label === m.name && m.model + ' · '}{m.url}</small>
+            {isLocalModel(m.url) && <small className="good">本地模型 · 本机直连</small>}
             {usesHttp(m.url) && <small className="unsupported">HTTP 明文传输</small>}
             {capability ? <small role="status" className={capability.tools ? 'good' : 'unsupported'}>
               {capability.tools ? '支持工具调用' : '工具调用未通过'} · {capability.message}</small>

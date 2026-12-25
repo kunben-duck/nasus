@@ -134,7 +134,7 @@ def model_map(db, cfg, *, require_tools=True):
     if not require_tools and not choices["controller"]:
         choices["controller"] = choices["analyst"]
     if not all(choices.values()):
-        raise Conflict("请先配置外部模型。")
+        raise Conflict("请先在模型设置中添加模型。")
     if require_tools:
         _check_tools(choices, cfg)
     return choices

@@ -45,7 +45,7 @@ def _from_model(ws, reference, content, entry, notify, feedback, output_limit, *
     with ws.transaction() as db:
         model = agent_service.load_model(db, reference)
     key = ws.model_keys.get(reference)
-    if not key:
+    if not key and not model.is_local:
         raise ValueError
 
     # Streaming counters only. Never persist model JSON or allow tool calls.

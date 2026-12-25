@@ -16,6 +16,7 @@ on:
       - apps/portal/package.json
       - apps/portal/package-lock.json
       - scripts/verify-personal-ui.mjs
+      - scripts/verify-personal-local-model.mjs
       - scripts/verify-personal-login.mjs
       - scripts/verify_personal_browser.py
       - scripts/verify_personal_delegate.py
@@ -25,6 +26,10 @@ on:
       - apps/api/app/personal/agent_generation.py
       - apps/api/app/personal/model_field*.py
       - apps/api/app/personal/model_diagnostics.py
+      - apps/api/app/personal/provider.py
+      - apps/api/personal_tests/test_local_model*.py
+      - apps/api/personal_tests/test_model_endpoints.py
+      - tests/unit/personal-local-model.cjs
       - apps/api/personal_tests/test_delegate*.py
       - apps/api/personal_tests/test_p16*.py
       - apps/api/personal_tests/test_p17*.py
@@ -89,6 +94,20 @@ jobs:
         if: github.event_name == 'push'
         env:
           NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}
+      - name: Check Windows local models, consent, direct connections and restart
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+          NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          python -m unittest -v apps.api.personal_tests.test_local_model_transport `
+            apps.api.personal_tests.test_local_model_workspace apps.api.personal_tests.test_model_endpoints `
+            apps.api.personal_tests.test_personal.ModelApiTests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test tests/unit/personal-local-model.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/verify-personal-local-model.mjs --source
       - name: Check Windows browser discovery, diagnostics and login lifecycle
         if: runner.os == 'Windows'
         shell: pwsh
@@ -192,6 +211,9 @@ jobs:
         env:
           NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}
         run: node scripts/personal.mjs package
+      - name: Check Windows executable with IPv4, localhost and IPv6 models after restart
+        if: runner.os == 'Windows'
+        run: node scripts/verify-personal-local-model.mjs --packaged
       - name: Test Windows executable startup, saved strategy, decision persistence, login renewal, retest and signoff
         if: runner.os == 'Windows'
         env:

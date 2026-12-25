@@ -312,7 +312,7 @@ export function RunControls({ cycle, send, disabled }: Controls & { cycle: Cycle
       {cycle.model_planning && cycle.cases.some(c => !c.steps.length) &&
         <p>本地无法解析的用例将发送给分析模型，可能产生费用。</p>}
       {writes && <p className="cyWarn">本次可能再次提交写入请求。请先检查上次的执行结果和测试数据。</p>}
-      {cycle.parallel_review && <p>已启用并行评审，外部模型调用可能计费。</p>}
+      {cycle.parallel_review && <p>已启用并行评审，模型调用可能计费。</p>}
       <label className="cyCheck"><input type="checkbox" checked={agreed} disabled={!validBuild}
         onChange={e => consent(e.target.checked)} />我确认在该环境重新执行已授权的{browser ? '测试步骤' : '接口步骤'}</label>
       <div className="cyLine">

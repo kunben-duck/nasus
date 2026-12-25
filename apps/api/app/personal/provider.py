@@ -1,4 +1,4 @@
-"""External OpenAI-compatible Chat Completions only, without local or mock fallback."""
+"""Explicit OpenAI-compatible Chat Completions endpoints, including local models."""
 from __future__ import annotations
 
 import ipaddress
@@ -26,11 +26,25 @@ SSE_FIELDS = (b"data:", b"event:", b":", b"id:", b"retry:")
 
 
 def _unusable_address(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    # Private network gateways are valid. Local and non-unicast targets are not.
+    # Private gateways are valid. A DNS result can never authorize a local model.
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
         addr = addr.ipv4_mapped
     return (addr.is_loopback or addr.is_link_local or addr.is_unspecified
             or addr.is_multicast or addr.is_reserved)
+
+
+def _local_target(host: str) -> str | None:
+    """Pin explicit loopback hosts without trusting DNS or the hosts file."""
+    if host in ("localhost", "127.0.0.1"):
+        return "127.0.0.1"
+    # Match exactly ::1, never mapped IPv4, scoped addresses or zone names.
+    if ":" in host and "%" not in host and "." not in host:
+        try:
+            if ipaddress.IPv6Address(host) == ipaddress.IPv6Address("::1"):
+                return "::1"
+        except ValueError:
+            pass
+    return None
 
 
 class ModelConfig(Contract):
@@ -47,15 +61,15 @@ class ModelConfig(Contract):
 
     @field_validator("url")
     @classmethod
-    def external_url(cls, value: str) -> str:
+    def model_url(cls, value: str) -> str:
         url = value.strip().rstrip("/")
         try:
             parsed = urlsplit(url)
             port = parsed.port
-            httpx.URL(url)
+            endpoint = httpx.URL(url)
         except (ValueError, httpx.InvalidURL):
             raise PydanticCustomError("model_url", "模型地址格式有误，请检查主机名和端口。") from None
-        if parsed.scheme not in ("https", "http") or not parsed.hostname or port == 0:
+        if parsed.scheme not in ("https", "http") or not parsed.hostname or port == 0 or parsed.netloc.endswith(":"):
             raise PydanticCustomError("model_url", "请填写完整的 HTTPS 或 HTTP 模型地址，例如 https://gateway.example.com/v1。")
         if parsed.username is not None:
             raise PydanticCustomError("model_url", "模型地址不能包含账号或密码，请将密钥单独填入 API Key。")
@@ -63,28 +77,41 @@ class ModelConfig(Contract):
             raise PydanticCustomError("model_url", "模型地址不支持查询参数或片段，请填写不含 ? 和 # 的接口地址。")
         if "\\" in url or any(c.isspace() for c in url):
             raise PydanticCustomError("model_url", "请去掉模型地址中的空白或反斜线。")
-        if parsed.hostname.rstrip(".").lower() == "localhost":
-            raise PydanticCustomError("model_url", "不支持 localhost，请使用公网或内网模型地址。")
+        host = endpoint.raw_host.decode("ascii")
+        local = _local_target(parsed.hostname)
+        if local != _local_target(host) or (not local and host.rstrip(".") in {"localhost", "127.0.0.1"}):
+            raise PydanticCustomError("model_url", "本地模型请直接使用 127.0.0.1、localhost 或 [::1]。")
+        if local:
+            return url
         try:
             addr = ipaddress.ip_address(parsed.hostname)
         except ValueError:
             return url
         if _unusable_address(addr):
-            raise PydanticCustomError("model_url", "模型地址不能是回环、链路本地或其他特殊用途地址。")
+            raise PydanticCustomError("model_url", "不支持此特殊用途地址。本机回环请使用 127.0.0.1、localhost 或 [::1]。")
         return url
 
+    @property
+    def is_local(self) -> bool:
+        return _local_target(urlsplit(self.url).hostname or "") is not None
+
     def chat_url(self) -> httpx.URL:
-        base = self.external_url(self.url)
+        base = self.model_url(self.url)
         return httpx.URL(base if base.endswith("/chat/completions") else base + "/chat/completions")
 
 
 class Connection(ModelConfig):
-    api_key: SecretStr = Field(min_length=1, max_length=2048)
+    api_key: SecretStr = Field(default=SecretStr(""), max_length=2048)
+    allow_local: bool = Field(default=False, exclude=True)
     allow_http: bool = Field(default=False, exclude=True)
 
     @model_validator(mode="after")
-    def confirm_http(self) -> Connection:
+    def confirm_endpoint(self) -> Connection:
         # Only a new connection needs consent. Saved models have immutable URLs.
+        if self.is_local != self.allow_local:
+            raise PydanticCustomError("local_consent", "请核对本机回环地址并单独确认本地模型连接。")
+        if not self.is_local and not self.api_key.get_secret_value().strip():
+            raise PydanticCustomError("model_key_required", "外部模型需要填写 API Key。")
         if urlsplit(self.url).scheme == "http" and not self.allow_http:
             raise PydanticCustomError("http_consent", "HTTP 会明文传输 API Key 和请求内容。请确认风险或使用 HTTPS。")
         return self
@@ -163,6 +190,12 @@ class ModelKeys:
     def __init__(self):
         self._lock = Lock()
         self._keys: dict[str, Future[str]] = {}
+        # An explicitly saved authentication mode is not a missing OS credential.
+        self._keyless: set[str] = set()
+
+    def register_keyless(self, reference: str) -> None:
+        with self._lock:
+            self._keyless.add(reference)
 
     def remember(self, reference: str, key: str) -> None:
         loaded = Future()
@@ -173,12 +206,14 @@ class ModelKeys:
     def loaded(self, reference: str) -> bool:
         with self._lock:
             entry = self._keys.get(reference)
-            return entry is not None and entry.done()
+            return reference in self._keyless or (entry is not None and entry.done())
 
     def get(self, reference: str) -> str:
         # Share the first OS read (including a denial) between concurrent tasks.
         # Never hold the lock while a native prompt is waiting for the user.
         with self._lock:
+            if reference in self._keyless:
+                return ""
             entry = self._keys.get(reference)
             first = entry is None
             if first:
@@ -202,21 +237,30 @@ class ModelKeys:
 def _prepare(url: httpx.URL, key: str, body: dict) -> httpx.Request:
     try:
         host = url.raw_host.decode("ascii")
-        port = url.port or (443 if url.scheme == "https" else 80)
-        addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-        if not addresses:
-            raise ModelError("无法解析模型地址，请检查网络或 URL。", code="dns")
-        if any(_unusable_address(ipaddress.ip_address(a[4][0])) for a in addresses):
-            raise ModelError("模型域名解析到了本机回环、链路本地或特殊用途地址，请检查 DNS。", code="dns")
+        target = _local_target(host)
+        key = key.strip()
+        if target is None:
+            if not key:
+                raise ModelError("外部模型需要填写 API Key。", code="configuration")
+            port = url.port or (443 if url.scheme == "https" else 80)
+            addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            if not addresses:
+                raise ModelError("无法解析模型地址，请检查网络或 URL。", code="dns")
+            if any(_unusable_address(ipaddress.ip_address(a[4][0])) for a in addresses):
+                raise ModelError("模型域名解析到了本机回环、链路本地或特殊用途地址，请检查 DNS。", code="dns")
+            target = addresses[0][4][0]
         # Pin this connection to a validated address without changing Host or TLS identity.
         accept = "text/event-stream, application/json" if body.get("stream") else "application/json"
+        headers = {"Accept": accept}
+        if key:
+            headers["Authorization"] = "Bearer " + key
         request = httpx.Request(
-            "POST", url, json=body, headers={"Authorization": "Bearer " + key, "Accept": accept},
+            "POST", url, json=body, headers=headers,
             extensions={"timeout": httpx.Timeout(READ_TIMEOUT_SECONDS, connect=12).as_dict()},
         )
         if url.scheme == "https":
             request.extensions["sni_hostname"] = host
-        request.url = url.copy_with(host=addresses[0][4][0])
+        request.url = url.copy_with(host=target)
         return request
     except OSError:
         raise ModelError("无法解析模型地址，请检查网络或 URL。", code="dns") from None
@@ -383,6 +427,19 @@ def _request_fallback(response: httpx.Response, body: dict) -> dict | None:
     return None
 
 
+def _send(transport: httpx.HTTPTransport, request: httpx.Request, *, localhost: bool) -> httpx.Response:
+    try:
+        return transport.handle_request(request)
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        if not localhost:
+            raise
+    # localhost can be served on IPv6 alone. Only connection establishment
+    # failed, so no HTTP request was sent. Keep the original Host and TLS name.
+    alternate = httpx.Request(request.method, request.url.copy_with(host="::1"), headers=request.headers,
+                              content=request.content, extensions=request.extensions)
+    return transport.handle_request(alternate)
+
+
 def post_chat(url: httpx.URL, key: str, body: dict, *,
               on_delta: Callable[[str], None] | None = None):
     # Use the system trust store so desktop-managed enterprise CAs work too.
@@ -393,7 +450,7 @@ def post_chat(url: httpx.URL, key: str, body: dict, *,
     try:
         # Never retry an ambiguous request, even if no text has arrived.
         with (httpx.HTTPTransport(verify=context, trust_env=False, retries=0) as transport,
-              closing(transport.handle_request(request)) as response):
+              closing(_send(transport, request, localhost=url.raw_host == b"localhost")) as response):
             if response.status_code == 200:
                 stage = "读取 HTTP 200 响应正文"
                 return _read_completion(response, on_delta=on_delta)
@@ -402,6 +459,8 @@ def post_chat(url: httpx.URL, key: str, body: dict, *,
                 raise _http_error(response)
         return post_chat(url, key, fallback, on_delta=on_delta)
     except (httpx.ConnectError, httpx.ConnectTimeout):
+        if _local_target(url.raw_host.decode("ascii")):
+            raise ModelError("无法连接本地模型，请核对服务是否启动、监听地址、端口和协议。", code="connect") from None
         if url.scheme == "http":
             raise ModelError("无法连接 HTTP 模型，请检查网络、网关地址和端口。", code="connect") from None
         raise ModelError("无法连接外部模型，请检查网络、URL 和证书。", code="connect") from None
@@ -448,7 +507,7 @@ def request(config: ModelConfig, key: str, instruction: str, data: dict, limit: 
         return Reply(content, {k: usage[k] for k in ("prompt_tokens", "completion_tokens", "total_tokens")
                                if isinstance(usage.get(k), int)}, str(body.get("model", config.model)))
     except (ValueError, KeyError, IndexError, TypeError, AttributeError):
-        raise ModelError("外部模型回复不完整或超出输出限制，请检查模型或缩小需求范围。") from None
+        raise ModelError("模型回复不完整或超出输出限制，请检查模型或缩小需求范围。") from None
 
 
 def test_connection(config: ModelConfig, key: str) -> None:

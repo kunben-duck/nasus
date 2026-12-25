@@ -111,7 +111,7 @@ def submit(db, identifier, command):
             raise Conflict("此操作不适用于当前需求。")
     model_id = command.model_id
     if not model_id:
-        raise Conflict("请先选择测试通过的外部模型。")
+        raise Conflict("请先选择测试通过的模型。")
     if status == "waiting":
         previous = one(db, "SELECT model_id FROM jobs WHERE design_id=? ORDER BY rowid DESC", identifier)
         if previous["model_id"] != model_id:

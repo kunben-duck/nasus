@@ -55,14 +55,15 @@ class ModelEndpointTests(unittest.TestCase):
                 else:
                     self.assertNotIn("sni_hostname", request.extensions)
 
-    def test_local_endpoints_rejected_even_among_valid_dns_results(self):
+    def test_unconfirmed_local_endpoints_and_external_dns_resolving_to_loopback_are_rejected(self):
         for scheme, port in (("https", 443), ("http", 80)):
             config = provider.ModelConfig(name="test", model="chat", url=f"{scheme}://gateway.invalid/v1")
             for ip in ("127.0.0.1", "::1", "169.254.1.2", "fe80::1"):
                 with self.subTest(scheme=scheme, ip=ip):
                     with self.assertRaises(ValueError):
                         host = f"[{ip}]" if ":" in ip else ip
-                        provider.ModelConfig(name="test", model="chat", url=f"{scheme}://{host}/v1")
+                        provider.Connection(name="test", model="chat", url=f"{scheme}://{host}/v1",
+                                            api_key="example", allow_http=scheme == "http")
                     self.dns.return_value = [address("10.1.2.3", port), address(ip, port)]
                     with self.assertRaises(provider.ModelError):
                         provider.test_connection(config, "placeholder")

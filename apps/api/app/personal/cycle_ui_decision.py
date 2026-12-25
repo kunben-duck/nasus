@@ -212,7 +212,7 @@ def decide(ws, reference: str, observation: dict, *, usage=None, diagram=None, s
         with ws.transaction() as db:
             model = agent_service.load_model(db, reference)
         key = ws.model_keys.get(reference)
-        if not key:
+        if not key and not model.is_local:
             raise ValueError
     except Exception:
         raise Diagnostic("configuration", "本轮主控模型或其凭据不可用，未执行操作。") from None

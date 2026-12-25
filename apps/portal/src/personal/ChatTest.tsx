@@ -60,7 +60,7 @@ export function ChatTest({ chat, latest, project, projectId, busy, refresh, desi
       </div>
       {selected.every(design => !!design) ? <>
         {selected.map(design => <a key={design.id} href={'#' + design.id}>{design.title}{batch && ' · v' + design.revision}</a>)}
-        <p className="cyHint">核对需求和测试环境后再授权。测试会调用外部模型，可能产生费用。</p>
+        <p className="cyHint">核对需求和测试环境后再授权。测试会调用所选模型，可能产生费用。</p>
         <button type="button" className="primary" disabled={busy || selected.some(design => pending(design.status))}
           onClick={() => { configure(true); reveal() }}>设置环境并核对授权</button>
       </> : <p className="cyWarn">本轮需求版本已失效，请引用最新需求重新发起。</p>}

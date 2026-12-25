@@ -68,7 +68,7 @@ def review(ws, cycle: dict, run: dict, emit: Callable) -> list[str]:
                 model = agent_service.load_model(db, reference)
             # The OS credential prompt and HTTP request must not hold a transaction.
             key = ws.model_keys.get(reference)
-            if not key:
+            if not key and not model.is_local:
                 raise ValueError
         except Exception:
             return failed("分析模型或本机凭据不可用，已跳过本项复核。")

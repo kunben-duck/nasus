@@ -108,7 +108,7 @@ export function FileImport({ project, mode, close, onText, onSaved, onDelegate, 
   return <dialog className="importDialog" ref={dialog} onClose={close} aria-label={titles[mode]}
     onCancel={e => { if (busy) e.preventDefault() }}>
     <header><h2>{titles[mode]}</h2><button className="icon" aria-label="关闭" disabled={busy} onClick={close}><i>close</i></button></header>
-    {mode === 'attachment' && <p className="muted">文档在本机解析，可编辑正文后再附加到对话。发送时，正文和相关项目资料可能交给外部模型。</p>}
+    {mode === 'attachment' && <p className="muted">文档在本机解析，可编辑正文后再附加到对话。发送时，正文和相关项目资料可能交给所选模型。</p>}
     {mode === 'requirement' && <p className="muted">粘贴正文或选择文档，保存到「{project}」的需求库。保存时不会调用模型。</p>}
     {isTable && <p className="muted">历史用例将保存到「{project}」，不会覆盖原用例或沿用原审核状态。首行须为表头，必填标题、操作步骤和预期结果。</p>}
     <label className="chooseFile">

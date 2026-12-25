@@ -121,7 +121,7 @@ def _parse_message(data: dict, *, output_limit=None) -> AIMessage:
             raise ValueError
         return AIMessage(content=content, tool_calls=calls)
     except (ValueError, TypeError, KeyError, IndexError, AttributeError):
-        raise _InvalidResponse("外部模型回复不完整或工具调用格式无效。") from None
+        raise _InvalidResponse("模型回复不完整或工具调用格式无效。") from None
 
 
 def probe(config: ModelConfig, key: str) -> dict:
