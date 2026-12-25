@@ -42,6 +42,10 @@ class Store:
         self.path = home / "model-logs.sqlite3"
         self._active = {}
         self._lock = threading.Lock()
+        # SQLite's busy timeout is for external lock holders. Queue this
+        # workspace's short transactions locally, including competing readers
+        # during a Windows journal flush. Never hold it for network I/O.
+        self._db_lock = threading.Lock()
         self.ready = False
         try:
             self.path.touch(mode=0o600, exist_ok=True)
@@ -58,7 +62,7 @@ class Store:
 
     @contextmanager
     def _db(self, write=True):
-        with closing(sqlite3.connect(self.path, timeout=0.5)) as db:
+        with self._db_lock, closing(sqlite3.connect(self.path, timeout=0.5)) as db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("PRAGMA secure_delete=ON")

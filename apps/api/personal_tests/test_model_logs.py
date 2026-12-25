@@ -2,7 +2,8 @@
 import json
 from pathlib import Path
 import sqlite3
-from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from concurrent.futures import ThreadPoolExecutor, wait
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -118,6 +119,30 @@ class ModelLogs(unittest.TestCase):
                 model_logs.failure("verification", "操作不在允许范围")
         self.assertEqual(self.store.detail(row.id)["role"], "visual")
         self.assertEqual(len(self.store.list(task_id="task", error_code="verification", status="error")["items"]), 1)
+
+    def test_slow_local_transaction_does_not_drop_worker_or_block_model_io(self):
+        started = Event()
+
+        def worker():
+            started.set()
+            return self.emit("second")
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            with self.store._db() as db:
+                db.execute("UPDATE preferences SET detailed=1")
+                queued = executor.submit(worker)
+                self.assertTrue(started.wait(5))
+                # A local writer can take longer than SQLite's external lock timeout.
+                self.assertFalse(wait([queued], timeout=0.7).done)
+            identifier = queued.result(timeout=5)
+            self.assertEqual(self.store.detail(identifier)["activity_id"], "second")
+            # The log database must remain available throughout model streaming.
+            with model_logs.bind(self.ws, source="ui"), model_logs.attempt(URL, "", BODY) as active:
+                active.frame({"choices": [{"delta": {"content": "首帧"}}]})
+                row = executor.submit(self.store.detail, active.id).result(timeout=5)
+                self.assertEqual((row["status"], row["frame_count"]), ("running", 1))
+                self.assertTrue(executor.submit(self.emit, "parallel").result(timeout=5))
+                active.response(ANSWER)
 
     def test_expiry_after_restart_and_settings_and_capacity(self):
         self.store.configure(detailed=True, retention_days=7)
