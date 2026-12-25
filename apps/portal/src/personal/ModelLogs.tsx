@@ -2,6 +2,7 @@ import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { api, errorText, readOutput, type Workspace } from './api'
 import { cycleRoles } from './nodeOutput'
+import { modelLabel } from './tasks'
 import {
   asText, logPath, logSources, logStates, totalTokens, type LogDetail, type LogPage, type LogRow,
   type LogSettings, type LogTarget,
@@ -96,8 +97,8 @@ function Preferences({ settings, done, cancel }: {
   </form>
 }
 
-function Filters({ space, filters, search }: { space: Workspace; filters: LogTarget; search: (target: LogTarget) => void }) {
-  const advanced = Boolean(filters.trace_id || filters.role || filters.error_code)
+export function ModelLogFilters({ space, filters, search }: { space: Workspace; filters: LogTarget; search: (target: LogTarget) => void }) {
+  const advanced = Boolean(filters.model_id || filters.trace_id || filters.role || filters.error_code)
   const [extra, setExtra] = useState(advanced)
   const projects = space.projects
   const models = [...new Set(space.models.map(m => m.model))]
@@ -130,6 +131,12 @@ function Filters({ space, filters, search }: { space: Workspace; filters: LogTar
     <button type="submit" className="primary">筛选</button>
     <button type="button" onClick={() => search({})}>重置</button>
     <div className="mlMore" hidden={!extra}>
+      <select name="model_id" aria-label="按模型配置精确筛选" defaultValue={filters.model_id}>
+        <option value="">全部模型配置</option>
+        {space.models.map(m => <option key={m.id} value={m.id}>{modelLabel(m, space.models, true)}</option>)}
+        {filters.model_id && !space.models.some(m => m.id === filters.model_id) &&
+          <option value={filters.model_id}>历史配置 · {filters.model_id.slice(0, 8)}</option>}
+      </select>
       <input maxLength={256} name="task_id" aria-label="任务或周期 ID" placeholder="任务或周期 ID" list="mlTasks" defaultValue={filters.task_id} />
       <datalist id="mlTasks">{[...space.tasks, ...space.designs].map(t =>
         <option key={t.id} value={t.id}>{t.title}</option>)}</datalist>
@@ -269,7 +276,7 @@ export function ModelLogs({ target, space, close }: { target: LogTarget; space: 
       edit(undefined)
       inform(msg)
     }} /> : <>
-      <Filters key={reset} space={space} filters={filters} search={search} />
+      <ModelLogFilters key={reset} space={space} filters={filters} search={search} />
       {notice && <small className="mlNotice" role="status">{notice}</small>}
       <div className="mlLayout" data-selected={!!selected}>
         <section className="mlList" aria-label="调用记录">

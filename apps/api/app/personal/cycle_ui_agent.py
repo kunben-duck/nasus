@@ -88,18 +88,21 @@ class Navigator:
         self.trace = []
         self.title_steps = []
         self.recent = []
-        profile = cycle_ui_decision.capabilities(ws, reference).snapshot()
+        profile = cycle_ui_decision.capabilities(ws, reference).snapshot(full=True)
         self.adaptive = bool(screenshot and not vision and visual_id is not None)
         self.visual_reference = visual_id if self.adaptive and visual_id else reference
-        visual = cycle_ui_decision.capabilities(ws, self.visual_reference).snapshot()
+        visual = cycle_ui_decision.capabilities(ws, self.visual_reference).snapshot(full=True)
         self.local_only = bool((vision or screenshot) and visual["image"] == "rejected")
-        self.visual_plain = visual["json_mode"] == "rejected"
+        self.visual_plain = visual["json_mode"] == "rejected" or visual["preferred"] == "plain"
         self.visual_expanded = False
         self._selected = {}
         self._tiles = {}
         self.vision = vision and not screenshot and not self.local_only
         self.screenshot = screenshot and not vision and not self.local_only
-        self.plain = profile["json_mode"] == "rejected"
+        self.plain = profile["json_mode"] == "rejected" or profile["preferred"] == "plain"
+        self._corrections = {}
+        self._switched = set()
+        self._image_unstable = False
         self.expanded = False
         self.provisional = False
         self._previous = None
@@ -192,6 +195,48 @@ class Navigator:
                            else "移除被拒绝的格式参数，仍逐项校验 JSON 决策。")
                 self.notify(message)
 
+    def _invalid(self, row, exc, reference, separate):
+        """Record only fixed feedback. The caller owns the next live observation."""
+        key = (row["step"], row["goal"], reference)
+        previous = self._corrections.get(key)
+        self._corrections[key] = exc.reason
+        code = "empty" if exc.reason == "empty" else "invalid_decision"
+        row.update(action="invalid", outcome="rejected", error_code=code,
+                   issue=exc.reason, diagnostic=exc.hint)
+        # A stale ID is a selection error, not a format incompatibility.
+        # At most one mode change per correction sequence, per model.
+        malformed = exc.reason not in {"id", "action", "free"}
+        cache = cycle_ui_decision.capabilities(self.ws, reference)
+        if malformed:
+            cache.record("json_mode" if row["json_mode"] else "plain", "unstable")
+        if (row["goal"] == "verify_new" and row.get("vision") in {"image", "screenshot"}
+                and previous and malformed):
+            # A valid transport with unusable choices does not prove the gateway
+            # lacks vision. Drop images for this case only, never synthesize a click.
+            self.vision = self.screenshot = False
+            self._image_unstable = self.local_only = True
+            self._corrections[(row["step"], row["goal"], self.reference)] = exc.reason
+            self.notify("带图核验多次未得到有效决策，本用例改用本机画面比对和主控模型文本复查。")
+        elif key not in self._switched and malformed and len(self.trace) < MAX_CALLS:
+            profile = cache.snapshot()
+            if row["json_mode"] or profile["json_mode"] != "rejected":
+                self._switched.add(key)
+                plain = row["json_mode"]
+                if separate:
+                    self.visual_plain = plain
+                else:
+                    self.plain = plain
+                row["next_mode"] = "plain" if plain else "json_mode"
+        change = {"plain": "下次尝试普通文本模式。", "json_mode": "下次尝试 JSON 模式。"}
+        self.notify(exc.hint + change.get(row.get("next_mode"), "") + "未执行页面操作。")
+
+    def local_review(self, action):
+        """Annotate the rejected call, never count a local read as another model selection."""
+        label = {"survey": "补查页面结构", "recheck": "复查会话状态", "observe": "复查可用控件",
+                 "identity": "等待会话标识", "title": "复查标题候选"}[action]
+        self.trace[-1]["local_review"] = action
+        self.notify(f"本机只读复查 · {label}，不点击、不填写、不提交。")
+
     async def _attempt(self, scope, observation, diagram, evidence, screenshot):
         if len(self.trace) >= MAX_CALLS:
             raise runner._Unavailable("已用完本用例的 UI 模型决策次数，未继续操作。")
@@ -218,27 +263,46 @@ class Navigator:
         # All goals share a single bounded ledger. Only fixed state names
         # and counts, never URLs, page text, IDs or model prose, leave this loop.
         from .cycle_ui_goals import plan
-        observation, diagnostic = plan(observation, self.trace, MAX_CALLS)
+        observation, diagnostic = plan(observation, self.trace, MAX_CALLS, scope=scope)
         from . import cycle_ui_gateway
         row["diagnostic"] = diagnostic
         separate = row.get("vision") == "screenshot" and self.visual_reference != self.reference
         who = "视觉模型" if separate else "UI 主控模型"
         if separate:
             row["model_role"] = "visual"
+        reference = self.visual_reference if separate else self.reference
+        # A concurrent browser or operator probe may have learned this since
+        # the case started. Re-observe without tiles before a text-only call.
+        profile = cycle_ui_decision.capabilities(self.ws, reference).snapshot()
+        if row.get("vision") in {"image", "screenshot"} and profile["image"] == "rejected":
+            self.vision = self.screenshot = False
+            self.local_only = True
+            self.notify("其他节点已确认该模型拒绝图片，改为本机比对后重新观察。")
+            raise cycle_ui_decision.ImageRejected(None)
         expanded = self.visual_expanded if separate else self.expanded
-        plain = self.visual_plain if separate else self.plain
+        plain = profile["json_mode"] == "rejected" or (self.visual_plain if separate else self.plain)
         row["output_limit"] = cycle_ui_gateway.EXPANDED_LIMIT if expanded else cycle_ui_gateway.INITIAL_LIMIT
         row["json_mode"] = not plain
         if self.local_only and row["goal"] == "verify_new":
-            row["diagnostic"] += " 同一模型近期明确拒绝图像，采用本机比对。"
+            row["diagnostic"] += (" 带图决策不稳定，改用本机比对。" if self._image_unstable else
+                                  " 同一模型近期明确拒绝图像，采用本机比对。")
         if row.get("goal") == "verify_new" and self.screenshot and not self.adaptive and screenshot is None:
             row["diagnostic"] += " 当前画面未满足安全裁剪条件，仅提供本机状态摘要。"
         if observation["feedback"] in {"page_changed", "fresh_state_changed", "invalid_choice",
                                        "observe_after_expand", "observe_after_hover", "observed_change"}:
             if "replanned" not in row.get("evidence", []):
                 row.setdefault("evidence", []).append("replanned")
+        correction_key = (scope.step, row["goal"], reference)
+        correction = self._corrections.get(correction_key)
+        if correction:
+            row["correcting"] = True
         self.trace.append(row)
-        self.notify(f"第 {len(self.trace)} 次决策 · {_GOALS[row['goal']]} · 已观察 {row['candidates']} 个控件。")
+        mode = "普通文本" if plain else "JSON"
+        stage = "纠错" if correction else "决策"
+        business = observation["state"]["plan"].get("business")
+        position = f"第 {scope.step}/{len(business['steps'])} 步 · " if business else ""
+        self.notify(f"{position}第 {len(self.trace)} 次{stage} · {who} · {mode} · "
+                    f"{_GOALS[row['goal']]} · 已观察 {row['candidates']} 个控件。")
         scope.check()
         tokens = []
         try:
@@ -251,26 +315,31 @@ class Navigator:
                 options["plain"] = True
             # asyncio.to_thread carries the exact browser activity even
             # when a dedicated authenticated window runs on another loop.
-            reference = self.visual_reference if separate else self.reference
-            label = f"{who} · 第 {len(self.trace)} 次 · {_GOALS[row['goal']]}"
+            if correction:
+                options["correction"] = correction
+            label = f"{who} · 第 {len(self.trace)} 次 · {_GOALS[row['goal']]} · {mode}{stage}"
             with model_logs.bind(self.ws, role="visual" if separate else "controller", label=label):
                 async with asyncio.timeout(MODEL_SECONDS):
                     decision = await asyncio.to_thread(cycle_ui_decision.decide, self.ws, reference, observation,
                                                        usage=tokens.append, **options)
-        except cycle_ui_decision.InvalidDecision:
-            row.update(action="invalid", outcome="rejected")
+        except cycle_ui_decision.InvalidDecision as exc:
+            self._invalid(row, exc, reference, separate)
             return None
         except TimeoutError:
             message = _TIMEOUT.replace("UI 主控模型", who)
             row.update(diagnostic=message, error_code="timeout")
             raise runner._Unavailable(message) from None
         except cycle_ui_decision.Diagnostic as exc:
+            if exc.code == "empty" and not exc.unknown:
+                self._invalid(row, cycle_ui_decision.InvalidDecision("empty"), reference, separate)
+                return None
             message = str(exc).replace("主控", "视觉") if separate else str(exc)
             row.update(diagnostic=message, error_code=exc.code)
             if exc.status:
                 row["http_status"] = exc.status
             if isinstance(exc, cycle_ui_decision.ImageRejected):
                 self.vision = self.screenshot = False
+                self.local_only = True
                 self.notify("模型服务拒绝了图像请求，下一次只提供本机画面对比结果。")
                 raise
             if isinstance(exc, (cycle_ui_decision.Truncated, cycle_ui_decision.FormatRejected)):
@@ -284,7 +353,11 @@ class Navigator:
         finally:
             if tokens:
                 row["tokens"] = tokens[0]
+        self._corrections.pop(correction_key, None)
+        self._switched.discard(correction_key)
         row["action"] = decision["action"]
+        if correction:
+            self.notify(f"{who}纠错完成 · {mode}模式选择{_ACTIONS[decision['action']]}，交由本机复核。")
         return decision
 
     async def _view(self, page, scope, kind, name, probe, enter, editor):
@@ -421,10 +494,10 @@ class Navigator:
                 row = self.trace[-1]
                 if not decision:
                     invalid += 1
-                    if invalid > 1:
-                        raise runner._Unavailable("主控模型连续返回无效选择，未执行该操作。")
+                    if invalid > 2 or turn + 1 == MAX_MOVES or len(self.trace) >= MAX_CALLS:
+                        raise runner._Unavailable(row["diagnostic"] + "本步纠错已达上限，未执行该操作。")
+                    self.local_review("observe")
                     feedback = "invalid_choice"
-                    self.notify("上次选择不在可用动作内，重新观察后只纠正当前决策。")
                     continue
                 action, code = decision["action"], decision["id"]
                 if action == "stop":
@@ -666,7 +739,11 @@ def report(assessed):
         if row.get("error_code"):
             labels.append(str(row["error_code"]))
         if row.get("json_mode") is False:
-            labels.append("本机严格校验 JSON")
+            labels.append("普通文本模式，本机严格校验 JSON")
+        if row.get("correcting"):
+            labels.append("重新观察后纠错")
+        if row.get("local_review"):
+            labels.append("本机只读复查")
         if row.get("output_limit", 0) == 1024:
             labels.append("扩展输出预算 1024 Token")
         if isinstance(row.get("diagnostic"), str):

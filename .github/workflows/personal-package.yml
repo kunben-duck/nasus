@@ -26,6 +26,9 @@ on:
       - apps/api/app/personal/agent_generation.py
       - apps/api/app/personal/model_field*.py
       - apps/api/app/personal/model_diagnostics.py
+      - apps/api/app/personal/agent_api.py
+      - apps/api/app/personal/model_ui_probe.py
+      - apps/api/personal_tests/test_ui_*.py
       - apps/api/app/personal/provider.py
       - apps/api/app/personal/chat_stream.py
       - apps/api/app/personal/model_log*.py
@@ -145,6 +148,8 @@ jobs:
           }
           if (-not (Test-Path -LiteralPath $chrome -PathType Leaf)) { throw 'Missing Chrome or Edge' }
           $env:NASUS_PERSONAL_CHROMIUM = $chrome
+          python -m unittest discover -v -s apps/api/personal_tests -p 'test_ui_*.py'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest -v apps.api.personal_tests.test_browser_discovery `
             apps.api.personal_tests.test_browser_environment apps.api.personal_tests.test_cycle_login_flow `
             apps.api.personal_tests.test_cycle_login_ui apps.api.personal_tests.test_cycle_ui_runner

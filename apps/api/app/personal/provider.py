@@ -273,7 +273,49 @@ def _unknown(reason: str, code: str = "transport") -> ModelError:
     return ModelError(f"{reason}结果未知，可能已计费。不会自动重发。", unknown=True, code=code)
 
 
-def _read_completion(response: httpx.Response, log, *, on_delta: Callable[[str], None] | None = None):
+def _has_image(body: dict) -> bool:
+    return any(
+        isinstance(part, dict) and part.get("type") == "image_url" and part.get("image_url")
+        for message in body.get("messages") or []
+        if isinstance(message, dict) and isinstance(message.get("content"), list)
+        for part in message["content"]
+    )
+
+
+def _inferhub_image_rejection(raw: str | bytearray) -> bool:
+    """InferHub may wrap its preflight error in HTTP 200 or an SSE event.
+
+    Require the exact code *and* message, with no other output, duplicate
+    keys or conflicting nested/top-level fields. Never search model text.
+    """
+    if len(raw) > 8192:
+        return False
+
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError
+        return obj
+
+    def matches(obj):
+        return (isinstance(obj, dict) and obj.keys() == {"error_code", "error_msg"}
+                and obj["error_code"] == "InferHub.001001020.406"
+                and isinstance(obj["error_msg"], str)
+                and obj["error_msg"].strip().removesuffix(".").lower() == "the request model is not multimodal")
+
+    try:
+        obj = json.loads(raw, object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(obj, dict) or obj.pop("text", "[DONE]") != "[DONE]":
+        return False
+    if "error" in obj:
+        return matches(obj.pop("error")) and (not obj or matches(obj))
+    return matches(obj)
+
+
+def _read_completion(response: httpx.Response, log, *, on_delta: Callable[[str], None] | None = None,
+                     image: bool = False):
     # Sniff the wire format. Gateways can return SSE even with stream=false and
     # application/json, or label a normal JSON response as text/event-stream.
     media = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
@@ -288,9 +330,12 @@ def _read_completion(response: httpx.Response, log, *, on_delta: Callable[[str],
             continue
         if prefix.startswith(SSE_FIELDS):
             try:
-                return chat_stream.collect(chain((bytes(raw),), chunks), on_delta=on_delta, on_frame=log.frame)
+                return chat_stream.collect(chain((bytes(raw),), chunks), on_delta=on_delta, on_frame=log.frame,
+                                           preflight_rejection=_inferhub_image_rejection if image else None)
             except chat_stream.OutputError:
                 raise _unknown("记录模型实时输出时中断。") from None
+            except chat_stream.PreflightRejected:
+                raise ImageInputRejected(response.status_code, unsupported=True) from None
             except chat_stream.GatewayError:
                 raise _unknown("网关在 HTTP 200 的 SSE 事件流中返回了错误。") from None
             except chat_stream.IncompleteStream:
@@ -302,7 +347,12 @@ def _read_completion(response: httpx.Response, log, *, on_delta: Callable[[str],
     for chunk in chunks:
         raw.extend(chunk)
     try:
-        return json.loads(raw)
+        data = json.loads(raw)
+        if (image and isinstance(data, dict) and ("error" in data or "error_code" in data)
+                and _inferhub_image_rejection(raw)):
+            log.response(data)
+            raise ImageInputRejected(response.status_code, unsupported=True)
+        return data
     except (ValueError, RecursionError):
         if log.detailed:
             log.response(raw.decode("utf-8", errors="replace"))
@@ -412,15 +462,24 @@ def _request_fallback(response: httpx.Response, body: dict, log) -> dict | None:
     """Only the UI controller can opt to retry an image or JSON mode rejection."""
     status = response.status_code
     candidate = status in (400, 415, 422)
-    image = candidate and any(
-        isinstance(part, dict) and part.get("type") == "image_url" and part.get("image_url")
-        for message in body.get("messages") or []
-        if isinstance(message, dict) and isinstance(message.get("content"), list)
-        for part in message["content"]
-    )
-    preflight = candidate and (image or body.get("stream") is True or bool(body.get("response_format")))
+    image = (candidate or status == 406) and _has_image(body)
+    preflight = image or (candidate and (body.get("stream") is True or bool(body.get("response_format"))))
     raw = _error_content(response, log, preflight=preflight)
     if not preflight or raw is None:
+        return None
+    # Some proxies keep SSE framing even for 4xx responses. Only inspect
+    # the already bounded body, never stream a model's error to the UI.
+    if image and raw.removeprefix(b"\xef\xbb\xbf").lstrip().startswith(SSE_FIELDS):
+        try:
+            chat_stream.collect([bytes(raw)], preflight_rejection=_inferhub_image_rejection)
+        except chat_stream.PreflightRejected:
+            raise ImageInputRejected(status, unsupported=True) from None
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            pass
+        return None
+    if image and _inferhub_image_rejection(raw):
+        raise ImageInputRejected(status, unsupported=True)
+    if not candidate:
         return None
     error = _parameter_error(raw, status)
     if not error:
@@ -540,7 +599,7 @@ def post_chat(url: httpx.URL, key: str, body: dict, *,
                     request_id = response.headers.get("x-request-id") or response.headers.get("request-id", "")
                     log.headers(response.status_code, request_id)
                     if response.status_code == 200:
-                        data = _read_completion(response, log, on_delta=on_delta)
+                        data = _read_completion(response, log, on_delta=on_delta, image=_has_image(body))
                         log.response(data)
                         return data
                     fallback = _request_fallback(response, body, log)
@@ -553,7 +612,7 @@ def post_chat(url: httpx.URL, key: str, body: dict, *,
                 raise
 
 
-def request(config: ModelConfig, key: str, instruction: str, data: dict, limit: int) -> Reply:
+def request(config: ModelConfig, key: str, instruction: str, data: dict, limit: int, *, plain=False) -> Reply:
     url = config.chat_url()
     payload = {
         "model": config.model,
@@ -563,8 +622,9 @@ def request(config: ModelConfig, key: str, instruction: str, data: dict, limit: 
         ],
         "max_tokens": limit,
         "stream": False,
-        "response_format": {"type": "json_object"},
     }
+    if not plain:
+        payload["response_format"] = {"type": "json_object"}
     if url.host == "api.deepseek.com":
         payload["thinking"] = {"type": "disabled"}
     body = post_chat(url, key, payload)
@@ -584,7 +644,14 @@ def request(config: ModelConfig, key: str, instruction: str, data: dict, limit: 
 
 
 def test_connection(config: ModelConfig, key: str) -> None:
-    reply = request(config, key, '仅返回 JSON 对象 {"ok":true}。', {"test": True}, 96)
+    instruction = '仅返回 JSON 对象 {"ok":true}。'
+    try:
+        reply = request(config, key, instruction, {"test": True}, 96)
+    except ModelError as exc:
+        # Otherwise a plain-only UI controller could never reach the compatibility check.
+        if exc.unknown or exc.code != "format_rejected" or exc.status not in (400, 422):
+            raise
+        reply = request(config, key, instruction, {"test": True}, 96, plain=True)
     try:
         if json.loads(reply.content).get("ok") is True:
             return

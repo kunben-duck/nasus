@@ -24,9 +24,13 @@ function chat(request, response) {
   const chunks = []
   request.on('data', data => chunks.push(data))
   request.on('end', () => {
-    const { messages, tools, model } = JSON.parse(Buffer.concat(chunks).toString())
+    const { messages, tools, model, response_format } = JSON.parse(Buffer.concat(chunks).toString())
     const result = messages.at(-1)
-    const phase = tools ? 'probe' : result.role === 'tool' ? 'receipt' : 'connect'
+    let phase = tools ? 'probe' : result.role === 'tool' ? 'receipt' : 'connect'
+    if (result.role === 'user') {
+      if (Array.isArray(result.content)) phase = 'ui-image'
+      else if (result.content.includes('"verify_new"')) phase = response_format ? 'ui-json' : 'ui-plain'
+    }
     calls.push({ model, phase, host: request.headers.host, method: request.method, path: request.url,
       hasKey: 'authorization' in request.headers })
     if (model === 'local-host' && phase === 'connect') {
@@ -39,6 +43,16 @@ function chat(request, response) {
       return
     }
     const message = { role: 'assistant', content: phase === 'receipt' ? result.content : '{"ok":true}' }
+    if (phase === 'ui-image') {
+      assert.ok(!response_format)
+      assert.match(result.content[1].image_url.url, /^data:image\/png;base64,/)
+      const error = { error_code: 'InferHub.001001020.406', error_msg: 'The request model is not multimodal' }
+      response.writeHead(200, { 'Content-Type': 'application/json' })
+      response.end(JSON.stringify({ ...error, error, text: '[DONE]' }))
+      return
+    }
+    if (phase === 'ui-json') message.content = '{}'
+    if (phase === 'ui-plain') message.content = JSON.stringify({ action: 'recheck', id: '' })
     if (phase === 'probe') {
       message.content = ''
       message.tool_calls = [{ id: 'local-check', type: 'function',
@@ -159,6 +173,17 @@ try {
     assert.deepEqual((await api('model-logs', undefined, 200)).items, [])
     assert.equal((await api('workspace', undefined, 200)).models.length, 3)
     console.log('Passed', process.platform, mode, 'model logs: summary, SSE, redaction, restart, trace and cleanup')
+    const path = 'models/' + ids[0] + '/ui-compatibility'
+    await api(path, { confirm: false }, 409)
+    const report = await api(path, { confirm: true, image: true }, 200)
+    assert.deepEqual(report.results.map(row => row.status), ['unstable', 'accepted', 'rejected'])
+    assert.deepEqual(report.profile, { json_mode: 'unstable', plain: 'accepted', image: 'rejected', preferred: 'plain' })
+    const profiles = await api('models/ui-compatibility', undefined, 200)
+    assert.deepEqual(profiles[ids[0]], report.profile)
+    assert.equal(profiles[ids[1]].preferred, 'unknown')
+    const ui = await api('model-logs?source=probe&role=controller', undefined, 200)
+    assert.deepEqual(ui.items.map(row => row.error_code), ['image_rejected', '', 'invalid_decision'])
+    console.log('Passed', process.platform, mode, 'UI compatibility: JSON fallback, synthetic image rejection and logs')
   })
   assert.equal(proxied, 0, 'The model transport used the proxy')
   const expected = item => ({ model: item.model, host: new URL(item.url).host,
@@ -166,6 +191,7 @@ try {
   assert.deepEqual(calls, [
     ...models.map(item => ({ ...expected(item), phase: 'connect' })),
     ...models.flatMap(item => ['probe', 'receipt'].map(phase => ({ ...expected(item), phase }))),
+    ...['ui-json', 'ui-plain', 'ui-image'].map(phase => ({ ...expected(models[0]), phase })),
   ])
   console.log('Passed', process.platform, mode, 'local models: keyless IPv4, localhost, IPv6, direct transport, restart and tools')
 } finally {

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, errorText, type Model } from './api'
 import { isLocalModel, modelSubmission, usesHttp } from './modelEndpoint'
+import { UiCompatibility, UiSummary, type ProbeReport, type UiProfile } from './UiCompatibility'
 import { useModelLogs } from './useModelLogs'
 import { modelLabel, roleLabels, roles, type Capability, type ModelRoles, type RoleProps } from './tasks'
 
@@ -21,7 +22,7 @@ function ModelFields() {
     <p className="muted">{local
       ? '服务无需认证时请留空，nasus 不会发送 API Key。'
       : '支持 OpenAI 兼容的基础地址或完整的 /chat/completions 地址。建议使用 HTTPS。HTTP 会明文传输 API Key 和请求内容。'}
-      填写的密钥将在测试成功后存入系统凭据库。</p>
+      填写的密钥将在测试成功后存入系统凭据库。连接测试可能计费，网关明确拒绝 JSON 模式时会额外测试一次普通文本。</p>
   </>
 }
 
@@ -31,10 +32,21 @@ export function ModelSettings({ models, config, saved, roleError, reloadRoles, r
   const [adding, setAdding] = useState(false)
   const [busy, setBusy] = useState(false)
   const [testing, setTesting] = useState('')
+  const [probe, setProbe] = useState('')
+  const [profiles, setProfiles] = useState<Record<string, UiProfile>>({})
+  const [reports, setReports] = useState<Record<string, ProbeReport>>({})
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
   const active = models.find(m => m.active)
-  useEffect(() => { dialog.current?.showModal() }, [])
+  useEffect(() => {
+    dialog.current?.showModal()
+    // Read only the local capability cache. Opening settings never runs an inference.
+    let ignore = false
+    api<Record<string, UiProfile>>('models/ui-compatibility').then(data => {
+      if (!ignore) setProfiles(current => ({ ...data, ...current }))
+    }).catch(() => { /* Optional details must not block configuration. */ })
+    return () => { ignore = true }
+  }, [])
 
   async function perform(operation: () => Promise<void>) {
     if (busy) return
@@ -78,6 +90,15 @@ export function ModelSettings({ models, config, saved, roleError, reloadRoles, r
     })
   }
 
+  function checkUi(model: Model, image: boolean) {
+    setTesting('ui/' + model.id)
+    void perform(async () => {
+      const result = await api<ProbeReport>('models/' + model.id + '/ui-compatibility', { confirm: true, image })
+      setProfiles(current => ({ ...current, [model.id]: result.profile }))
+      setReports(current => ({ ...current, [model.id]: result }))
+    })
+  }
+
   function testTools(model: Model) {
     if (!config || !window.confirm('测试「' + model.name + '」的工具调用能力需要调用模型两次，可能产生费用。继续吗？')) return
     setTesting(model.id)
@@ -114,13 +135,19 @@ export function ModelSettings({ models, config, saved, roleError, reloadRoles, r
             {usesHttp(m.url) && <small className="unsupported">HTTP 明文传输</small>}
             {capability ? <small role="status" className={capability.tools ? 'good' : 'unsupported'}>
               {capability.tools ? '支持工具调用' : '工具调用未通过'} · {capability.message}</small>
-              : <small>工具调用未测试</small>}</div>
+              : <small>工具调用未测试</small>}
+            <UiSummary profile={profiles[m.id]} />
+          </div>
           <div className="modelActions">
             {m.active ? <span className="good">已启用</span> : <button disabled={busy}
               onClick={() => void save('models/' + m.id + '/activate', {})}>启用</button>}
             <button disabled={busy || !config} onClick={() => testTools(m)}>
               {testing === m.id ? '测试中…' : '测试工具调用 · 2 次'}</button>
+            <button disabled={busy} type="button" aria-expanded={probe === m.id}
+              onClick={() => setProbe(probe === m.id ? '' : m.id)}>UI 兼容性自检</button>
           </div>
+          {probe === m.id && <UiCompatibility modelId={m.id} disabled={busy} testing={testing === 'ui/' + m.id}
+            report={reports[m.id]} check={image => checkUi(m, image)} />}
         </section>
       })}
       <footer><button disabled={busy} onClick={() => { setAdding(true); setError(''); setNotice('') }}>

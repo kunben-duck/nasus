@@ -27,6 +27,9 @@ const evidence = {
   welcome: '进入欢迎页', visual_changed: '画面已变化', stable: '页面稳定', pending_id: '首问后核验标识',
   bound_id: '首问后已核实新标识', unchanged: '未确认会话变化', loading: '页面更新中', blocked: '有遮挡或验证提示',
 }
+const reviews = {
+  survey: '补查页面结构', recheck: '复查会话状态', observe: '复查可用控件', identity: '等待会话标识', title: '复查标题候选',
+}
 const outcomes = {
   adapted: '调整模型请求', selected: '已核对目标', observed: '已重新观察', changed: '页面变化，重新决策', rejected: '拒绝无效选择',
   stopped: '已停止', error: '未确认', applied: '已执行',
@@ -44,11 +47,15 @@ export function UiDecisions({ rows }: { rows?: UiDecision[] }) {
   if (!rows?.length) return null
   const prior = rows.filter(row => row.prior).length
   const visual = rows.filter(row => row.model_role === 'visual').length
+  const local = rows.filter(row => row.local_review).length
+  const corrected = rows.filter(row => row.correcting).length
   const usage = rows.flatMap(row => typeof row.tokens === 'number' && row.tokens >= 0 && Number.isSafeInteger(row.tokens)
     ? [row.tokens] : [])
   return <details className="cyEvidence">
     <summary>{visual ? 'UI 模型' : 'UI 主控模型'} · {rows.length} 次决策
       {visual > 0 && ' · 其中 ' + visual + ' 次使用独立视觉模型'}
+      {corrected > 0 && ' · 纠错 ' + corrected + ' 次'}
+      {local > 0 && ' · 本机复查 ' + local + ' 次'}
       {prior > 0 && ' · ' + prior + ' 次有项目经验可参考'}</summary>
     <p className="cyHint">每条用例每轮最多调用 {uiDecisionLimit} 次模型，可能计费。操作和断言结果请查看步骤证据。</p>
     {usage.length > 0 && <p className="cyHint">模型服务返回 {usage.length} 次用量记录，共 {usage.reduce((sum, n) => sum + n, 0)} Token。</p>}
@@ -60,7 +67,11 @@ export function UiDecisions({ rows }: { rows?: UiDecision[] }) {
       {row.model_role === 'visual' && ' · 独立视觉模型'}
       {Array.isArray(row.evidence) && row.evidence.length > 0 && <span className="cyHint"> · {row.evidence.map(flag =>
         label(evidence, flag)).join('、')}</span>}
-      {row.json_mode === false && ' · 本机严格校验 JSON'}
+      {row.json_mode === false && ' · 普通文本模式 · 本机严格校验 JSON'}
+      {row.json_mode === true && ' · JSON 模式'}
+      {row.correcting && ' · 纠错决策'}
+      {row.next_mode && (row.next_mode === 'plain' ? ' · 下次尝试普通文本模式' : ' · 下次尝试 JSON 模式')}
+      {row.local_review && <span className="cyHint"> · 本机只读复查 · {label(reviews, row.local_review)}</span>}
       {row.output_limit === 1024 && ' · 扩展输出预算 1024 Token'}
       {row.tokens !== undefined && typeof row.tokens === 'number' && Number.isSafeInteger(row.tokens) && row.tokens >= 0 &&
         <span className="cyHint"> · 本次 {row.tokens} Token</span>}

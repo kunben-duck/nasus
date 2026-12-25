@@ -113,9 +113,13 @@ async def extend_identity_check(page, scope):
     view = await _view(page, scope, "verify_identity", state, ["wait", "recheck", "stop"], "identity_pending")
     decision = await nav._request(scope, view, evidence=["waiting_id"])
     await sessions._check_page(page, scope)
-    if not decision or decision["action"] not in {"wait", "recheck"}:
-        if decision:
-            nav.trace[-1]["outcome"] = "stopped"
+    if not decision:
+        # This is the single, post-send read window. A missing model decision
+        # may delay the check, never provide an identity or trigger a send.
+        nav.local_review("identity")
+        return 3
+    if decision["action"] not in {"wait", "recheck"}:
+        nav.trace[-1]["outcome"] = "stopped"
         return 0
     nav.trace[-1]["outcome"] = "observed"
     nav.notify("首问已发出，仅延长观察以核对新会话标识，未重复发送。")
@@ -410,10 +414,19 @@ class Transition:
             await sessions._check_page(page, scope)
             row = nav.trace[-1]
             if not result or result["id"] or result["action"] not in choices:
-                if plan.record("invalid", "invalid_choice") > 1:
-                    raise runner._Unavailable("主控连续返回不可用的核验动作，未重复点击。")
-                continue
-            action = result["action"]
+                failures = plan.record("invalid", "invalid_choice")
+                if failures > 2:
+                    raise runner._Unavailable(row["diagnostic"] + "会话核验纠错已达上限，未重复点击或发送。")
+                # Spend only a remaining read-only check, never infer a reset or
+                # convert a bad reply into consent to proceed. Resample before
+                # asking for another decision and keep the real failed trace.
+                reads = ("recheck", "survey") if failures == 1 else ("survey", "recheck")
+                action = next((item for item in reads if item in choices), None)
+                if not action:
+                    continue
+                nav.local_review(action)
+            else:
+                action = result["action"]
             if action == "stop":
                 row["outcome"] = "stopped"
                 row["diagnostic"] = "模型未确认新会话，未发送问题。" if safe else reason
@@ -425,18 +438,21 @@ class Transition:
                 row["outcome"] = "changed"
                 plan.record("changed", "fresh_state_changed")
                 continue
-            row["outcome"] = "observed"
+            local = bool(row.get("local_review"))
+            if not local:
+                row["outcome"] = "observed"
+            actor = "本机" if local else "模型选择"
             if action == "survey":
                 self.survey = await cycle_ui_scene.survey(page)
                 plan.record(action, "surveyed")
-                nav.notify("模型选择补查主区域可访问性和控件结构，不重复新建。")
+                nav.notify(actor + "补查主区域可访问性和控件结构，不重复新建。")
             elif action == "visual":
                 plan.record(action, "visual_refreshed")
                 nav.notify("模型选择重新比对新建前后的画面，未重复点击。")
                 await asyncio.sleep(.35)
             elif action == "recheck":
                 plan.record(action, "state_rechecked")
-                nav.notify("模型选择复查当前会话及输入状态，未重复点击。")
+                nav.notify(actor + "复查当前会话及输入状态，未重复点击。")
                 end = monotonic() + 1.6
                 while monotonic() < end:
                     if updated != await self.sample(page, scope):

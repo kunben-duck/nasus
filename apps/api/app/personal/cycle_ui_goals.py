@@ -4,7 +4,55 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 
-def plan(view, trace, maximum):
+_SESSION = {"fresh": "新建独立会话", "existing": "准备已有会话", "continue": "沿用前置会话"}
+_TITLE = {"capture": "记录标题基线", "expect_changed": "核对标题变化", "expect_unchanged": "核对标题保持不变",
+          "expect_text": "核对标题文本", "expect_length": "核对标题长度上限"}
+
+
+def _label(step):
+    """Use a closed vocabulary. Neither the operation value nor its selector leaves the runner."""
+    from .cycle_ui import LABELS
+    if step.action == "expect_reply":
+        return "核对本轮回复包含预期内容" if step.value else "核对本轮回复非空"
+    if step.action == "expect_download":
+        return "核对文件名及下载内容非空" if step.value else "核对下载内容非空"
+    if step.selector in {"会话标题", "对话标题"} and step.action in _TITLE:
+        return _TITLE[step.action]
+    return LABELS[step.action]
+
+
+@dataclass(frozen=True)
+class BusinessGoal:
+    """A case-local projection of the approved plan, independent of individual model calls."""
+    purpose: str
+    steps: tuple[str, ...]
+    checks: tuple[int, ...]
+
+    @classmethod
+    def from_steps(cls, steps, case):
+        labels = tuple(_label(s) for s in steps)
+        checks = tuple(i for i, s in enumerate(steps, 1) if s.action.startswith("expect_"))
+        environment = case.get("environment")
+        session = environment.get("mode") if isinstance(environment, dict) else None
+        purpose = [_SESSION[session]] if isinstance(session, str) and session in _SESSION else []
+        turns = sum(s.action == "send" for s in steps)
+        if turns:
+            purpose.append(f"完成 {turns} 轮问答")
+        purpose.extend(dict.fromkeys(labels[i] for i, s in enumerate(steps) if s.action in {"upload", "download"}))
+        purpose.extend(dict.fromkeys(labels[i - 1] for i in checks))
+        return cls("、".join(purpose), labels, checks)
+
+    def progress(self, scope):
+        # The runner advances only after the preceding step and its evidence are complete.
+        # Preparing an existing session (including its seed message) is part of step 1.
+        phase = "核验结果" if scope.step in self.checks else "执行操作"
+        if scope.phase == "prepare":
+            phase = "准备前置条件"
+        return dict(purpose=self.purpose, steps=self.steps, checks=self.checks,
+                    current=scope.step, completed=scope.step - 1, phase=phase)
+
+
+def plan(view, trace, maximum, *, scope=None):
     """Rebuild the next objective from the current observation and completed actions."""
     goal = view["goal"]
     state = dict(view["state"])
@@ -50,6 +98,9 @@ def plan(view, trace, maximum):
         reason = "上次选择已失效，保留已完成操作，依据当前页面重新选择。"
     state["plan"] = dict(objective=objective, calls_left=maximum-len(trace),
                          last_outcome=trace[-1]["outcome"] if trace else "start")
+    business = getattr(scope, "business_goal", None)
+    if isinstance(business, BusinessGoal):
+        state["plan"]["business"] = business.progress(scope)
     return dict(view, state=state), reason
 
 

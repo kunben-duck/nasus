@@ -111,6 +111,7 @@ export type UiDecision = {
   vision?: 'local' | 'image' | 'screenshot'; evidence?: string[]; diagnostic?: string
   dom_nodes?: number; vision_reason?: string; model_role?: string
   error_code?: string; http_status?: number; output_limit?: number; json_mode?: boolean
+  correcting?: boolean; local_review?: string; next_mode?: 'plain' | 'json_mode'; issue?: string
 }
 export type Result = {
   ui_decisions?: UiDecision[]

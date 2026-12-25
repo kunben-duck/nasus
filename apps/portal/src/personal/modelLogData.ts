@@ -1,7 +1,7 @@
 import type { OutputEvent } from './nodeOutput'
 
 export const logSources = {
-  connect: '连接测试', probe: '工具调用测试', chat: '对话', cycle: '全程测试', ui: 'UI 执行', design: '需求设计', code: '代码解读',
+  connect: '连接测试', probe: '工具调用和 UI 自检', chat: '对话', cycle: '全程测试', ui: 'UI 执行', design: '需求设计', code: '代码解读',
 }
 export const logStates = { running: '进行中', success: '成功', error: '失败', unknown: '结果未知' }
 export type LogSettings = { detailed: boolean; retention_days: number }
@@ -20,13 +20,18 @@ export type LogDetail = LogRow & {
   request: unknown; response: unknown; frames: { ms: number; data: unknown }[]
 }
 
-const fields = ['project_id', 'task_id', 'run_id', 'activity_id', 'trace_id', 'role', 'source', 'status', 'model', 'error_code'] as const
+const fields = ['project_id', 'task_id', 'run_id', 'activity_id', 'trace_id', 'role', 'source', 'status', 'model_id', 'model', 'error_code'] as const
 export type LogFilters = Partial<Record<typeof fields[number], string>>
 export type LogTarget = LogFilters & { label?: string }
 
 // Preserve all three keys. Node labels can repeat across runs or parallel branches.
 export function nodeLogTarget({ task_id, run_id, activity_id, label }: OutputEvent): LogTarget {
   return { task_id, run_id, activity_id, label }
+}
+
+// The same served model can be registered against several independent gateways.
+export function uiProbeLogTarget(modelId: string): LogTarget {
+  return { source: 'probe', role: 'controller', model_id: modelId }
 }
 
 // Never put node text, workspace names, payloads or display labels into the URL.

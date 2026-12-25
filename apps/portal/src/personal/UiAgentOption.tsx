@@ -17,10 +17,10 @@ export function UiAgentOption({ checked, vision, screenshot, onChange, model, di
       aria-describedby={hint} onChange={e => onChange(e.target.checked, false, false)} />
       允许主控模型{controllerName && '「' + controllerName + '」'}观察页面并选择下一步 UI 操作</label>
     <p id={hint} className="cyHint">{model
-      ? `测试及回归时，每条用例每轮最多调用 ${uiDecisionLimit} 次模型，可能计费。执行时会向主控模型发送脱敏的可见控件短标签、角色、页面状态、已授权的目标控件名、可选动作、近期操作与异常分类、经验摘要，以及控件分组、相对位置、可访问性角色数量和标题候选位置。默认不发送图像。不会发送原始网页、完整截图、网址、输入值、对话内容或预期正文。`
+      ? `测试及回归时，每条用例每轮最多调用 ${uiDecisionLimit} 次模型，可能计费。执行时会向主控模型发送脱敏的可见控件短标签、角色、页面状态、已授权的目标控件名、脱敏的用例步骤和验收目标摘要、可选动作、近期操作与异常分类、经验摘要，以及控件分组、相对位置、可访问性角色数量和标题候选位置。默认不发送图像。不会发送原始网页、完整截图、网址、输入值、对话内容或预期正文。`
       : '请先在模型设置中配置主控模型。'}</p>
     {checked && model && <>
-      <p className="cyHint">每次决策默认最多输出 256 Token。明确截断且能安全重试时，本用例可扩至 1024 Token。模型兼容性调整计入调用上限，可能产生额外费用。</p>
+      <p className="cyHint">每次决策默认最多输出 256 Token。明确截断且能安全重试时，本用例可扩至 1024 Token。决策无效时会重新观察并按需切换 JSON 或普通文本模式。纠错调用计入上限，可能产生额外费用。本机只读复查不会重复提交。</p>
       <p id={imageHint} className="cyHint">默认在本机比对操作前后的截图，仅发送画面变化摘要。以下两项可任选一项，也可都不选。
         接收图像的模型需支持图片输入，图片可能产生额外费用，调用次数上限不变。</p>
       <label className="csCheck"><input type="checkbox" checked={vision} disabled={disabled}

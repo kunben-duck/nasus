@@ -23,17 +23,43 @@ class Capabilities:
     """Short-lived observations from authorized calls. They grant no permissions."""
 
     def __init__(self):
-        self._observations = dict.fromkeys(("image", "json_mode"), ("unknown", 0))
+        self._revisions = {"image": 0, "json_mode": 0}
+        self._observations = dict.fromkeys(("image", "json_mode", "plain", "preferred"), ("unknown", 0))
 
     def record(self, feature, outcome):
         with _LOCK:
-            self._observations[feature] = (outcome, monotonic() + _CACHE_SECONDS)
+            now = monotonic()
+            current, until = self._observations[feature]
+            if outcome == "unstable" and current == "rejected" and until > now:
+                return
+            if outcome == "rejected" and feature in self._revisions:
+                self._revisions[feature] += 1
+            self._observations[feature] = (outcome, now + _CACHE_SECONDS)
+            if outcome in {"rejected", "unstable"} and self._observations["preferred"][0] == feature:
+                self._observations["preferred"] = ("unknown", 0)
 
-    def snapshot(self):
+    def revision(self):
+        with _LOCK:
+            return self._revisions.copy()
+
+    def success(self, plain, image, revision):
+        mode = "plain" if plain else "json_mode"
+        with _LOCK:
+            expiry = monotonic() + _CACHE_SECONDS
+            # An older, slower call (including a timed-out worker thread)
+            # cannot override a newer explicit rejection on a parallel node.
+            if plain or self._revisions["json_mode"] == revision["json_mode"]:
+                self._observations[mode] = ("accepted", expiry)
+                self._observations["preferred"] = (mode, expiry)
+            if image and self._revisions["image"] == revision["image"]:
+                self._observations["image"] = ("accepted", expiry)
+
+    def snapshot(self, *, full=False):
         with _LOCK:
             now = monotonic()
             return {name: value if until > now else "unknown"
-                    for name, (value, until) in self._observations.items()}
+                    for name, (value, until) in self._observations.items()
+                    if full or name in {"image", "json_mode"}}
 
 
 def capabilities(ws, reference):

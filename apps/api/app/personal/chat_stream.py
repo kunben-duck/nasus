@@ -15,6 +15,10 @@ class GatewayError(ValueError):
     """An explicit failure event. The exception never carries its payload."""
 
 
+class PreflightRejected(GatewayError):
+    """The sole data event was a recognized pre-inference rejection."""
+
+
 class IncompleteStream(ValueError):
     """The HTTP body ended without any completion marker."""
 
@@ -31,12 +35,16 @@ def _lines(chunks: Iterable[bytes]) -> Iterator[str]:
     yield from (pending + decoder.decode(b"", final=True)).split("\n")
 
 
-def _events(chunks: Iterable[bytes], on_frame: Callable[[dict | str], None] | None = None) -> Iterator[str]:
+def _events(chunks: Iterable[bytes], on_frame: Callable[[dict | str], None] | None = None,
+            *, read_first_error: bool = False) -> Iterator[tuple[str, bool]]:
     data = []
+    error = False
     for line in _lines(chunks):
         if not line:
-            if data:
-                yield "\n".join(data)
+            if data or error:
+                yield "\n".join(data), error
+                read_first_error = False
+                error = False
                 data.clear()
             continue
         field, _, value = line.partition(":")
@@ -45,10 +53,12 @@ def _events(chunks: Iterable[bytes], on_frame: Callable[[dict | str], None] | No
         elif field == "event" and value.strip() == "error":
             if on_frame is not None:
                 on_frame("event: error")
-            raise GatewayError
+            if not read_first_error:
+                raise GatewayError
+            error = True
         # Heartbeats, event IDs and retry intervals are not model output.
-    if data:
-        yield "\n".join(data)
+    if data or error:
+        yield "\n".join(data), error
 
 
 def _tool_delta(calls: dict, part: dict) -> None:
@@ -65,18 +75,22 @@ def _tool_delta(calls: dict, part: dict) -> None:
 
 
 def collect(chunks: Iterable[bytes], *, on_delta: Callable[[str], None] | None = None,
-            on_frame: Callable[[dict | str], None] | None = None) -> dict:
+            on_frame: Callable[[dict | str], None] | None = None,
+            preflight_rejection: Callable[[str], bool] | None = None) -> dict:
     """Consume choice zero only. Never pass a partial tool call to the agent."""
     result = {}
     content = []
     calls = {}
     unsupported = set()
     finish = None
-    for data in _events(chunks, on_frame):
-        if data.strip() == "[DONE]":
+    rejected = False
+    for data, error in _events(chunks, on_frame, read_first_error=preflight_rejection is not None):
+        if not error and data.strip() == "[DONE]":
             if on_frame is not None:
                 on_frame("[DONE]")
             break
+        if rejected or (error and not data.strip()):
+            raise GatewayError
         if not data.strip():
             continue
         try:
@@ -91,7 +105,14 @@ def collect(chunks: Iterable[bytes], *, on_delta: Callable[[str], None] | None =
             on_frame(frame if isinstance(frame, dict) else "[SSE 数据帧格式异常]")
         if not isinstance(frame, dict):
             raise ValueError
-        if frame.get("error") is not None:
+        # Only a single explicit rejection before *any* frame may allow an
+        # adaptation. Mixed, broken or interrupted streams remain ambiguous.
+        if preflight_rejection is not None:
+            rejected = preflight_rejection(data)
+            preflight_rejection = None
+            if rejected:
+                continue
+        if error or frame.get("error") is not None:
             raise GatewayError
         if frame.get("model"):
             result["model"] = frame["model"]
@@ -131,8 +152,10 @@ def collect(chunks: Iterable[bytes], *, on_delta: Callable[[str], None] | None =
                 _tool_delta(calls, part)
     else:
         # Some compatible gateways close cleanly after finish_reason without [DONE].
-        if not finish:
+        if not finish and not rejected:
             raise IncompleteStream
+    if rejected:
+        raise PreflightRejected
     # Preserve usage even when a model spent the entire output limit on reasoning.
     if not content and not calls and finish is None:
         raise ValueError

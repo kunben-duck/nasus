@@ -123,6 +123,12 @@
 .casePreview ol,.changeWarning ol { margin:8px 0 0; padding-left:20px }
 .casePreview li + li { margin-top:8px }
 .modelSettings { width:min(540px,94vw); max-height:90dvh; overflow:auto; overflow-wrap:anywhere }
+.modelSettings .modelRow { display:grid; grid-template-columns:minmax(0,1fr) auto }
+.uiProbe { grid-column:1 / -1; padding:12px; border-radius:12px; background:var(--panel); font-size:13px }
+.uiProbe label,.uiProbeActions { display:flex; align-items:center; gap:7px; margin:9px 0 }
+.uiProbeActions { flex-wrap:wrap }
+.uiProbeActions button { padding:6px 10px }
+.uiProbe input { width:16px; height:16px; flex:none; margin:0; accent-color:var(--blue) }
 .modelActions { display:grid; justify-items:end; gap:6px; flex:none; font-size:13px }
 .modelActions button { white-space:nowrap; padding:6px 10px }
 .roleSettings { margin-top:20px; border-top:1px solid var(--line); padding-top:18px }
@@ -149,6 +155,6 @@
   .taskComposer footer .provider { width:100%; justify-content:flex-start }
   .taskComposer .primary { margin-left:auto }
   .modelSettings { padding:16px }
-  .modelSettings .modelRow { flex-direction:column; align-items:stretch }
-  .modelActions { display:flex; align-items:center; justify-content:space-between }
+  .modelSettings .modelRow { grid-template-columns:minmax(0,1fr); align-items:stretch }
+  .modelActions { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between }
 }

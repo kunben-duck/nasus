@@ -202,6 +202,8 @@ async def read(page, scope, name):
     probe.elapsed += monotonic() - start
     trace = nav.trace[-1]
     if not decision:
+        if probe.calls < 3:
+            nav.local_review("title")
         probe.feedback = "invalid_choice"
         return None
     action = decision["action"]

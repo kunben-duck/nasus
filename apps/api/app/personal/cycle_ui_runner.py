@@ -449,6 +449,11 @@ async def _run_steps(page, scope, origin, steps, progress, frame, *, case=None):
     from . import cycle_business, cycle_dynamic
     scope.dynamic = cycle_dynamic.State() if cycle_business.dynamic(steps) else None
     scope.navigator = (case or {}).get("_navigator")
+    if scope.navigator:
+        from .cycle_ui_goals import BusinessGoal
+        scope.business_goal = BusinessGoal.from_steps(steps, case)
+        scope.navigator.notify(f"业务目标 · {scope.business_goal.purpose} · "
+                               f"{len(steps)} 步，{len(scope.business_goal.checks)} 项核验。")
     if scope.dynamic and case and case.get("_ui_experience") is not None:
         scope.dynamic.experience = case["_ui_experience"]
         scope.dynamic.notify = case.get("_ui_event")

@@ -9,6 +9,7 @@ from fastapi.responses import StreamingResponse
 
 from . import agent_store as store, case_search, node_store, project_library
 from .agent_service import AgentService
+from .model_ui_probe import Probe, UICompatibility
 from .agent_artifacts import Decision
 from .storage import Conflict, encode, one
 
@@ -52,6 +53,7 @@ async def _stream_output(ws, request, identifier, after, page, watch=False, *, l
 def router(service: AgentService):
     api = APIRouter(prefix="/local/v1")
     ws = service.ws
+    compatibility = UICompatibility(ws)
 
     @api.get("/model-roles")
     def roles():
@@ -66,6 +68,14 @@ def router(service: AgentService):
     @api.post("/models/{identifier}/capabilities")
     def capabilities(identifier: str):
         return service.probe(identifier)
+
+    @api.get("/models/ui-compatibility")
+    def ui_profiles():
+        return compatibility.profiles()
+
+    @api.post("/models/{identifier}/ui-compatibility")
+    def check_ui(identifier: str, command: Probe):
+        return compatibility.check(identifier, command)
 
     @api.get("/projects/{project}/tasks")
     def tasks(project: str):
