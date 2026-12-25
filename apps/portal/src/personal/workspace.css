@@ -12,6 +12,9 @@
 .workspacePicker button,.workspaceSettings { padding:7px; color:var(--muted) }
 .workspaceSkills { flex:none; gap:5px; font-size:13px; color:var(--ink); padding:7px 9px; border:1px solid var(--line) }
 .workspaceSkills i { color:var(--blue); font-size:17px }
+.workspaceLogs { flex:none; padding:7px; color:var(--muted); gap:5px }
+.workspaceLogs span { color:var(--ink) }
+@media(max-width:480px) { .workspaceLogs span { display:none } }
 .workTabs { margin-left:14px; gap:4px; overflow-x:auto }
 .workTabs button,.codeTabs button { width:auto; justify-content:center; text-align:center; white-space:nowrap; color:var(--muted) }
 .workTabs button[aria-current=page],.codeTabs button[aria-pressed=true] { background:var(--selected); color:var(--blue); font-weight:550 }
@@ -34,14 +37,13 @@
 @media(max-width:1080px) {
   :root { --workspace-bar:104px }
   .layout .workspaceTop { flex-wrap:wrap }
-  .workspacePicker select { max-width:44vw }
+  .workspacePicker { flex:1 }
+  .workspacePicker select { min-width:0; max-width:44vw }
   .workTabs { order:1; width:100%; gap:2px }
   .workTabs button { flex:1 0 auto; padding:8px 4px; font-size:13px }
 }
 @media(max-width:800px) {
   .layout aside { z-index:3 }
-  .workspacePicker { flex:1 }
-  .workspacePicker select { min-width:0 }
 }
 @media(max-width:420px) {
   .workspaceSkills i { display:none }

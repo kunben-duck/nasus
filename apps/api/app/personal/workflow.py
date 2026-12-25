@@ -4,12 +4,13 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from contextlib import suppress
 from threading import Event, Thread
 from typing import Literal
 
 from pydantic import Field
 
-from . import provider
+from . import model_logs, provider
 from .case_quality import check_batch, group_readback
 from .design import Contract, Design, PROMPT_VERSION, Requirement, Review
 from .planning import (BATCH_SIZE, PROMPTS, Outline, receive_batch, receive_outline,
@@ -219,9 +220,10 @@ class Workflow:
             self.wake.wait()
 
     def process_next(self):
+        problem = None
         with self.workspace.transaction(write=True) as db:
-            job = db.execute("""SELECT * FROM jobs WHERE state IN ('queued','received')
-                                ORDER BY rowid LIMIT 1""").fetchone()
+            job = db.execute("""SELECT j.*, d.project_id FROM jobs j JOIN designs d ON d.id=j.design_id
+                                WHERE j.state IN ('queued','received') ORDER BY j.rowid LIMIT 1""").fetchone()
             if not job:
                 return False
             model = one(db, "SELECT name,url,model FROM models WHERE id=?", job["model_id"])
@@ -235,10 +237,22 @@ class Workflow:
                     apply_reply(db, job)
                 except (ValueError, Conflict):
                     db.execute("ROLLBACK TO reply")
-                    self._fail(db, job, "模型回复结构或条件覆盖不完整，已保留原回复。请检查需求后再试。")
+                    problem = "模型回复结构或条件覆盖不完整，已保留原回复。请检查需求后再试。"
+                    self._fail(db, job, problem)
                 db.execute("RELEASE reply")
-                return True
-            transition(db, job["design_id"], "unlocking")
+            else:
+                transition(db, job["design_id"], "unlocking")
+
+        if job["state"] == "received":
+            # A queued reply may be validated after a restart. Address the
+            # original job only, after releasing the workspace transaction.
+            if problem:
+                with suppress(Exception):
+                    logs = self.workspace.model_logs
+                    rows = logs.list(source="design", task_id=job["design_id"], activity_id=job["id"], limit=1)["items"]
+                    if rows and rows[0]["status"] == "success":
+                        logs.annotate(rows[0]["id"], dict(status="error", error_code="validation", error=problem))
+            return True
 
         try:
             config = provider.ModelConfig(**dict(model))
@@ -250,7 +264,11 @@ class Workflow:
                 db.execute("UPDATE jobs SET state='sending' WHERE id=?", (job["id"],))
                 transition(db, job["design_id"], "sending")
             prompt, limit = PROMPTS[job["phase"]]
-            reply = provider.request(config, key, prompt, json.loads(job["input"]), limit)
+            labels = {"review": "需求评审", "outline": "规划测试点", "generate": "生成用例", "batch": "分批生成用例"}
+            with model_logs.bind(self.workspace, source="design", model_id=job["model_id"],
+                                 project_id=job["project_id"], task_id=job["design_id"], activity_id=job["id"],
+                                 role="analyst" if job["phase"] == "review" else "generator", label=labels[job["phase"]]):
+                reply = provider.request(config, key, prompt, json.loads(job["input"]), limit)
         except Exception as exc:
             error = exc if isinstance(exc, provider.ModelError) else provider.ModelError(
                 "请求结果未知，未自动重发。", unknown=True)

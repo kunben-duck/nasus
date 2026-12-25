@@ -5,7 +5,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
 
-from . import node_output, provider
+from . import model_logs, node_output, provider
 from .storage import encode, new_id
 
 _ROLES = (
@@ -78,10 +78,14 @@ def review(ws, cycle: dict, run: dict, emit: Callable) -> list[str]:
         body = {"messages": [{"role": "system", "content": _RULES + instruction},
                              {"role": "user", "content": summary}], "max_tokens": 768}
         try:
-            with recorder.bind(), node_output.message() as output:
+            with (recorder.bind(), node_output.message() as output,
+                  model_logs.bind(ws, source="cycle", project_id=cycle.get("project_id", ""),
+                                  task_id=cycle.get("id", ""), turn_id=run["id"], run_id=run["id"],
+                                  activity_id=identifier, model_id=reference, role="analyst", label=label)):
                 reply = agent_model._complete(model, key, body, role="analyst")
                 text = recorder.safe(reply.text).strip()
                 if reply.tool_calls or not text:
+                    model_logs.failure("review", "未取得有效的只读复核建议。")
                     return failed("未取得有效的只读复核建议，未自动重发。")
                 output.complete(text)
         except provider.ModelError as error:

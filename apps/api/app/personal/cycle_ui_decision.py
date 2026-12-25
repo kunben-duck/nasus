@@ -7,7 +7,7 @@ from functools import partial
 import json
 import re
 
-from . import cycle_ui_gateway as gateway, model_field_policy, provider
+from . import cycle_ui_gateway as gateway, model_field_policy, model_logs, provider
 from .cycle_ui_gateway import Diagnostic, FormatRejected, ImageRejected, Truncated, capabilities
 from .storage import encode
 
@@ -202,6 +202,15 @@ def _choice(text, allowed):
 def decide(ws, reference: str, observation: dict, *, usage=None, diagram=None, screenshot=None,
            expanded=False, plain=False) -> dict:
     """Ask only the controller bound to the run. The caller must revalidate the live target."""
+    with model_logs.bind(ws, source="ui", model_id=reference):
+        try:
+            return _decide(ws, reference, observation, usage, diagram, screenshot, expanded, plain)
+        except InvalidDecision:
+            model_logs.failure("invalid_decision", "模型未选择本次允许的 UI 操作或控件。")
+            raise
+
+
+def _decide(ws, reference, observation, usage, diagram, screenshot, expanded, plain):
     from . import agent_model, agent_service
 
     try:

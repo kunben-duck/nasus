@@ -9,7 +9,7 @@ import time
 
 from watchfiles import watch
 
-from . import code_index as idx, code_tree, impact, provider
+from . import code_index as idx, code_tree, impact, model_logs, provider
 from .storage import Conflict, encode, new_id, one, project_id
 
 
@@ -281,13 +281,16 @@ class CodeService:
                 if self.stop.is_set():
                     return
                 db.execute("UPDATE code_advice SET state='sending' WHERE id=?", (job["id"],))
-            reply = provider.request(provider.ModelConfig(**dict(model)), key, impact.PROMPT, payload, 1400)
-            try:
-                advice = impact.Advice.model_validate_json(reply.content)
-                if re.search(r"(?i)\bTC[-_]\w+", reply.content):
-                    raise ValueError()
-            except ValueError:
-                raise Conflict("模型未按要求返回解读，请检查后重试。") from None
+            with model_logs.bind(self.ws, source="code", model_id=job["model_id"], project_id=binding["project_id"],
+                                 task_id=job["report_id"], activity_id=job["id"], role="analyst", label="代码变更解读"):
+                reply = provider.request(provider.ModelConfig(**dict(model)), key, impact.PROMPT, payload, 1400)
+                try:
+                    advice = impact.Advice.model_validate_json(reply.content)
+                    if re.search(r"(?i)\bTC[-_]\w+", reply.content):
+                        raise ValueError()
+                except ValueError:
+                    model_logs.failure("advice", "模型未按要求返回解读。")
+                    raise Conflict("模型未按要求返回解读，请检查后重试。") from None
             with self.ws.transaction(write=True) as db:
                 db.execute("""UPDATE code_advice SET state='done',reply=?,usage=?,served=?,elapsed=? WHERE id=?""",
                            (advice.model_dump_json(), encode(reply.usage), reply.model,

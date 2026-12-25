@@ -224,6 +224,9 @@ class Workspace:
         finally:
             db.close()
 
+        from .model_log_store import Store
+        self.model_logs = Store(home)
+
     def connect(self):
         db = sqlite3.connect(self.path, timeout=8, isolation_level=None)
         db.row_factory = sqlite3.Row
@@ -241,11 +244,13 @@ class Workspace:
             db.close()
 
     def add_model(self, config: provider.Connection) -> str:
+        from . import model_logs
         key = config.api_key.get_secret_value().strip()
         if not key and not config.is_local:
             raise Conflict("请输入 API Key。")
-        provider.test_connection(config, key)
         identifier = new_id()
+        with model_logs.bind(self, source="connect", model_id=identifier, role="tester", label="测试模型连接"):
+            provider.test_connection(config, key)
         if key:
             provider.save_key(identifier, key)
         with self.transaction(write=True) as db:

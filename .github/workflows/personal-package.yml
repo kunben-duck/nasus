@@ -27,9 +27,13 @@ on:
       - apps/api/app/personal/model_field*.py
       - apps/api/app/personal/model_diagnostics.py
       - apps/api/app/personal/provider.py
+      - apps/api/app/personal/chat_stream.py
+      - apps/api/app/personal/model_log*.py
+      - apps/api/personal_tests/test_model_log*.py
       - apps/api/personal_tests/test_local_model*.py
       - apps/api/personal_tests/test_model_endpoints.py
       - tests/unit/personal-local-model.cjs
+      - tests/unit/personal-model-logs.cjs
       - apps/api/personal_tests/test_delegate*.py
       - apps/api/personal_tests/test_p16*.py
       - apps/api/personal_tests/test_p17*.py
@@ -101,11 +105,13 @@ jobs:
           PYTHONUTF8: "1"
           NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}
         run: |
+          python -m unittest discover -v -s apps/api/personal_tests -p 'test_model_log*.py'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest -v apps.api.personal_tests.test_local_model_transport `
             apps.api.personal_tests.test_local_model_workspace apps.api.personal_tests.test_model_endpoints `
             apps.api.personal_tests.test_personal.ModelApiTests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --test tests/unit/personal-local-model.cjs
+          node --test tests/unit/personal-local-model.cjs tests/unit/personal-model-logs.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/verify-personal-local-model.mjs --source
       - name: Test Windows startup, design inference, browser self-check, login, clarification, automatic regression and signoff

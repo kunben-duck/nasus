@@ -29,6 +29,15 @@ function chat(request, response) {
     const phase = tools ? 'probe' : result.role === 'tool' ? 'receipt' : 'connect'
     calls.push({ model, phase, host: request.headers.host, method: request.method, path: request.url,
       hasKey: 'authorization' in request.headers })
+    if (model === 'local-host' && phase === 'connect') {
+      response.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Request-ID': 'local-stream' })
+      for (const delta of [{ role: 'assistant', reasoning_content: 'private-thought' }, { content: '{"ok":' }, { content: 'true}' }]) {
+        response.write('data: ' + JSON.stringify({ choices: [{ index: 0, delta }] }) + '\n\n')
+      }
+      const end = { model, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { total_tokens: 12 } }
+      response.end('data: ' + JSON.stringify(end) + '\n\ndata: [DONE]\n\n')
+      return
+    }
     const message = { role: 'assistant', content: phase === 'receipt' ? result.content : '{"ok":true}' }
     if (phase === 'probe') {
       message.content = ''
@@ -110,13 +119,32 @@ try {
     const options = { name: '本地测试', allow_http: true }
     await api('models', { ...options, ...models[0] }, 422)
     assert.equal(calls.length, 0, 'A local connection requires confirmation before contacting the model')
+    assert.deepEqual((await api('model-logs', undefined, 200)).items, [])
     for (const item of models) {
+      if (item.model === 'local-host') {
+        await api('model-logs/settings', { detailed: true, retention_days: 3 }, 200)
+      }
       const { id } = await api('models', { ...options, ...item, allow_local: true }, 201)
       assert.ok(id)
       ids.push(id)
     }
   })
   await launch(home, proxy, async api => {
+    const log = await api('model-logs?source=connect', undefined, 200)
+    assert.deepEqual(log.settings, { detailed: true, retention_days: 3 })
+    assert.equal(log.items.length, 3)
+    assert.ok(log.items.every(item => item.status === 'success' && !('request' in item)))
+    const summary = await api('model-logs/' + log.items[2].id, undefined, 200)
+    assert.equal(summary.detailed, false)
+    assert.equal(summary.request, null)
+    const detail = await api('model-logs/' + log.items[1].id, undefined, 200)
+    assert.equal(detail.request_id, 'local-stream')
+    assert.equal(detail.request.model, 'local-host')
+    assert.equal(detail.response.choices[0].message.content, '{"ok":true}')
+    assert.equal(detail.usage.total_tokens, 12)
+    assert.equal(detail.frames.length, 5)
+    assert.ok(detail.first_token_ms != null && detail.elapsed_ms >= detail.first_token_ms)
+    assert.ok(!JSON.stringify(detail).includes('private-thought'))
     const saved = (await api('workspace', undefined, 200)).models
     assert.deepEqual(saved.map(m => m.id), ids)
     assert.deepEqual(saved.map(m => m.url), models.map(m => m.url))
@@ -124,6 +152,13 @@ try {
       const result = await api('models/' + id + '/capabilities', {}, 200)
       assert.equal(result.tools, true, result.message)
     }
+    const probes = await api('model-logs?source=probe&status=success', undefined, 200)
+    assert.equal(probes.items.length, 6)
+    assert.equal(new Set(probes.items.map(item => item.trace_id)).size, 3)
+    assert.equal((await api('model-logs/clear', { confirm: true }, 200)).deleted, 9)
+    assert.deepEqual((await api('model-logs', undefined, 200)).items, [])
+    assert.equal((await api('workspace', undefined, 200)).models.length, 3)
+    console.log('Passed', process.platform, mode, 'model logs: summary, SSE, redaction, restart, trace and cleanup')
   })
   assert.equal(proxied, 0, 'The model transport used the proxy')
   const expected = item => ({ model: item.model, host: new URL(item.url).host,

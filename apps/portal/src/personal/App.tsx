@@ -14,10 +14,13 @@ import { batchLimit, batchSetupRoute, type RequirementRef } from './batchPlan'
 import { MAX_RESOURCES, resourceKey, type Resource } from './resources'
 import { ProjectDialog } from './ProjectDialog'
 import { SkillManager } from './useProjectSkills'
+import { ModelLogContext } from './useModelLogs'
+import type { LogTarget } from './modelLogData'
 import './tasks.css'
 import './workspace.css'
 
 const ModelSettings = lazy(() => import('./ModelSettings').then(m => ({ default: m.ModelSettings })))
+const ModelLogs = lazy(() => import('./ModelLogs').then(m => ({ default: m.ModelLogs })))
 const ProjectSkills = lazy(() => import('./ProjectSkills').then(m => ({ default: m.ProjectSkills })))
 const Cycles = lazy(() => import('./TestCycles').then(m => ({ default: m.Cycles })))
 const CodePanel = lazy(() => import('./CodePanel').then(m => ({ default: m.CodePanel })))
@@ -75,6 +78,7 @@ export function App() {
   const [project, setProject] = useState('我的项目')
   const [prompt, setPrompt] = useState('')
   const [settings, setSettings] = useState(false)
+  const [logs, openLogs] = useState<LogTarget>()
   const [skills, setSkills] = useState(false)
   const [skillRevision, updateSkills] = useState(0)
   const [busy, setBusy] = useState(false)
@@ -333,6 +337,7 @@ export function App() {
 
   const configProps = { models: space.models, config: roleConfig, roleError, reloadRoles: () => setRoleRequest(n => n + 1) }
   return <SkillManager value={{ revision: skillRevision, open: () => setSkills(true) }}>
+    <ModelLogContext value={openLogs}>
     <div className={'layout' + (collapsed ? ' compact' : '')}>
     {!collapsed && <aside>
       <div className="brand"><img src="/nasus.png" alt="" />nasus</div>
@@ -382,6 +387,8 @@ export function App() {
         <span className="local">个人版</span>
         <button type="button" className="workspaceSkills" aria-haspopup="dialog" disabled={opening || busy}
           onClick={() => setSkills(true)}><i aria-hidden="true">extension</i>项目技能</button>
+        <button type="button" className="workspaceLogs" aria-haspopup="dialog" title="模型调用日志" aria-label="模型调用日志"
+          onClick={() => openLogs({})}><i aria-hidden="true">history</i><span>模型日志</span></button>
         <button className="workspaceSettings" aria-label="模型设置" title="模型设置" onClick={() => setSettings(true)}>
           <i aria-hidden="true">settings</i></button>
       </header>
@@ -478,6 +485,7 @@ export function App() {
         {last && <details>
           <summary>模型任务记录 · {design.jobs.length} 条 · 已记录 {
             design.jobs.reduce((sum, job) => sum + (job.usage.total_tokens ?? 0), 0)} tokens</summary>
+          <button type="button" onClick={() => openLogs({ task_id: design.id, label: '需求设计' })}>查看模型日志</button>
           {design.jobs.map(job => <p key={job.id} title={job.id}>{stage[job.phase]}
             {!!job.point_numbers.length && '（测试点 ' + job.point_numbers.join('、') + '）'} · {
               job.served_model || job.model} · {jobLabels[job.state] ?? statusLabels[job.state as Status] ?? job.state}
@@ -527,5 +535,9 @@ export function App() {
         void reload()
       }} /></Suspense>}
     </div>
+    {logs && <Suspense fallback={null}>
+      <ModelLogs target={logs} space={space} close={() => openLogs(undefined)} />
+    </Suspense>}
+    </ModelLogContext>
   </SkillManager>
 }

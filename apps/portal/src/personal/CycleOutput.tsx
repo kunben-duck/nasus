@@ -6,6 +6,7 @@ import type { BrowserTarget } from './browserTracks'
 import { followOutput, type OutputEvent } from './nodeOutput'
 import { latestActivities } from './delegation'
 import { PlanningBatches } from './PlanningBatches'
+import { useModelLogs } from './useModelLogs'
 
 const NodeMonitor = lazy(() => import('./NodeMonitor').then(module => ({ default: module.NodeMonitor })))
 
@@ -72,6 +73,7 @@ function CycleWatch({ cycle, mode, target, onClose }: Props & { mode?: Mode; onC
 }
 
 export function CycleOutput({ cycle, target }: { cycle: Cycle; target?: OutputTarget }) {
+  const openLogs = useModelLogs()
   const [opened, open] = useState<Mode>()
   const [dismissed, dismiss] = useState<OutputTarget>()
   const latest = cycle.runs.at(-1)
@@ -88,6 +90,7 @@ export function CycleOutput({ cycle, target }: { cycle: Cycle; target?: OutputTa
       <span>{latest ? runLabels[latest.kind] + ' · ' + latest.build + ' · 共 ' + cycle.runs.length + ' 次运行'
         : '等待首个运行节点'}</span>
       {browser && <button type="button" aria-haspopup="dialog" onClick={() => open('browser')}>查看浏览器</button>}
+      <button type="button" aria-haspopup="dialog" onClick={() => openLogs({ task_id: cycle.id, label: '本周期' })}>模型日志</button>
       <button type="button" aria-haspopup="dialog" onClick={() => open('output')}>
         {active ? '查看实时输出' : '查看节点回放'}
       </button>

@@ -138,7 +138,8 @@ class _ToolPolicy(AgentMiddleware):
         requires = node_output.call_dependencies(replies)
         join = (node_output.activity("reviewer", "汇总并行结果" if len(requires) > 1 else "核对工具结果",
                                      requires=requires) if requires else nullcontext())
-        with join as merged, node_output.message() as output:
+        with (join as merged, node_output.message() as output,
+              node_output.model_call("controller" if self.controller else "analyst")):
             response = self._checked_model_call(request, handler)
             if output:
                 message = response if isinstance(response, AIMessage) else response.result[-1]

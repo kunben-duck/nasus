@@ -1,6 +1,7 @@
 """Loopback-only web app. A fresh browser session is issued on every launch."""
 from __future__ import annotations
 
+import asyncio
 import os
 import secrets
 from contextlib import asynccontextmanager
@@ -14,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 from starlette.concurrency import run_in_threadpool
 
-from . import browser_environment, browser_preview
+from . import browser_environment, browser_preview, model_log_api
 from .design import Case, Contract
 from .documents import MAX_BYTES, preview
 from .exports import MIME, export
@@ -73,6 +74,7 @@ def create_app(workspace: Workspace, web: Path, origin: str):
 
     @asynccontextmanager
     async def lifespan(app):
+        cleanup = asyncio.create_task(model_log_api.expire(workspace.model_logs))
         flow.start()
         code.start()
         if agent_enabled:
@@ -82,6 +84,8 @@ def create_app(workspace: Workspace, web: Path, origin: str):
             async with browser_preview.lifecycle(workspace):
                 yield
         finally:
+            cleanup.cancel()
+            await asyncio.gather(cleanup, return_exceptions=True)
             if agent_enabled:
                 cycles.close()
                 agents.close()
@@ -98,6 +102,7 @@ def create_app(workspace: Workspace, web: Path, origin: str):
     app.include_router(cycle_frames.router(workspace))
     app.include_router(browser_preview.router(workspace))
     app.include_router(browser_environment.router(workspace))
+    app.include_router(model_log_api.router(workspace.model_logs))
 
     @app.middleware("http")
     async def guard(request: Request, call_next):

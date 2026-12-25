@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { useModelLogs } from './useModelLogs'
 import { api, errorText } from './api'
 import { modes, states, type Hunk, type Report } from './code'
 
@@ -19,6 +20,7 @@ const rank: Record<string, string> = { direct: '直接关联', dependency: '依�
 export function ImpactReport({ report: r, refresh, draft }: {
   report: Report; refresh: () => Promise<void>; draft: (text: string) => void
 }) {
+  const openLogs = useModelLogs()
   const [selected, setSelected] = useState(r.chosen)
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
@@ -86,6 +88,7 @@ export function ImpactReport({ report: r, refresh, draft }: {
       </div>)}</>}
     <section className="aiNotes">
       <header><h3><i>auto_awesome</i> nasus 影响解读</h3>
+        {ai && <button type="button" onClick={() => openLogs({ task_id: r.id, label: '代码解读' })}>模型日志</button>}
         {r.active && !!r.changes.length && <button disabled={busy || !!running} onClick={() => draft("请分析这份变更报告并推荐回归范围。")}>
           {running ? states[ai.state] : '在对话中分析'}</button>}
       </header>

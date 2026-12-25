@@ -6,7 +6,8 @@ from contextlib import suppress
 from hashlib import sha256
 import re
 
-from . import cycle_environment, cycle_targets, cycle_ui_decision, cycle_ui_sight, cycle_ui_runner as runner, provider
+from . import (cycle_environment, cycle_targets, cycle_ui_decision, cycle_ui_sight, cycle_ui_runner as runner,
+               model_logs, provider)
 from .storage import encode
 
 MAX_CALLS = 32
@@ -248,10 +249,14 @@ class Navigator:
                 options["expanded"] = True
             if plain:
                 options["plain"] = True
-            async with asyncio.timeout(MODEL_SECONDS):
-                reference = self.visual_reference if separate else self.reference
-                decision = await asyncio.to_thread(cycle_ui_decision.decide, self.ws, reference, observation,
-                                                   usage=tokens.append, **options)
+            # asyncio.to_thread carries the exact browser activity even
+            # when a dedicated authenticated window runs on another loop.
+            reference = self.visual_reference if separate else self.reference
+            label = f"{who} · 第 {len(self.trace)} 次 · {_GOALS[row['goal']]}"
+            with model_logs.bind(self.ws, role="visual" if separate else "controller", label=label):
+                async with asyncio.timeout(MODEL_SECONDS):
+                    decision = await asyncio.to_thread(cycle_ui_decision.decide, self.ws, reference, observation,
+                                                       usage=tokens.append, **options)
         except cycle_ui_decision.InvalidDecision:
             row.update(action="invalid", outcome="rejected")
             return None

@@ -12,7 +12,7 @@ class OutputError(Exception):
 
 
 class GatewayError(ValueError):
-    """An explicit failure event. Never retain its payload."""
+    """An explicit failure event. The exception never carries its payload."""
 
 
 class IncompleteStream(ValueError):
@@ -31,7 +31,7 @@ def _lines(chunks: Iterable[bytes]) -> Iterator[str]:
     yield from (pending + decoder.decode(b"", final=True)).split("\n")
 
 
-def _events(chunks: Iterable[bytes]) -> Iterator[str]:
+def _events(chunks: Iterable[bytes], on_frame: Callable[[dict | str], None] | None = None) -> Iterator[str]:
     data = []
     for line in _lines(chunks):
         if not line:
@@ -43,6 +43,8 @@ def _events(chunks: Iterable[bytes]) -> Iterator[str]:
         if field == "data":
             data.append(value.removeprefix(" "))
         elif field == "event" and value.strip() == "error":
+            if on_frame is not None:
+                on_frame("event: error")
             raise GatewayError
         # Heartbeats, event IDs and retry intervals are not model output.
     if data:
@@ -62,19 +64,31 @@ def _tool_delta(calls: dict, part: dict) -> None:
             call["function"][key] += function[key]
 
 
-def collect(chunks: Iterable[bytes], *, on_delta: Callable[[str], None] | None = None) -> dict:
+def collect(chunks: Iterable[bytes], *, on_delta: Callable[[str], None] | None = None,
+            on_frame: Callable[[dict | str], None] | None = None) -> dict:
     """Consume choice zero only. Never pass a partial tool call to the agent."""
     result = {}
     content = []
     calls = {}
     unsupported = set()
     finish = None
-    for data in _events(chunks):
+    for data in _events(chunks, on_frame):
         if data.strip() == "[DONE]":
+            if on_frame is not None:
+                on_frame("[DONE]")
             break
         if not data.strip():
             continue
-        frame = json.loads(data)
+        try:
+            frame = json.loads(data)
+        except (ValueError, RecursionError):
+            if on_frame is not None:
+                on_frame("[SSE 数据帧不是有效 JSON]")
+            raise
+        # Observe one decoded data event at a time. Never parse the network
+        # stream twice, consume past [DONE], or forward metadata to on_delta.
+        if on_frame is not None:
+            on_frame(frame if isinstance(frame, dict) else "[SSE 数据帧格式异常]")
         if not isinstance(frame, dict):
             raise ValueError
         if frame.get("error") is not None:

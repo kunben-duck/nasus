@@ -8,6 +8,8 @@ import { CycleBrowser } from './CycleBrowser'
 import type { BrowserFocus, BrowserTarget } from './browserTracks'
 import { CaseArtifacts } from './CaseArtifacts'
 import { DependencyGraph } from './DependencyGraph'
+import { useModelLogs } from './useModelLogs'
+import { nodeLogTarget } from './modelLogData'
 import './node-monitor.css'
 
 const views = { output: '节点输出', graph: '依赖图', cases: '用例表', scripts: '脚本差异', browser: '浏览器' } as const
@@ -228,6 +230,7 @@ function NodeView({ events, count, replay, selected, show }: {
   events: OutputEvent[]; count: number; replay: boolean; selected?: string; show: Show
 }) {
   const nodes = useMemo(() => activitiesAt(events, count), [events, count])
+  const openLogs = useModelLogs()
   const list = [...nodes.values()]
   const [left, pin] = useState(selected ?? list[0]?.id)
   const anchor = useRef<HTMLButtonElement>(null)
@@ -304,6 +307,9 @@ function NodeView({ events, count, replay, selected, show }: {
                 </small>
               </div>
               <NodeBadge node={node} />
+              <button type="button" className="nmModelLog" aria-haspopup="dialog"
+                aria-label={'查看模型日志 · ' + node.first.label}
+                onClick={() => openLogs(nodeLogTarget(node.first))}>模型日志</button>
             </div>
             <div className="nmFilters" role="group" aria-label="记录分类">
               {tabs.map(c => <button key={c} type="button" aria-pressed={filter === c}

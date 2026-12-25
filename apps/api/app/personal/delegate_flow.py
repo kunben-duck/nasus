@@ -65,7 +65,8 @@ class Node:
                 self.output(fields["text"])
         recorder = node_output.Recorder(self.ref[0], emit)
         recorder.protect(key)
-        with recorder.bind(), model_diagnostics.bind(self.diagnostic):
+        with (recorder.bind(), model_diagnostics.bind(self.diagnostic),
+              execution.model_scope(self.service.ws, self.cycle, self.ref, ref)):
             try:
                 work = self.cycle["_work"]
                 kwargs = {"feedback": work.pop("feedback", "")}
@@ -695,7 +696,8 @@ def _compile(service, cycle, d, work, brief):
     row = work["rows"][index]
     node = Node(service, cycle, "analyst", f"执行计划核验 · {index + 1}/{len(work['rows'])}")
     try:
-        with model_diagnostics.bind(node.diagnostic):
+        with (model_diagnostics.bind(node.diagnostic),
+              execution.model_scope(service.ws, cycle, node.ref, cycle.get("_model", ""))):
             plan = checks.compile_case(service.ws, cycle, row, node.output, feedback=work.pop("feedback", ""),
                                        output_limit=work.pop("output_limit", None))
         try:

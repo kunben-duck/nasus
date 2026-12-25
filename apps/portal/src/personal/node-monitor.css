@@ -60,6 +60,7 @@ dialog.nodeMonitor {
   border-radius:10px; font-size:15px; text-align:center }
 .nmPaneTitle > div { min-width:0 }
 .nmPaneTitle h3 { font-size:16px }
+.nodeMonitor .nmModelLog { flex:none; padding:4px 6px; font-size:13px; color:var(--accent); border:1px solid var(--line) }
 .nmFilters { display:flex; gap:18px; padding:0 18px; border-bottom:1px solid var(--line); flex:none }
 .nodeMonitor .nmFilters button { padding:8px 1px; color:var(--muted); border-bottom:2px solid transparent;
   border-radius:0; background:none }

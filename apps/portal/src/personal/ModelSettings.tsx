@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, errorText, type Model } from './api'
 import { isLocalModel, modelSubmission, usesHttp } from './modelEndpoint'
+import { useModelLogs } from './useModelLogs'
 import { modelLabel, roleLabels, roles, type Capability, type ModelRoles, type RoleProps } from './tasks'
 
 type Props = RoleProps & { saved: (value: ModelRoles) => void; refresh: () => Promise<void>; close: () => void }
@@ -25,6 +26,7 @@ function ModelFields() {
 }
 
 export function ModelSettings({ models, config, saved, roleError, reloadRoles, refresh, close }: Props) {
+  const openLogs = useModelLogs()
   const dialog = useRef<HTMLDialogElement>(null)
   const [adding, setAdding] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -88,6 +90,7 @@ export function ModelSettings({ models, config, saved, roleError, reloadRoles, r
   return <dialog className="modelSettings" ref={dialog} onClose={close} aria-label="模型设置" onCancel={e => { if (busy) e.preventDefault() }}>
     <header>
       <h2>{adding ? '添加模型' : '模型设置'}</h2>
+      <button type="button" aria-haspopup="dialog" onClick={() => openLogs(adding ? { source: 'connect' } : {})}>模型日志</button>
       <button className="icon" aria-label="关闭" disabled={busy} onClick={close}><i>close</i></button>
     </header>
     {adding ? <form autoComplete="off" onSubmit={e => {

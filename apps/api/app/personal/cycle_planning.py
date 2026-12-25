@@ -5,7 +5,7 @@ import json
 
 from pydantic import Field
 
-from . import agent_generation, cycle_intent, cycle_ui, model_diagnostics, model_fields, node_output, provider
+from . import agent_generation, cycle_intent, cycle_ui, model_diagnostics, model_fields, model_logs, node_output, provider
 from .design import Contract
 from .storage import encode
 
@@ -115,7 +115,9 @@ def prepare(ws, cycle, case, notify, *, delegated=False, feedback="", output_lim
 
     notify("正在用分析模型理解已确认的操作和预期，不发送网页内容。")
     try:
-        steps = _from_model(ws, cycle["_model"], content, entry, notify, feedback, output_limit, delegated=delegated)
+        # Also diagnose standalone plans before translating failures to local messages.
+        with model_logs.bind(ws, source="cycle", model_id=cycle["_model"], role="analyst"):
+            steps = _from_model(ws, cycle["_model"], content, entry, notify, feedback, output_limit, delegated=delegated)
         return steps, "model", ""
     except agent_generation.InvalidResult:
         if delegated:

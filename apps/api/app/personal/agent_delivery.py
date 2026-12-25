@@ -468,7 +468,8 @@ class Delivery:
             history = agent_cases.history(db, self.task["project_id"], requirement + " " + inputs.get("answer", ""))
         history = project_context.prioritize_cases(inputs, history)
         if "points" not in progress:
-            with node_output.activity("generator", "规划测试点", requires=requires) as activity:
+            with (node_output.activity("generator", "规划测试点", requires=requires) as activity,
+                  node_output.model_call("generator")):
                 if not report and not any(r["kind"] in ("code", "report") for r in inputs.get("resources", ())):
                     context["structure"] = _image_matches(self.ws, self.task["project_id"], requirement, self.on_root)
                 reference = f"已选取 {len(history)} 条历史用例作为参考" if history else "本轮未选取历史用例"
@@ -496,7 +497,8 @@ class Delivery:
                     """SELECT json_extract(body,'$.content') FROM agent_items
                        WHERE task_id=? AND turn_id=? AND kind='drafts' ORDER BY rowid""", (self.tid, self.turn))]
             group = f"第 {start // BATCH_SIZE + 1}/{total_batches} 批"
-            with node_output.activity("generator", f"生成用例 · {group}", requires=requires) as generation:
+            with (node_output.activity("generator", f"生成用例 · {group}", requires=requires) as generation,
+                  node_output.model_call("generator")):
                 span = str(start + 1) if len(batch) == 1 else f"{start + 1} 至 {start + len(batch)}"
                 self.emit("generate", f"正在为第 {span} 个测试点生成用例，共 {len(points)} 个测试点")
                 results = agent_generation.generate(self.model, key, self.meter, points=batch,

@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from threading import Lock
 
 from . import (case_output, controller_actions, controller_loop, controller_plan, cycle_business, cycle_events,
                cycle_experience, cycle_frames, cycle_login, cycle_quality, cycle_schedule, cycle_store as store,
-               cycle_ui, delegate_runtime, node_output)
+               cycle_ui, delegate_runtime, model_logs, node_output)
 from .storage import Conflict, new_id
 
 
@@ -18,6 +19,16 @@ def event(db, cycle, node, role, label, kind, text="", payload=None):
                         role=role, label=safe(label), kind=kind, text=safe(text),
                         item_id=(payload or {}).get("id", ""),
                         detail=node_output.safe_json(payload) if payload else "")
+
+
+def model_scope(ws, cycle, node, model_id="", *, source="cycle"):
+    # Use the same keys as cycle_events.append, including after a retry,
+    # regression or resume. Bind inside each worker, never on the scheduler.
+    run_id = cycle["runs"][-1]["id"]
+    activity, role, label = node
+    return model_logs.bind(ws, source=source, project_id=cycle["project_id"], task_id=cycle["id"],
+                           turn_id=run_id, run_id=run_id, activity_id=activity,
+                           role=role, label=label, model_id=model_id)
 
 
 def _start(db, cycle, node, requires, text):
@@ -70,7 +81,9 @@ def _prepare(service, cycle, case, requires):
         # Resuming the same run must not retry a potentially billed request.
         steps, source, reason = [], "unresolved", case["plan_error"]
     else:
-        steps, source, reason = cycle_planning.prepare(service.ws, cycle, case, notify)
+        # A case number can have been imported. Only log the fixed stage name.
+        with model_scope(service.ws, cycle, (node[0], node[1], "用例理解"), cycle.get("_model", "")):
+            steps, source, reason = cycle_planning.prepare(service.ws, cycle, case, notify)
     with service.ws.transaction(write=True) as db:
         current = _current(db, cycle)
         saved = next(c for c in current["cases"] if c["case_id"] == case["case_id"])
@@ -190,7 +203,10 @@ def _case(service, cycle, case, requires, instances=None):
             case = {**case, "_ui_experience": experience, "_ui_event": ui_event,
                     "_decision_event": decision_event}
         try:
-            result = _invoke(cycle, skill, action, service, cycle, case, progress, frame)
+            log = (model_scope(service.ws, cycle, (node[0], node[1], "浏览器执行"), source="ui")
+                   if browser and case.get("auto_ui") and cycle.get("ui_agent") else nullcontext())
+            with log:
+                result = _invoke(cycle, skill, action, service, cycle, case, progress, frame)
         except cycle_login.LoginRequired as exc:
             exc.case_id = cid
             # A later read may report no write of its own. The entire case

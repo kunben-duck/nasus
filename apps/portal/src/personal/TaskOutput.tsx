@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { readOutput } from './api'
 import { followOutput, type OutputEvent } from './nodeOutput'
 import { taskPending, type TaskDetail } from './tasks'
+import { useModelLogs } from './useModelLogs'
 
 const NodeMonitor = lazy(() => import('./NodeMonitor').then(module => ({ default: module.NodeMonitor })))
 
@@ -24,6 +25,7 @@ function summary(events: OutputEvent[], turn: string, active: boolean) {
 }
 
 export function TaskOutput({ task }: { task: TaskDetail }) {
+  const openLogs = useModelLogs()
   const [events, setEvents] = useState<OutputEvent[]>([])
   const [open, setOpen] = useState(false)
   const [connection, setConnection] = useState('正在同步')
@@ -61,6 +63,7 @@ export function TaskOutput({ task }: { task: TaskDetail }) {
   if (!open && !active && !events.length && !interrupted) return null
   return <div className="taskAction">
     <span>{interrupted ? connection : summary(events, turn_id, active)}</span>
+    <button type="button" aria-haspopup="dialog" onClick={() => openLogs({ task_id: id, label: '本次对话' })}>模型日志</button>
     <button type="button" aria-haspopup="dialog" onClick={() => setOpen(true)}>
       {active ? '查看实时输出' : '查看节点回放'}
     </button>

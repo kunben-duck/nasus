@@ -8,10 +8,11 @@ import socket
 import ssl
 from collections.abc import Callable
 from concurrent.futures import Future
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from itertools import chain
 from threading import Lock
+from time import monotonic
 from urllib.parse import urlsplit
 
 import httpx
@@ -272,7 +273,7 @@ def _unknown(reason: str, code: str = "transport") -> ModelError:
     return ModelError(f"{reason}结果未知，可能已计费。不会自动重发。", unknown=True, code=code)
 
 
-def _read_completion(response: httpx.Response, *, on_delta: Callable[[str], None] | None = None):
+def _read_completion(response: httpx.Response, log, *, on_delta: Callable[[str], None] | None = None):
     # Sniff the wire format. Gateways can return SSE even with stream=false and
     # application/json, or label a normal JSON response as text/event-stream.
     media = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
@@ -287,7 +288,7 @@ def _read_completion(response: httpx.Response, *, on_delta: Callable[[str], None
             continue
         if prefix.startswith(SSE_FIELDS):
             try:
-                return chat_stream.collect(chain((bytes(raw),), chunks), on_delta=on_delta)
+                return chat_stream.collect(chain((bytes(raw),), chunks), on_delta=on_delta, on_frame=log.frame)
             except chat_stream.OutputError:
                 raise _unknown("记录模型实时输出时中断。") from None
             except chat_stream.GatewayError:
@@ -303,6 +304,8 @@ def _read_completion(response: httpx.Response, *, on_delta: Callable[[str], None
     try:
         return json.loads(raw)
     except (ValueError, RecursionError):
+        if log.detailed:
+            log.response(raw.decode("utf-8", errors="replace"))
         prefix = raw.lstrip()[:64].lower()
         if not prefix:
             reason = "HTTP 200 响应正文为空，请检查网关的上游响应。"
@@ -317,7 +320,8 @@ def _read_completion(response: httpx.Response, *, on_delta: Callable[[str], None
 
 # Some OpenAI-compatible proxies have only a generic invalid_request_error.
 # Match complete, unambiguous phrases in error.message, never a substring,
-# arbitrary HTML/plain text, or a model's reply. Never store those messages.
+# arbitrary HTML/plain text, or a model's reply. Never copy them into the
+# public exception. Only the opt-in diagnostic recorder sees the error body.
 _NO_IMAGES = re.compile(
     r"(?:this |the |selected |the selected |current |the current )?model does not support "
     r"(?:images?|image inputs?|image URLs?|vision|multimodal inputs?)"
@@ -341,7 +345,38 @@ def _http_error(response, code="http"):
                       code=code, status=response.status_code)
 
 
-def _parameter_error(response: httpx.Response) -> tuple[str, str] | None:
+def _error_content(response: httpx.Response, log, *, preflight: bool) -> bytearray | None:
+    # Preserve the 8 KiB compatibility probe. Other failures used to require
+    # only the status. Never drain an open-ended error stream for diagnostics.
+    if not preflight:
+        if not log.detailed:
+            return None
+        length = response.headers.get("content-length", "")
+        if not response.is_stream_consumed and (not length.isdecimal() or len(length) > 6 or int(length) > 8192):
+            log.response("[错误正文长度未知或超过 8 KiB，未读取]")
+            return None
+    raw = bytearray()
+    try:
+        for chunk in response.iter_bytes():
+            if len(raw) + len(chunk) > 8192:
+                if log.detailed:
+                    log.response("[错误正文超过 8 KiB，未保留]")
+                return None
+            raw.extend(chunk)
+    except (httpx.HTTPError, httpx.StreamError, OSError, ValueError):
+        if log.detailed:
+            log.response("[错误正文读取中断]")
+        return None
+    if log.detailed and raw:
+        try:
+            data = json.loads(raw)
+        except (ValueError, RecursionError):
+            data = raw.decode("utf-8", errors="replace")
+        log.response(data)
+    return raw
+
+
+def _parameter_error(raw: bytearray, status: int) -> tuple[str, str] | None:
     """Project a small, unambiguous rejection to a code and parameter only."""
     receipts = {"usage", "choices", "output", "finish_reason", "tool_calls", "function_call", "refusal"}
 
@@ -351,16 +386,11 @@ def _parameter_error(response: httpx.Response) -> tuple[str, str] | None:
             raise ValueError
         return fields
 
-    raw = bytearray()
     try:
-        for chunk in response.iter_bytes():
-            if len(raw) + len(chunk) > 8192:
-                return None
-            raw.extend(chunk)
-        if not raw and response.status_code == 415:
+        if not raw and status == 415:
             return "unsupported_media_type", ""
         data = json.loads(raw, object_pairs_hook=unique)
-    except (httpx.HTTPError, OSError, ValueError, RecursionError):
+    except (ValueError, RecursionError):
         return None
     if not isinstance(data, dict) or not isinstance(data.get("error"), dict):
         return None
@@ -378,20 +408,21 @@ def _parameter_error(response: httpx.Response) -> tuple[str, str] | None:
     return code, param
 
 
-def _request_fallback(response: httpx.Response, body: dict) -> dict | None:
+def _request_fallback(response: httpx.Response, body: dict, log) -> dict | None:
     """Only the UI controller can opt to retry an image or JSON mode rejection."""
     status = response.status_code
-    if status not in (400, 415, 422):
-        return None
-    image = any(
+    candidate = status in (400, 415, 422)
+    image = candidate and any(
         isinstance(part, dict) and part.get("type") == "image_url" and part.get("image_url")
         for message in body.get("messages") or []
         if isinstance(message, dict) and isinstance(message.get("content"), list)
         for part in message["content"]
     )
-    if not image and body.get("stream") is not True and not body.get("response_format"):
+    preflight = candidate and (image or body.get("stream") is True or bool(body.get("response_format")))
+    raw = _error_content(response, log, preflight=preflight)
+    if not preflight or raw is None:
         return None
-    error = _parameter_error(response)
+    error = _parameter_error(raw, status)
     if not error:
         return None
     code, param = error
@@ -427,37 +458,48 @@ def _request_fallback(response: httpx.Response, body: dict) -> dict | None:
     return None
 
 
-def _send(transport: httpx.HTTPTransport, request: httpx.Request, *, localhost: bool) -> httpx.Response:
-    try:
-        return transport.handle_request(request)
-    except (httpx.ConnectError, httpx.ConnectTimeout):
-        if not localhost:
-            raise
-    # localhost can be served on IPv6 alone. Only connection establishment
-    # failed, so no HTTP request was sent. Keep the original Host and TLS name.
-    alternate = httpx.Request(request.method, request.url.copy_with(host="::1"), headers=request.headers,
-                              content=request.content, extensions=request.extensions)
-    return transport.handle_request(alternate)
+def _connect_timer(log):
+    # httpcore trace metadata also contains request headers, streams and
+    # exceptions. Observe only the event name and never retain that metadata.
+    started = None
+
+    def trace(name, _info):
+        nonlocal started
+        if name == "connection.connect_tcp.started":
+            started = monotonic()
+        elif started is not None and name in ("connection.connect_tcp.complete", "connection.connect_tcp.failed"):
+            log.connected(max(0, round((monotonic() - started) * 1000)))
+            started = None
+
+    return trace
 
 
-def post_chat(url: httpx.URL, key: str, body: dict, *,
-              on_delta: Callable[[str], None] | None = None):
+@contextmanager
+def _response(url: httpx.URL, key: str, body: dict, log, *, ipv6: bool):
     # Use the system trust store so desktop-managed enterprise CAs work too.
     import truststore
     request = _prepare(url, key, body)
+    if ipv6:
+        # The IPv4 attempt could not connect. Retain the original Host and TLS name.
+        request.url = request.url.copy_with(host="::1")
     context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     stage = "等待模型响应头"
     try:
         # Never retry an ambiguous request, even if no text has arrived.
-        with (httpx.HTTPTransport(verify=context, trust_env=False, retries=0) as transport,
-              closing(_send(transport, request, localhost=url.raw_host == b"localhost")) as response):
-            if response.status_code == 200:
-                stage = "读取 HTTP 200 响应正文"
-                return _read_completion(response, on_delta=on_delta)
-            fallback = _request_fallback(response, body)
-            if fallback is None:
-                raise _http_error(response)
-        return post_chat(url, key, fallback, on_delta=on_delta)
+        with httpx.HTTPTransport(verify=context, trust_env=False, retries=0) as transport:
+            request.extensions["trace"] = _connect_timer(log)
+            try:
+                response = transport.handle_request(request)
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                if ipv6 or url.raw_host != b"localhost":
+                    raise
+                yield None
+                return
+            finally:
+                request.extensions.pop("trace", None)
+            with closing(response):
+                stage = f"读取 HTTP {response.status_code} 响应正文"
+                yield response
     except (httpx.ConnectError, httpx.ConnectTimeout):
         if _local_target(url.raw_host.decode("ascii")):
             raise ModelError("无法连接本地模型，请核对服务是否启动、监听地址、端口和协议。", code="connect") from None
@@ -478,6 +520,37 @@ def post_chat(url: httpx.URL, key: str, body: dict, *,
         raise _unknown(f"{stage}时连接中断。") from None
     except (httpx.HTTPError, OSError, ValueError):
         raise _unknown("模型请求传输异常。") from None
+
+
+def post_chat(url: httpx.URL, key: str, body: dict, *,
+              on_delta: Callable[[str], None] | None = None):
+    from . import model_logs
+
+    # Each connection or explicitly rejected stream attempt has its own row.
+    # Finish it before starting a fallback, so timing and status stay independent.
+    ipv6 = False
+    while True:
+        with model_logs.attempt(url, key, body) as log:
+            try:
+                with _response(url, key, body, log, ipv6=ipv6) as response:
+                    if response is None:
+                        log.failure("connect_ipv4", "localhost 的 IPv4 连接未建立，将尝试 IPv6。")
+                        ipv6 = True
+                        continue
+                    request_id = response.headers.get("x-request-id") or response.headers.get("request-id", "")
+                    log.headers(response.status_code, request_id)
+                    if response.status_code == 200:
+                        data = _read_completion(response, log, on_delta=on_delta)
+                        log.response(data)
+                        return data
+                    fallback = _request_fallback(response, body, log)
+                    if fallback is None:
+                        raise _http_error(response)
+                    log.failure("stream_rejected", "网关明确拒绝流式参数，将尝试非流式请求。")
+                    body, ipv6 = fallback, False
+            except ModelError as exc:
+                log.failure(exc.code or "model", str(exc), unknown=exc.unknown)
+                raise
 
 
 def request(config: ModelConfig, key: str, instruction: str, data: dict, limit: int) -> Reply:

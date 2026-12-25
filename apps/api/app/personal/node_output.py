@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import re
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from threading import Lock
@@ -54,9 +54,10 @@ def _visible(text, partial):
 
 
 class Recorder:
-    def __init__(self, root_id, sink):
+    def __init__(self, root_id, sink, *, log_model=None):
         self.root_id = root_id
         self.sink = sink
+        self.log_model = log_model
         self.lock = Lock()
         self.keys = set()
         self.analysts = 0
@@ -105,6 +106,15 @@ def _hide_line(line):
 def current_id():
     node = _node.get()
     return node.identifier if node else None
+
+
+def model_call(role):
+    # Resolve the node in the calling worker. Siblings can use the same
+    # model concurrently and the final controller may run in a join node.
+    node = _node.get()
+    if node and node.recorder.log_model:
+        return node.recorder.log_model(node.identifier, node.recorder.safe(node.label), role)
+    return nullcontext()
 
 
 def safe_json(payload):

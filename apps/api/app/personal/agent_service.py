@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 from threading import Event, Lock, Thread
 
-from . import agent_store as store, node_output, node_store, provider
+from . import agent_store as store, model_logs, node_output, node_store, provider
 from .agent_budget import charge, check_current
 from .agent_signals import AgentPause
 from .storage import new_id, one
@@ -62,7 +62,10 @@ class AgentService:
         with self.ws.transaction() as db:
             model = load_model(db, identifier)
         from .agent_model import probe
-        result = probe(model, self.ws.model_keys.get(identifier))
+        with model_logs.bind(self.ws, source="probe", model_id=identifier, role="tester", label="测试工具调用"):
+            result = probe(model, self.ws.model_keys.get(identifier))
+            if not result["tools"]:
+                model_logs.failure("tool_probe", result["message"])
         with self.ws.transaction(write=True) as db:
             db.execute("""INSERT INTO agent_capabilities(model_id,tools,message) VALUES(?,?,?)
                        ON CONFLICT(model_id) DO UPDATE SET tools=excluded.tools,
@@ -128,7 +131,12 @@ class AgentService:
                 check_current(db, task)
                 node_store.append(db, task, **fields)
 
-        recorder = node_output.Recorder(task["attempt"], record)
+        def log_model(activity_id, label, role):
+            return model_logs.bind(self.ws, source="chat", project_id=task["project_id"], task_id=task["id"],
+                                   turn_id=task["turn_id"], run_id=task["attempt"], role=role,
+                                   model_id=task[role], activity_id=activity_id, label=label)
+
+        recorder = node_output.Recorder(task["attempt"], record, log_model=log_model)
 
         def emit(kind, text):
             with self.ws.transaction(write=True) as db:
