@@ -1,4 +1,12 @@
 if __name__ == "__main__":
+    import sys
+    from io import TextIOWrapper
+
+    # Windows pipes can default to cp1252, which cannot encode startup messages.
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, TextIOWrapper) and not stream.isatty():
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+
     from .bootstrap import prepare
 
     try:

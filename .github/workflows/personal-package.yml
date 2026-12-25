@@ -62,7 +62,7 @@ jobs:
       matrix:
         os: ${{ fromJSON(github.event_name == 'push' && '["windows-latest"]' || '["macos-latest","windows-latest"]') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -108,6 +108,25 @@ jobs:
           node --test tests/unit/personal-local-model.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/verify-personal-local-model.mjs --source
+      - name: Test Windows startup, design inference, browser self-check, login, clarification, automatic regression and signoff
+        if: runner.os == 'Windows'
+        env:
+          NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          node scripts/personal.mjs start --help
+          node scripts/verify-personal-ui.mjs --source --with-login
+      - name: Build desktop package
+        env:
+          NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: node scripts/personal.mjs package
+      - name: Check Windows executable with IPv4, localhost and IPv6 models after restart
+        if: runner.os == 'Windows'
+        run: node scripts/verify-personal-local-model.mjs --packaged
+      - name: Test Windows executable startup, saved strategy, decision persistence, login renewal, retest and signoff
+        if: runner.os == 'Windows'
+        env:
+          NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: node scripts/verify-personal-ui.mjs --packaged --with-handoff --with-login
       - name: Check Windows browser discovery, diagnostics and login lifecycle
         if: runner.os == 'Windows'
         shell: pwsh
@@ -200,25 +219,6 @@ jobs:
           if (-not (Test-Path -LiteralPath $chrome -PathType Leaf)) { throw 'Missing Chrome or Edge' }
           $env:NASUS_PERSONAL_CHROMIUM = $chrome
           python -m unittest discover -v -s apps/api/personal_tests -p 'test_p18*.py'
-      - name: Test Windows startup, design inference, browser self-check, login, clarification, automatic regression and signoff
-        if: runner.os == 'Windows'
-        env:
-          NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}
-        run: |
-          node scripts/personal.mjs start --help
-          node scripts/verify-personal-ui.mjs --source --with-login
-      - name: Build desktop package
-        env:
-          NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}
-        run: node scripts/personal.mjs package
-      - name: Check Windows executable with IPv4, localhost and IPv6 models after restart
-        if: runner.os == 'Windows'
-        run: node scripts/verify-personal-local-model.mjs --packaged
-      - name: Test Windows executable startup, saved strategy, decision persistence, login renewal, retest and signoff
-        if: runner.os == 'Windows'
-        env:
-          NASUS_PERSONAL_PYTHON: ${{ steps.python.outputs.python-path }}
-        run: node scripts/verify-personal-ui.mjs --packaged --with-handoff --with-login
       - name: Exercise packaged workspace, Excel and history lookup
         if: github.event_name == 'workflow_dispatch'
         run: npm run verify:personal-package

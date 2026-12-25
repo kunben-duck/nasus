@@ -109,4 +109,6 @@ class StartupTests(unittest.TestCase):
             self.assertIn("复检通过", start("2.0"))
             shutil.rmtree(wheels)
             self.assertIn("跳过安装", start("2.0"))
+            env.update(PYTHONUTF8="0", PYTHONIOENCODING="cp1252:strict")
+            self.assertIn("跳过安装", start("2.0"))
             self.assertIn("依赖安装失败", start("3.0", 1))
