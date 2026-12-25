@@ -1,5 +1,5 @@
 import type { Summary } from './api'
-import type { CycleStatus } from './cycles'
+import type { CycleStatus, UiGrant } from './cycles'
 import { authorization, designRef, type ChatOrigin, type Delegation, type Settings } from './delegation.ts'
 
 export const batchLimit = 20
@@ -13,12 +13,12 @@ type CaseCounts = {
   criteria_total: number; criteria_passed: number; criteria_checked: number
   open_issues: number; closed_issues: number; regressions: number
 }
-export type BatchSummary = CaseCounts & {
+export type BatchSummary = CaseCounts & UiGrant & {
   id: string; title: string; environment: string; origin: string; entry_path: string
   browser_origins?: string[]
   created_at: string; updated_at: string; status: keyof typeof batchLabels
   total: number; reported: number; blocked: number; passed_requirements: number; mixed_builds: boolean
-  allow_writes: boolean; ui_agent?: boolean; ui_vision?: boolean; ui_screenshot?: boolean; login_required: boolean; auto_regress: boolean
+  allow_writes: boolean; login_required: boolean; auto_regress: boolean
 }
 export type BatchItem = CaseCounts & BatchRequirement & {
   cycle_id: string; title: string; status: CycleStatus; stage: Delegation['stage']

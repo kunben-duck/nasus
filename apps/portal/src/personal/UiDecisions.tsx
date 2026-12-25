@@ -14,6 +14,10 @@ const actions = {
   enter: '按回车提交', wait: '等待重查', stop: '停止', invalid: '无效选择', error: '模型调用未完成',
 }
 const vision = { local: '本机画面对比', image: '脱敏示意图', screenshot: '脱敏控件截图' }
+const visionReasons = {
+  ambiguous_dom: '页面结构指向多个候选控件', insufficient_dom: '页面结构证据不足',
+  uncertain_reset: '本机未能确认会话重置', image_unavailable: '未取得可用图像',
+}
 const evidence = {
   linked_starters: '编辑框关联首问引导', new_invitation: '主区域出现提问引导', surface_changed: '消息区画面变化', model_confirmed: '模型已确认独立切换',
   surveyed: '已复查页面结构', dynamic_title: '发现变化的标题候选', title_checked: '已核实当前会话标题来源',
@@ -29,7 +33,7 @@ const outcomes = {
 }
 
 function label(labels: Record<string, string>, value: string) {
-  return Object.hasOwn(labels, value) ? labels[value] : '未识别'
+  return typeof value === 'string' && Object.hasOwn(labels, value) ? labels[value] : '未识别'
 }
 
 function count(value: number) {
@@ -39,15 +43,21 @@ function count(value: number) {
 export function UiDecisions({ rows }: { rows?: UiDecision[] }) {
   if (!rows?.length) return null
   const prior = rows.filter(row => row.prior).length
+  const visual = rows.filter(row => row.model_role === 'visual').length
   const usage = rows.flatMap(row => typeof row.tokens === 'number' && row.tokens >= 0 && Number.isSafeInteger(row.tokens)
     ? [row.tokens] : [])
   return <details className="cyEvidence">
-    <summary>UI 主控模型 · {rows.length} 次决策{prior > 0 && ' · ' + prior + ' 次有项目经验可参考'}</summary>
+    <summary>{visual ? 'UI 模型' : 'UI 主控模型'} · {rows.length} 次决策
+      {visual > 0 && ' · 其中 ' + visual + ' 次使用独立视觉模型'}
+      {prior > 0 && ' · ' + prior + ' 次有项目经验可参考'}</summary>
     <p className="cyHint">每条用例每轮最多调用 {uiDecisionLimit} 次模型，可能计费。操作和断言结果请查看步骤证据。</p>
     {usage.length > 0 && <p className="cyHint">模型服务返回 {usage.length} 次用量记录，共 {usage.reduce((sum, n) => sum + n, 0)} Token。</p>}
     {rows.map((row, i) => <p key={i}>第 {count(row.step)} 步 · {label(goals, row.goal)} · 观察到 {count(row.candidates)} 个控件
+      {row.dom_nodes !== undefined && ' · ' + count(row.dom_nodes) + ' 个控件有 DOM 结构信息'}
       {row.prior && ' · 有项目经验可参考'} · 选择「{label(actions, row.action)}」 · {label(outcomes, row.outcome)}
+      {row.vision_reason && ' · ' + label(visionReasons, row.vision_reason)}
       {row.vision && ' · ' + label(vision, row.vision)}
+      {row.model_role === 'visual' && ' · 独立视觉模型'}
       {Array.isArray(row.evidence) && row.evidence.length > 0 && <span className="cyHint"> · {row.evidence.map(flag =>
         label(evidence, flag)).join('、')}</span>}
       {row.json_mode === false && ' · 本机严格校验 JSON'}

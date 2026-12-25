@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, errorText, type Model } from './api'
-import { roleLabels, roles, type Capability, type ModelRoles, type RoleProps } from './tasks'
+import { modelLabel, roleLabels, roles, type Capability, type ModelRoles, type RoleProps } from './tasks'
 
 type Props = RoleProps & { saved: (value: ModelRoles) => void; refresh: () => Promise<void>; close: () => void }
 
@@ -94,8 +94,9 @@ export function ModelSettings({ models, config, saved, roleError, reloadRoles, r
       {!models.length && <p>尚未配置外部模型</p>}
       {models.map(m => {
         const capability = config?.capabilities[m.id]
-        return <section className="modelRow" key={m.id} aria-label={m.name}>
-          <div><strong>{m.name}</strong><small>{m.model} · {m.url}</small>
+        const label = modelLabel(m, models)
+        return <section className="modelRow" key={m.id} aria-label={label}>
+          <div><strong>{label}</strong><small>{label === m.name && m.model + ' · '}{m.url}</small>
             {usesHttp(m.url) && <small className="unsupported">HTTP 明文传输</small>}
             {capability ? <small role="status" className={capability.tools ? 'good' : 'unsupported'}>
               {capability.tools ? '支持工具调用' : '工具调用未通过'} · {capability.message}</small>
@@ -120,8 +121,8 @@ export function ModelSettings({ models, config, saved, roleError, reloadRoles, r
         <fieldset disabled={busy}>
           {roles.map(role => <label key={role}>{roleLabels[role]}模型
             <select name={role} aria-label={roleLabels[role] + '模型'} defaultValue={config[role] ?? ''}>
-              <option value="">跟随启用{active && ' · ' + active.name}</option>
-              {models.map(m => <option key={m.id} value={m.id}>{m.name} · {m.model}</option>)}
+              <option value="">跟随启用{active && ' · ' + modelLabel(active, models)}</option>
+              {models.map(m => <option key={m.id} value={m.id}>{modelLabel(m, models, true)}</option>)}
             </select>
           </label>)}
         </fieldset>

@@ -8,12 +8,11 @@ from time import monotonic
 
 import httpx
 
-from . import cycle_chat_controls, cycle_dynamic, cycle_targets, cycle_ui_runner as runner
+from . import cycle_chat_controls, cycle_dynamic, cycle_reply_surface, cycle_targets, cycle_ui_runner as runner
 
 SEED = "nasus 测试会话"
 _DEFAULT = re.compile(r"^(?:新(?:建的?)?(?:会话|对话|聊天)|未命名(?:会话|对话)?|new (?:conversation|chat))?$", re.I)
-_MESSAGES = (cycle_dynamic._REPLIES + ",[data-message-author-role],[data-message-role=user],"
-             "[data-role=user],[data-author=user],.user-message,user-query,model-response")
+_MESSAGES = cycle_chat_controls.MESSAGES
 # A history preview can have exactly the same markup as a live message.
 # Keep _MESSAGES broad for masking and excluding unsafe click targets.
 _HISTORY_AREAS = ("aside,nav,[role=navigation],[data-testid=conversation-list],[data-testid=chat-list],"
@@ -70,14 +69,27 @@ def placeholder(value):
     return bool(_DEFAULT.fullmatch(value.strip()))
 
 
-# Read only an explicit conversation route. A generic /app/<id> can
-# identify an unrelated object on other sites. Use the same test for history.
+# A route can identify a conversation by itself only when it says so.
 _ROUTE_ID = r"""url => {
     const path = /^#!?\//.test(url.hash) ? url.hash.split('?')[0] : url.pathname;
-    if (url.origin === 'https://gemini.google.com')
-        return path.match(/^\/app\/([a-f0-9]{12,32})\/?$/i)?.[1] || '';
     return path.match(/\/(?:chats?|conversations?|c)\/([A-Za-z0-9_-]{1,128})\/?$/i)?.[1] || '';
 }"""
+# An opaque leaf is useful as a veto for a known link. It cannot identify
+# an active conversation, even at the authorized entry. FirstTurn alone
+# may bind a newly appended leaf after verifying the user's first reply.
+_OPAQUE = r"""url => {
+    const leaf = url.pathname.match(/\/([a-z0-9][a-z0-9_-]{11,63})\/?$/i)?.[1] || '';
+    return /[0-9]/.test(leaf) && /[a-z]/i.test(leaf) &&
+        (/^[a-f0-9]{12,32}$/i.test(leaf) || /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(leaf)
+         || (leaf.length >= 16 && /[a-z]/.test(leaf) && /[A-Z]/.test(leaf))) ? leaf : '';
+}"""
+_EXCLUDED_ID = "url => (" + _ROUTE_ID + ")(url) || (" + _OPAQUE + ")(url)"
+
+
+async def has_messages(page):
+    """Keep old explicit-role vetoes and include generic conversation layouts."""
+    return (bool(await page.locator(_SURFACE_MESSAGES).filter(visible=True).count())
+            or await cycle_reply_surface.has_messages(page))
 
 
 async def _active(page, *, strict=False):
@@ -125,6 +137,15 @@ async def verify(page, scope):
         await _check_page(page, scope)
         if env.first_turn:
             return await env.first_turn.verify(page, scope)
+        if getattr(env, "bound_route", None):
+            # An inferred identity is valid only in its original document.
+            route, document = env.bound_route
+            if not env.marker or page.url != route or not await document.evaluate("d => d === document"):
+                raise runner._Unavailable(_CHANGED)
+            current = await _active(page, strict=True)
+            if current and current != env.marker:
+                raise runner._Unavailable(_CHANGED)
+            return
         if not env.marker or await _active(page, strict=bool(getattr(scope, "navigator", None))) != env.marker:
             raise runner._Unavailable(_CHANGED)
 
@@ -143,7 +164,7 @@ async def verify_before_send(page, scope):
             raise runner._Unavailable("记录首问前状态后标题提前出现，未将其当作首问生成的标题。")
         if baseline is not None and await _title(page) != baseline:
             raise runner._Unavailable("首问前的会话标题与约定的初始标题不符，未发送消息。")
-        if await page.locator(_SURFACE_MESSAGES).filter(visible=True).count():
+        if await has_messages(page):
             raise runner._Unavailable("会话已出现消息，无法确认首问前提，未发送消息。")
     await verify(page, scope)
 
@@ -172,7 +193,7 @@ def _first_question(steps, *, menus=False):
     clicks = []
     for step in steps[1:]:
         if step.action == "send":
-            return (not clicks or clicks == ["知识问答"] or
+            return (not clicks or len(clicks) == 1 and bool(cycle_chat_controls.DIRECT_MODE.fullmatch(clicks[0])) or
                     len(clicks) == 2 and bool(cycle_chat_controls.AGENT.fullmatch(clicks[0])) and bool(clicks[1]))
         if step.action == "click":
             # Menu expansion is constrained again against the live element before activation.
@@ -203,6 +224,7 @@ class Environment:
                                                or not placeholder(self.initial_title)):
             raise runner._Unavailable("初始标题与新会话准备计划不一致，未操作页面。")
         self.marker = ""
+        self.bound_route = None
 
         # Only a fresh dialogue may enter a provisional state. Uploads and
         # dependencies require a business ID before touching the page.
@@ -222,7 +244,7 @@ class Environment:
         if probe and self.entry_path:
             # Even if the site immediately canonicalized a deep link to its
             # blank home, the original conversation can never be a fresh ID.
-            previous = await page.evaluate("path => (" + _ROUTE_ID + ")(new URL(path, location.origin))",
+            previous = await page.evaluate("path => (" + _EXCLUDED_ID + ")(new URL(path, location.origin))",
                                            self.entry_path)
             if previous:
                 probe.prior.add(previous)
@@ -261,8 +283,7 @@ class Environment:
                 return
             # The old heading can collapse while the new chat is being created.
             # Inspect the title only after the new instance has settled.
-            clean = (marker and marker not in prior and not scope.pending
-                     and not await page.locator(_SURFACE_MESSAGES).filter(visible=True).count())
+            clean = marker and marker not in prior and not scope.pending and not await has_messages(page)
             if clean:
                 title = await _title(page)
                 clean = title == self.initial_title if self.initial_title is not None else placeholder(title or "")

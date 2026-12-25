@@ -62,7 +62,7 @@ def _target(name):
 
 
 def _signature(item):
-    return item.role, item.label, item.zone, tuple(item.actions)
+    return item.role, item.label, item.zone, tuple(item.actions), encode(item.dom), item.visual
 
 
 def _digest(value):
@@ -79,7 +79,7 @@ class Navigator:
     """The model chooses intent and target. Only local code can commit a browser action."""
     budget = MAX_MOVES * (MODEL_SECONDS + 3)
 
-    def __init__(self, ws, reference, experience, notify, *, vision=False, screenshot=False):
+    def __init__(self, ws, reference, experience, notify, *, vision=False, screenshot=False, visual_id=None):
         self.ws = ws
         self.reference = reference
         self.memory = experience
@@ -88,7 +88,14 @@ class Navigator:
         self.title_steps = []
         self.recent = []
         profile = cycle_ui_decision.capabilities(ws, reference).snapshot()
-        self.local_only = bool((vision or screenshot) and profile["image"] == "rejected")
+        self.adaptive = bool(screenshot and not vision and visual_id is not None)
+        self.visual_reference = visual_id if self.adaptive and visual_id else reference
+        visual = cycle_ui_decision.capabilities(ws, self.visual_reference).snapshot()
+        self.local_only = bool((vision or screenshot) and visual["image"] == "rejected")
+        self.visual_plain = visual["json_mode"] == "rejected"
+        self.visual_expanded = False
+        self._selected = {}
+        self._tiles = {}
         self.vision = vision and not screenshot and not self.local_only
         self.screenshot = screenshot and not vision and not self.local_only
         self.plain = profile["json_mode"] == "rejected"
@@ -101,10 +108,17 @@ class Navigator:
 
         await _check(page, scope)
         for item in await cycle_ui_sight.observe(page, scope, kind, editor=editor):
-            if kind in item.actions:
-                with suppress(Error):
-                    if await item.locator.evaluate("(el, old) => el === old && el.isConnected", handle, timeout=300):
-                        return
+            if kind not in item.actions or self._selected.get(kind) != _signature(item):
+                continue
+            with suppress(Error):
+                if not await item.locator.evaluate("(el, old) => el === old && el.isConnected", handle, timeout=300):
+                    continue
+                if item.visual or kind in self._tiles:
+                    from . import cycle_ui_control_vision as vision
+                    shot = await vision.capture(page, scope, [handle])
+                    if not shot or vision.tile_digest(shot, 1) != self._tiles.get(kind):
+                        raise runner._Unavailable("已选控件的图像已变化或无法再次核实，未点击或重发。")
+                return
         raise runner._Unavailable("模型选择的目标在操作前发生变化，未点击或重发。")
 
     async def _ensure_no_draft(self, page):
@@ -143,6 +157,10 @@ class Navigator:
         await self._ensure_no_draft(page)
         await cycle_environment._click(page, scope, handle)
 
+    async def validate_composer(self, page, scope, handle):
+        if "composer" in self._tiles:
+            await self._validate(page, scope, handle, "composer")
+
     async def validate_submit(self, page, scope, handle, editor):
         await self._validate(page, scope, handle, "submit", editor=editor)
         if not await handle.evaluate("""(button, editor) => {
@@ -161,13 +179,15 @@ class Navigator:
             except (cycle_ui_decision.Truncated, cycle_ui_decision.FormatRejected) as exc:
                 change = "expanded" if isinstance(exc, cycle_ui_decision.Truncated) else "plain"
                 row = self.trace[-1]
+                if row.get("model_role") == "visual":
+                    change = "visual_" + change
                 if getattr(self, change) or len(self.trace) >= MAX_CALLS:
                     raise runner._Unavailable(row["diagnostic"] + " 已停止重试。") from None
                 setattr(self, change, True)
                 if getattr(scope, "page", None):
                     await cycle_environment._check_page(scope.page, scope)
                 row["outcome"] = "adapted"
-                message = ("本用例后续决策使用扩大的输出预算，不重复页面操作。" if change == "expanded"
+                message = ("本用例后续决策使用扩大的输出预算，不重复页面操作。" if change.endswith("expanded")
                            else "移除被拒绝的格式参数，仍逐项校验 JSON 决策。")
                 self.notify(message)
 
@@ -177,10 +197,19 @@ class Navigator:
         prior = bool(observation["experience"] or observation["state"].get("previous_target"))
         row = dict(step=scope.step, goal=observation["goal"], candidates=len(observation["controls"]),
                    action="error", outcome="error", prior=prior)
+        if count := sum(bool(c.get("dom")) for c in observation["controls"]):
+            row["dom_nodes"] = count
+        if (self.adaptive and screenshot is not None and self.screenshot and row["goal"] in {"new", "composer", "submit"}
+                and any("tile" in c for c in observation["controls"])):
+            row["vision"] = "screenshot"
+            row["vision_reason"] = ("ambiguous_dom" if sum("tile" in c for c in observation["controls"]) > 1
+                                    else "insufficient_dom")
         if evidence is not None:
             row["evidence"] = [flag for flag in _EVIDENCE if flag in evidence]
             if screenshot is not None and self.screenshot and row["goal"] == "verify_new":
                 row["vision"] = "screenshot"
+                if self.adaptive:
+                    row["vision_reason"] = "uncertain_reset"
             elif diagram is not None and self.vision and row["goal"] == "verify_new":
                 row["vision"] = "image"
             elif observation["state"].get("visual", {}).get("available"):
@@ -191,11 +220,17 @@ class Navigator:
         observation, diagnostic = plan(observation, self.trace, MAX_CALLS)
         from . import cycle_ui_gateway
         row["diagnostic"] = diagnostic
-        row["output_limit"] = cycle_ui_gateway.EXPANDED_LIMIT if self.expanded else cycle_ui_gateway.INITIAL_LIMIT
-        row["json_mode"] = not self.plain
+        separate = row.get("vision") == "screenshot" and self.visual_reference != self.reference
+        who = "视觉模型" if separate else "UI 主控模型"
+        if separate:
+            row["model_role"] = "visual"
+        expanded = self.visual_expanded if separate else self.expanded
+        plain = self.visual_plain if separate else self.plain
+        row["output_limit"] = cycle_ui_gateway.EXPANDED_LIMIT if expanded else cycle_ui_gateway.INITIAL_LIMIT
+        row["json_mode"] = not plain
         if self.local_only and row["goal"] == "verify_new":
             row["diagnostic"] += " 同一模型近期明确拒绝图像，采用本机比对。"
-        if row.get("goal") == "verify_new" and self.screenshot and screenshot is None:
+        if row.get("goal") == "verify_new" and self.screenshot and not self.adaptive and screenshot is None:
             row["diagnostic"] += " 当前画面未满足安全裁剪条件，仅提供本机状态摘要。"
         if observation["feedback"] in {"page_changed", "fresh_state_changed", "invalid_choice",
                                        "observe_after_expand", "observe_after_hover", "observed_change"}:
@@ -209,21 +244,24 @@ class Navigator:
             options = {"diagram": diagram} if row.get("vision") == "image" else {}
             if row.get("vision") == "screenshot":
                 options = {"screenshot": screenshot}
-            if self.expanded:
+            if expanded:
                 options["expanded"] = True
-            if self.plain:
+            if plain:
                 options["plain"] = True
             async with asyncio.timeout(MODEL_SECONDS):
-                decision = await asyncio.to_thread(cycle_ui_decision.decide, self.ws, self.reference, observation,
+                reference = self.visual_reference if separate else self.reference
+                decision = await asyncio.to_thread(cycle_ui_decision.decide, self.ws, reference, observation,
                                                    usage=tokens.append, **options)
         except cycle_ui_decision.InvalidDecision:
             row.update(action="invalid", outcome="rejected")
             return None
         except TimeoutError:
-            row.update(diagnostic=_TIMEOUT, error_code="timeout")
-            raise runner._Unavailable(_TIMEOUT) from None
+            message = _TIMEOUT.replace("UI 主控模型", who)
+            row.update(diagnostic=message, error_code="timeout")
+            raise runner._Unavailable(message) from None
         except cycle_ui_decision.Diagnostic as exc:
-            row.update(diagnostic=str(exc), error_code=exc.code)
+            message = str(exc).replace("主控", "视觉") if separate else str(exc)
+            row.update(diagnostic=message, error_code=exc.code)
             if exc.status:
                 row["http_status"] = exc.status
             if isinstance(exc, cycle_ui_decision.ImageRejected):
@@ -232,12 +270,12 @@ class Navigator:
                 raise
             if isinstance(exc, (cycle_ui_decision.Truncated, cycle_ui_decision.FormatRejected)):
                 raise
-            raise runner._Unavailable("UI 主控模型 · " + str(exc)) from None
+            raise runner._Unavailable(who + " · " + message) from None
         except provider.ModelError as exc:
             cause = "结果未知，可能已计费" if exc.unknown else "未取得可用响应"
-            raise runner._Unavailable(f"UI 主控模型{cause}，未自动重发或改用本地策略。") from None
+            raise runner._Unavailable(f"{who}{cause}，未自动重发或改用本地策略。") from None
         except Exception:
-            raise runner._Unavailable("UI 主控模型不可用，请检查模型配置。未自动重发。") from None
+            raise runner._Unavailable(who + "不可用，请检查模型配置。未自动重发。") from None
         finally:
             if tokens:
                 row["tokens"] = tokens[0]
@@ -286,6 +324,37 @@ class Navigator:
         state["writes_allowed"] = scope.allow_writes
         return candidates, state, choices
 
+    async def _assist(self, page, scope, observation, pinned):
+        """Image-only controls cannot be offered on a text request."""
+        goal = observation["goal"]
+        if goal not in {"new", "composer", "submit"}:
+            return None, []
+        ids = [c for c in observation["controls"] if goal in c["actions"]]
+        if not ids:
+            return None, []
+        icons = [c for c in ids if pinned[c["id"]][0].visual]
+        direct = [c for c in ids if c not in icons]
+        ready = {"ready", "enter"}.intersection(observation["choices"])
+        # Prefer unambiguous DOM evidence. Ambiguous structural editors and
+        # icon-only choices need a fresh, explicitly authorized contact sheet.
+        needed = [] if ready else (icons if not direct else [])
+        for control in icons:
+            control["actions"] = []
+        if not needed:
+            return None, []
+        reason = "DOM 无法区分多个编辑区" if goal == "composer" else "DOM 仅有无名称图标"
+        if not self.adaptive or not self.screenshot:
+            raise runner._Unavailable(reason + "，未获可用的视觉辅助授权或模型不支持图片，未操作。")
+        from . import cycle_ui_control_vision
+        targets = [pinned[c["id"]][1] for c in needed]
+        png = await cycle_ui_control_vision.capture(page, scope, targets)
+        if not png:
+            raise runner._Unavailable(reason + "，无法安全裁剪控件，未向模型发送图片或操作。")
+        for index, control in enumerate(needed, 1):
+            control.update(tile=index, actions=[goal])
+        await _check(page, scope)
+        return png, targets
+
     async def pick(self, page, scope, kind, name="", *, probe=None, enter=False, editor=None, feedback=""):
         """Observe after every move. Never replay a business action on an uncertain result."""
         from playwright.async_api import Error
@@ -313,7 +382,8 @@ class Navigator:
                     if len(handles) != 1:
                         continue
                     pinned[code] = (item, handles[0])
-                visible.append(dict(id=code, label=item.label, role=item.role, zone=item.zone, actions=actions))
+                visible.append(dict(id=code, label=item.label, role=item.role, zone=item.zone, actions=actions,
+                                    dom=item.dom))
             try:
                 key = _digest([kind, name, state, sorted(_signature(v) for v in items)])
                 targets = {code: _digest(_signature(item)) for code, (item, _) in pinned.items()}
@@ -335,7 +405,13 @@ class Navigator:
                 self._previous = current, state
                 observation = dict(goal=kind, target=name, controls=visible, state=observation_state, choices=choices,
                                    experience=learned, recent=self.recent[-6:], feedback=feedback)
-                decision = await self._request(scope, observation)
+                image, tiles = await self._assist(page, scope, observation, pinned)
+                try:
+                    decision = (await self._request(scope, observation, screenshot=image) if image is not None
+                                else await self._request(scope, observation))
+                except cycle_ui_decision.ImageRejected:
+                    feedback = "image_rejected_use_local"
+                    continue
                 await _check(page, scope)
                 row = self.trace[-1]
                 if not decision:
@@ -375,15 +451,30 @@ class Navigator:
                 latest, now, available = await self._view(page, scope, kind, name, probe, enter, editor)
                 handle = None
                 valid = action in available and not code
+                tile = None
                 if code in pinned:
                     item, handle = pinned[code]
                     equivalent = [other for other in latest if _signature(item) == _signature(other)]
                     valid = False
-                    offered = any(v["id"] == code and action in v["actions"] for v in visible)
+                    control = next(v for v in visible if v["id"] == code)
+                    offered = action in control["actions"]
+                    tile = control.get("tile")
+                    # Identical icon buttons share a coarse DOM signature.
+                    # The tile order plus the original handle and a second
+                    # pixel comparison must all agree on the same button.
+                    if image is not None and tile:
+                        index = next(i for i, original in enumerate(items) if original is item)
+                        equivalent = ([latest[index]] if list(map(_signature, items)) ==
+                                      list(map(_signature, latest)) else [])
                     if len(equivalent) == 1 and offered and state == now:
                         with suppress(Error):
                             valid = await equivalent[0].locator.evaluate(
                                 "(el, old) => el === old && el.isConnected", handle, timeout=500)
+                if valid and image is not None and handle is not None:
+                    # A framework may replace an icon inside the very same
+                    # button while waiting for a remote decision.
+                    from . import cycle_ui_control_vision
+                    valid = image == await cycle_ui_control_vision.capture(page, scope, tiles)
                 if not valid:
                     row["outcome"] = "changed"
                     feedback = "page_changed"
@@ -445,6 +536,10 @@ class Navigator:
                 self.memory.learn_route(kind, initial, path)
                 self.notify(f"主控模型选择{_ACTIONS[action]}，已按当前页面复核。")
                 if handle:
+                    self._selected[kind] = _signature(pinned[code][0])
+                    self._tiles.pop(kind, None)
+                    if image is not None and tile:
+                        self._tiles[kind] = cycle_ui_control_vision.tile_digest(image, tile)
                     del pinned[code]
                 return handle
             finally:
@@ -555,6 +650,12 @@ def report(assessed):
         lines.insert(4, f"模型服务返回 {len(tokens)} 次用量记录，共 {sum(tokens)} Token。")
     for number, row in rows:
         labels = [_VISION.get(str(row.get("vision")))]
+        if type(row.get("dom_nodes")) is int:
+            labels.append(f"DOM 结构 · {row['dom_nodes']} 个控件")
+        if row.get("model_role") == "visual":
+            labels.append("独立视觉模型")
+        labels.append({"ambiguous_dom": "多个候选需要区分", "insufficient_dom": "控件缺少语义",
+                       "uncertain_reset": "会话重置依据不足"}.get(str(row.get("vision_reason"))))
         if isinstance(row.get("evidence"), list):
             labels.extend(_EVIDENCE.get(str(key)) for key in row["evidence"])
         if row.get("error_code"):

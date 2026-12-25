@@ -53,7 +53,7 @@ def run_ui(service, cycle, case, progress, frame):
         navigator = cycle_ui_agent.Navigator(
             service.ws, cycle["_controller"], case.get("_ui_experience") or cycle_experience.Experience(),
             case.get("_decision_event", lambda _: None), vision=cycle.get("ui_vision") is True,
-            screenshot=cycle.get("ui_screenshot") is True)
+            screenshot=cycle.get("ui_screenshot") is True, visual_id=cycle.get("ui_visual_id"))
         case = {**case, "_navigator": navigator}
     if cycle.get("login_required"):
         result = service.logins.execute_ui(cycle, case, progress, frame=frame, stopping=service.stop.is_set)

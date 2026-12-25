@@ -33,6 +33,11 @@ def image_grant(cycle):
     if selected and (cycle.get("ui_agent") is not True or len(selected) != 1
                      or any(value is not True for value in selected.values())):
         raise Conflict("图像发送权限与本周期的 UI 执行授权不一致，已停止执行。")
+    if "ui_visual_id" in cycle:
+        ref = cycle["ui_visual_id"]
+        if not selected.get("ui_screenshot") or type(ref) is not str or len(ref) > 100 or ref.strip() != ref:
+            raise Conflict("视觉模型与本周期的 UI 执行授权不一致，已停止执行。")
+        selected["ui_visual_id"] = ref
     return selected
 
 
@@ -51,7 +56,7 @@ def authorized(cycle):
         raise Conflict("浏览器授权记录无效，已停止执行。")
     origins = cycle.get("browser_origins", [])
     agent = (cycle.get("ui_agent") or "_ui_authorization" in cycle or grant.get("ui_agent")
-             or cycle.get("ui_vision") or cycle.get("ui_screenshot"))
+             or cycle.get("ui_vision") or cycle.get("ui_screenshot") or "ui_visual_id" in cycle)
     legacy = origins or cycle.get("_browser_authorization") or grant.get("browser_origins")
     if not agent and not legacy:
         return []

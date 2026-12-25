@@ -17,7 +17,7 @@ import { hasCoverageGap, position, preparationStatus, stages } from './delegatio
 import type { BrowserTarget } from './browserTracks'
 import {
   cycleLabels, cyclePath, issueLabels, resultLabels, runLabels, supportsBrowser, browserLabels, uiStepText, reportCoverage,
-  evidenceRun, historyStatus, uiAgentOffNotice, uiGrantLabel, type Action, type Cycle,
+  evidenceRun, historyStatus, uiAgentOffNotice, uiGrantLabel, uiImageGrant, type Action, type Cycle,
   type CycleStatus, type CycleSummary, type Issue, type Report, type Run,
 } from './cycles'
 import './cycles.css'
@@ -63,7 +63,7 @@ function ProjectCycles({ projectId, project, onAsk, route, navigate, enabled, sy
     id={designId} back={() => navigate('')} />
   if (mode === 'start' && enabled) return <DelegateSetup {...delegation} project={project} projectId={projectId}
     initialId={designId ?? ''} done={navigate} cancel={() => navigate('')} />
-  if (creating === 'auto') return <div className="cySetup"><AutoCycleSetup projectId={projectId}
+  if (creating === 'auto') return <div className="cySetup"><AutoCycleSetup projectId={projectId} models={delegation.models}
     controller={uiController(delegation.models, delegation.config)} onDone={navigate} onCancel={() => create(undefined)} /></div>
   if (creating) return <div className="cySetup"><CycleSetup projectId={projectId}
     onDone={navigate} onCancel={() => create(undefined)} /></div>
@@ -307,8 +307,7 @@ export function RunControls({ cycle, send, disabled }: Controls & { cycle: Cycle
       {browser && <p>本次将{cycle.login_required ? '使用专用浏览器' : '重新启动隔离浏览器'}，并在本机保存新的操作画面。</p>}
       {cycle.auto_ui && browser && <p>已生成的步骤保持不变，执行时重新识别页面元素。未生成计划的用例将重新解析。</p>}
       {cycle.ui_agent && browser && <p>本次沿用模型驱动 UI 执行授权，主控模型将收到脱敏的页面摘要，可能多次调用并计费。
-        {cycle.ui_vision && '核验新会话时允许发送脱敏示意图。'}
-        {cycle.ui_screenshot && '核验新会话时允许发送裁剪截图。'}</p>}
+        {uiImageGrant(cycle)}。</p>}
       {cycle.auto_ui && browser && !cycle.ui_agent && <p className="cyHint">{uiAgentOffNotice}</p>}
       {cycle.model_planning && cycle.cases.some(c => !c.steps.length) &&
         <p>本地无法解析的用例将发送给分析模型，可能产生费用。</p>}
@@ -395,8 +394,7 @@ function Plan({ cycle }: { cycle: Cycle }) {
       {cycle.auto_ui && supportsBrowser(cycle) && <p>浏览器步骤 · {cycle.model_planning ? '允许分析模型辅助理解用例' : '仅在本地解析用例'} · 回归时沿用已生成步骤并重新识别页面元素</p>}
       {cycle.auto_ui && supportsBrowser(cycle) && !cycle.ui_agent && <p className="cyHint">{uiAgentOffNotice}</p>}
       {cycle.ui_agent && <p>UI 执行 · 已授权主控模型根据脱敏的页面状态选择操作，系统在本机校验授权和结果。
-        {cycle.ui_vision && '核验新会话时允许发送脱敏示意图。'}
-        {cycle.ui_screenshot && '核验新会话时允许发送裁剪截图。'}</p>}
+        {uiImageGrant(cycle)}。</p>}
       {supportsBrowser(cycle) && <p>本机隔离浏览器 · 已授权操作与画面记录</p>}
       {supportsBrowser(cycle) && <PageNetworkNotice />}
       <p>{cycle.allow_writes ? '已授权计划中的写入步骤' : 'Agent 仅执行只读操作'} · {cycle.parallel_review ? '已授权并行评审' : '未启用并行评审'}</p>

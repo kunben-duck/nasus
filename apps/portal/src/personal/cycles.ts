@@ -1,4 +1,5 @@
 import type { Content } from './api'
+import { modelLabel, type ModelChoice } from './tasks.ts'
 import type { Delegation } from './delegation'
 
 export type CycleStatus = 'queued' | 'running' | 'paused' | 'blocked' | 'awaiting_issue'
@@ -84,15 +85,31 @@ export type NetworkEvent = {
 export const uiDecisionLimit = 32
 export const uiAgentOffNotice = '本周期未开启模型驱动 UI 执行。重试或回归不会自动开启。如需启用，请新建周期并允许主控模型观察页面并选择下一步 UI 操作。'
 
-export function uiGrantLabel(grant: Pick<Cycle, 'ui_agent' | 'ui_vision' | 'ui_screenshot'>) {
+export type UiGrant = {
+  ui_agent?: boolean; ui_vision?: boolean; ui_screenshot?: boolean
+  // Older grants only covered checking a newly created conversation.
+  ui_visual_id?: string
+}
+
+export function uiImageGrant(grant: UiGrant & { ui_controller_id?: string }, models: ModelChoice[] = []) {
+  if (grant.ui_vision) return '允许发送脱敏示意图，仅用于核验新会话'
+  if (!grant.ui_screenshot) return '未授权发送图像'
+  if (typeof grant.ui_visual_id !== 'string') return '允许发送裁剪截图，仅用于核验新会话'
+  const target = models.find(m => m.id === (grant.ui_visual_id || grant.ui_controller_id))
+  const role = grant.ui_visual_id ? '独立视觉模型' : '主控模型'
+  const recipient = target ? role + '「' + modelLabel(target, models) + '」' : role
+  return '页面结构和本机证据不足时，允许向' + recipient + '发送遮罩控件裁剪截图'
+}
+
+export function uiGrantLabel(grant: UiGrant) {
   if (!grant.ui_agent) return '未开启模型驱动 UI 执行，重试不会自动开启'
-  const mode = grant.ui_screenshot ? '允许发送裁剪截图' : grant.ui_vision ? '允许发送脱敏示意图' : '未授权发送图像'
-  return '已授权模型驱动 UI 执行 · ' + mode
+  return '已授权模型驱动 UI 执行 · ' + uiImageGrant(grant)
 }
 
 export type UiDecision = {
   step: number; goal: string; candidates: number; action: string; outcome: string; prior: boolean; tokens?: number
   vision?: 'local' | 'image' | 'screenshot'; evidence?: string[]; diagnostic?: string
+  dom_nodes?: number; vision_reason?: string; model_role?: string
   error_code?: string; http_status?: number; output_limit?: number; json_mode?: boolean
 }
 export type Result = {
@@ -162,7 +179,7 @@ export type LoginDiagnostic = {
   code: string; message: string; phase: string
   status?: number; step?: number; case_number?: string; write_uncertain?: boolean
 }
-export type Cycle = CycleSummary & {
+export type Cycle = CycleSummary & UiGrant & {
   preparation_report?: PreparationReport
   browser_origins?: string[]
   can_grant_writes?: boolean; write_grant_pending?: boolean
@@ -170,7 +187,7 @@ export type Cycle = CycleSummary & {
   delegation?: Delegation
   login_diagnostic?: LoginDiagnostic
   login_message?: string; login_resume?: '' | 'queued' | 'waiting_fix' | 'awaiting_signoff'
-  auto_ui?: boolean; entry_path?: string; model_planning?: boolean; ui_agent?: boolean; ui_vision?: boolean; ui_screenshot?: boolean; build_source?: 'manual' | 'probe' | 'unknown'
+  auto_ui?: boolean; entry_path?: string; model_planning?: boolean; build_source?: 'manual' | 'probe' | 'unknown'
   origin: string; build_path: string; build_field: string; auto_regress: boolean; auto_bug: boolean
   allow_writes: boolean; browser_authorized?: boolean; prepare_sessions?: boolean; parallel_review: boolean; cases: TestCase[]
   runs: Run[]; issues: Issue[]; history: { at: string; text: string; run_id?: string; report_id?: string }[]

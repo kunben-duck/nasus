@@ -40,7 +40,7 @@ _STABLE_SECONDS = .32
 _SESSION = re.compile(r"(?:^|/)(?:sessions?|check[-_]?login|current[-_]?user|whoami|userinfo|profile|auth|me)(?:/|$)", re.I)
 
 
-async def _business_chat(page):
+async def _business_chat(page, waiting=None):
     """Independent evidence for a *weak* signal only. Never inspect field values."""
     from . import cycle_chat_controls as chat
 
@@ -48,16 +48,18 @@ async def _business_chat(page):
     if await editor.count() != 1:
         return False
     send = await chat.clickable(page, None, "submit", "")
-    if await send.count() != 1:
-        # Some chat windows swap the microphone for Send only while
-        # composing. Require a dedicated, rendered conversation pane.
-        if not await editor.evaluate("""el => {
-            const pane = el.closest('chat-window');
-            return !!pane && el.matches('[role=textbox][contenteditable=true]') &&
-                !!el.closest('rich-textarea') && !!pane.closest('main,[role=main]') &&
-                Array.from(pane.querySelectorAll('modular-zero-state, user-query, model-response'))
-                    .some(e => e.getBoundingClientRect().width && e.checkVisibility({visibilityProperty:true}));
-        }""", timeout=450):
+    count = await send.count()
+    if count > 1:
+        return False
+    if not count:
+        # Send can be hidden until typing begins. Require a unique rich
+        # editor with an independent start-page or active-message signal.
+        from . import cycle_first_turn, cycle_reply_surface
+        if not await editor.evaluate(cycle_first_turn._RICH, False, timeout=450):
+            return False
+        if (not await page.evaluate(cycle_first_turn._CURRENT_CHAT)
+                and not await cycle_reply_surface.has_messages(page, explicit=True)
+                and not (waiting and await waiting(editor))):
             return False
     return await editor.evaluate("""el => {
         const sensitive = """ + runner._SENSITIVE + """;
@@ -67,7 +69,7 @@ async def _business_chat(page):
     }""", timeout=450)
 
 
-async def _surface(page, origin, *, need_chat=False):
+async def _surface(page, origin, *, need_chat=False, waiting=None):
     """Return a closed vocabulary, never a URL, a DOM node, or a page string."""
     from playwright.async_api import Error
     if page.is_closed():
@@ -93,7 +95,7 @@ async def _surface(page, origin, *, need_chat=False):
                     /^(?:登录|登陸|登陆|sign in|log ?in)$/i.test(node.innerText.trim()))""")
                 if not weak:
                     return "login_prompt"
-            if (label or need_chat) and not await _business_chat(page):
+            if (label or need_chat) and not await _business_chat(page, None if need_chat else waiting):
                 return "login_prompt" if label else "request_denied"
             if page.url != raw:
                 return "probe_failed"
@@ -125,6 +127,7 @@ class _Traffic(runner._Traffic):
         self._status = None
         self._navigated = False
         self._write_seen = False
+        self._reply_until = 0.
         self._announced = set()
         self.auth_epoch = 0
         self.observations = []
@@ -229,6 +232,27 @@ class _Traffic(runner._Traffic):
     def pending(self):
         return super().pending or (bool(self.probes) and monotonic() < self._deadline)
 
+    async def _waiting_on_reply(self, editor):
+        # A site can remove the new-conversation indicator and Send while
+        # generating the first response. Keep observing only that submission,
+        # with the same editor and document. This cannot authorize a click.
+        from . import cycle_first_turn
+
+        probe = self.environment and self.environment.first_turn
+        if (not self.sending or self.phase != "action" or not self.dynamic or self.dynamic.action != "send"
+                or not self.dynamic.chat_started or self.dynamic.turns != 1
+                or not probe or not probe.landing or not probe.editor):
+            return False
+        if not self._reply_until:
+            self._reply_until = monotonic() + min(15., runner.REPLY_SECONDS)
+        if (monotonic() >= self._reply_until or not await probe.document.evaluate("d => d === document")
+                or not await editor.evaluate("(el, pinned) => el === pinned", probe.editor, timeout=450)):
+            return False
+        if self.page.url == probe.landing:
+            return not probe.child
+        child = await self.page.evaluate(cycle_first_turn._CHILD, probe.landing)
+        return bool(child and child not in probe.prior and (not probe.child or child == probe.child))
+
     async def check_page(self, page):
         # Live preview and the running step may both notice the redirect.
         # One observation window, no clicks, refreshes, model calls or retries.
@@ -241,7 +265,7 @@ class _Traffic(runner._Traffic):
             while True:
                 self.check()
                 epoch = self.auth_epoch
-                result = await _surface(page, self.origin, need_chat=bool(self._weak))
+                result = await _surface(page, self.origin, need_chat=bool(self._weak), waiting=self._waiting_on_reply)
                 self.check()
                 if result == "window_closed":
                     raise LoginRequired(result, **self.context())
@@ -264,13 +288,16 @@ class _Traffic(runner._Traffic):
                 if valid and self.phase == "open" and self.entry and page.url != self.entry:
                     # Deep links can resolve to the already confirmed new-chat
                     # landing page. No general same-origin redirect exemption.
-                    from . import cycle_first_turn
+                    from . import cycle_environment, cycle_first_turn
                     from playwright.async_api import Error
                     confirmed = False
                     if page.url == self.confirmed_start:
                         with suppress(Error):
                             signal = await page.evaluate(cycle_first_turn._STATE)
-                            confirmed = signal in {"welcome", "explicit", "route"} and page.url == self.confirmed_start
+                            confirmed = (signal in {"welcome", "explicit", "route"}
+                                         and await cycle_first_turn._editor(page, "")
+                                         and not await cycle_environment.has_messages(page)
+                                         and page.url == self.confirmed_start)
                     if not confirmed:
                         code, valid = "sso_return_mismatch", False
                 if valid:

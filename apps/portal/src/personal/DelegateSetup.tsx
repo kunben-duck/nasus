@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, errorText, pending, type Design, type Summary } from './api'
 import { uiController, type RoleProps } from './tasks'
 import { UiAgentOption } from './UiAgentOption'
-import { cyclePath } from './cycles'
+import { cyclePath, uiImageGrant } from './cycles'
 import { batchLimit, batchRequest, planError, planItem, priorities, type BatchRequirement, type RequirementRef } from './batchPlan'
 import { changeAddress, fromDefaults, noUiConsent, requestFor, uiConsent, uiControllerChanged, withProjectSkills,
   type ChatOrigin, type ProjectDefaults } from './delegation'
@@ -70,9 +70,9 @@ function DelegateForm({ projectId, project, initialId, batch, chat, reconcile, d
   const analyst = models.find(m => m.id === (config?.analyst ?? active?.id))
   const generator = models.find(m => m.id === (config?.generator ?? active?.id))
   const controller = uiController(models, config)
-  if (uiControllerChanged(options, controller?.id)) {
+  if (uiControllerChanged(options, controller?.id, models)) {
     set({ ...options, ...noUiConsent })
-    warn('主控模型已变更，已取消本次 UI 执行授权。请核对后重新勾选。')
+    warn('主控或视觉模型已变更，已取消本次 UI 执行授权。请核对后重新勾选。')
   }
   const authenticated = loginReady(data.login, projectId, url)
   const noExecutor = off.has('ui-automation') && off.has('api-testing')
@@ -158,8 +158,9 @@ function DelegateForm({ projectId, project, initialId, batch, chat, reconcile, d
       {!off.has('ui-automation') && <p className="cyHint">上传和发送消息需要写入授权。nasus 会按需求中的文件名生成测试文件，不读取你的本地文件。下载时会核对文件名和大小。</p>}
       {!off.has('ui-automation') && <UiAgentOption checked={data.ui_agent === true} model={controller?.name}
         vision={data.ui_vision === true} screenshot={data.ui_screenshot === true}
-        disabled={catalog.loading || !authenticated} onChange={(agent, vision, screenshot) => {
-          set({ ...data, ...uiConsent(controller?.id, agent, vision, screenshot) })
+        models={models} controllerId={controller?.id} visualId={data.ui_visual_id}
+        disabled={catalog.loading || !authenticated} onChange={(agent, vision, screenshot, visualId) => {
+          set({ ...data, ...uiConsent(controller?.id, agent, vision, screenshot, visualId) })
           warn('')
         }} />}
       <label className="csCheck"><input type="checkbox" checked={target.auto_bug}
@@ -222,8 +223,7 @@ function DelegateForm({ projectId, project, initialId, batch, chat, reconcile, d
         <p>{target.auto_regress ? '等待修复期间将轮询构建，发现新版本后自动回归。'
           : '未开启自动回归。可在更多设置中配置构建检查路径，也可在修复后手动发起回归。'}</p>
         {(target.parallel_review || model_planning || data.ui_agent) && <p>已开启额外模型调用
-          {data.ui_agent && ' · 模型驱动 UI 执行'}{data.ui_vision && ' · 允许发送脱敏示意图'}
-          {data.ui_screenshot && ' · 允许发送裁剪截图'}
+          {data.ui_agent && ' · 模型驱动 UI 执行 · ' + uiImageGrant(data, models)}
           {target.parallel_review && ' · 失败归因和回归覆盖'}{model_planning && ' · 辅助设计决策、浏览器用例理解和只读用例排序'}</p>}
       </div>
       {error && <p className="csWarn" role="alert">{error}</p>}

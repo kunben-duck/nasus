@@ -1,5 +1,5 @@
-import type { Summary } from './api'
-import type { Action, Candidate, Cycle, CycleStatus, UIStep } from './cycles'
+import type { Model, Summary } from './api'
+import type { Action, Candidate, Cycle, CycleStatus, UiGrant, UIStep } from './cycles'
 import { blankTarget, buildOptions, startAddress, type Target } from './cycleConfig.ts'
 import { loginBinding, type LoginChoice } from './cycleLogin.ts'
 import type { OutputEvent } from './nodeOutput'
@@ -271,25 +271,36 @@ export type ProjectDefaults = Partial<Pick<Target, 'environment' | 'build_path' 
     url: string; include_code: boolean; model_planning: boolean; login_required: boolean
   }>
 
-export type UiConsent = { ui_agent?: boolean; ui_vision?: boolean; ui_screenshot?: boolean; ui_controller_id?: string }
-export const noUiConsent = { ui_agent: false, ui_vision: false, ui_screenshot: false, ui_controller_id: undefined }
-
-export function uiConsent(id: string | undefined, agent: boolean, vision: boolean, screenshot = false): UiConsent {
-  return agent && id ? { ui_agent: true, ui_controller_id: id, ui_vision: vision, ui_screenshot: screenshot } : noUiConsent
+export type UiConsent = UiGrant & { ui_controller_id?: string }
+export const noUiConsent = {
+  ui_agent: false, ui_vision: false, ui_screenshot: false, ui_controller_id: undefined, ui_visual_id: undefined,
 }
 
-export function uiControllerChanged(consent: UiConsent, id?: string) {
-  return consent.ui_agent === true && consent.ui_controller_id !== id
+export function uiConsent(id: string | undefined, agent: boolean, vision: boolean, screenshot = false, visualId?: string): UiConsent {
+  return agent && id ? {
+    ui_agent: true, ui_controller_id: id, ui_vision: vision, ui_screenshot: screenshot,
+    ui_visual_id: screenshot ? visualId : undefined,
+  } : noUiConsent
+}
+
+export function uiControllerChanged(consent: UiConsent, id?: string, models?: Pick<Model, 'id'>[]) {
+  return consent.ui_agent === true && (consent.ui_controller_id !== id ||
+    (!!consent.ui_visual_id && !models?.some(model => model.id === consent.ui_visual_id)))
 }
 
 export function uiRequest(consent: UiConsent) {
   if (consent.ui_agent !== true) return {}
   if (!consent.ui_controller_id) throw new Error('请核对并选择授权的主控模型。')
   if (consent.ui_vision && consent.ui_screenshot) throw new Error('脱敏示意图与裁剪截图只能选择一种。')
+  const visual = consent.ui_visual_id
+  if (visual !== undefined && (consent.ui_screenshot !== true || typeof visual !== 'string' ||
+      visual.trim() !== visual || visual.length > 100)) throw new Error('请核对裁剪截图授权和视觉模型。')
   return {
     ui_agent: true, ui_controller_id: consent.ui_controller_id,
     ...(consent.ui_vision === true && { ui_vision: true }),
     ...(consent.ui_screenshot === true && { ui_screenshot: true }),
+    // An explicit empty string grants conditional crops to the controller. Never upgrade an absent field.
+    ...(visual !== undefined && { ui_visual_id: visual }),
   }
 }
 

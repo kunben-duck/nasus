@@ -86,7 +86,8 @@ def render(batch):
         f"- 统一授权 · {'允许写入' if batch['allow_writes'] else '只读'} · "
         f"{'已授权主控模型选择 UI 操作 · ' if batch.get('ui_agent') else ''}"
         f"{'已授权发送脱敏示意图 · ' if batch.get('ui_vision') else ''}"
-        f"{'已授权核验新会话时发送裁剪截图 · ' if batch.get('ui_screenshot') else ''}"
+        f"{'已授权 DOM 依据不足时发送控件裁剪图 · ' if 'ui_visual_id' in batch else ''}"
+        f"{'已授权核验新会话时发送裁剪截图 · ' if batch.get('ui_screenshot') and 'ui_visual_id' not in batch else ''}"
         f"{'专用登录窗口' if batch['login_required'] else '匿名访问'} · "
         f"{'自动回归' if batch['auto_regress'] else '手动回归'}",
         f"- 本轮有报告 {completed}/{total} 份 · 通过 {batch['passed_requirements']} 份 · 待处理 {batch['blocked']} 份",

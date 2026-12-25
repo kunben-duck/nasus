@@ -11,7 +11,7 @@ import re
 
 import httpx
 
-from . import (cycle_chat_controls as chat, cycle_entry, cycle_environment, cycle_login_ui,
+from . import (cycle_chat_controls as chat, cycle_ui_dom, cycle_entry, cycle_environment, cycle_login_ui,
                cycle_targets, cycle_ui_runner as runner)
 
 
@@ -22,6 +22,8 @@ class Candidate:
     label: str
     actions: tuple[str, ...]
     zone: str
+    dom: dict = field(default_factory=dict, compare=False)
+    visual: bool = False
 
 
 _LIMIT = 24
@@ -41,7 +43,7 @@ _NAMES = {
     "dismiss": r"^(?:知道了|我知道了|稍后再说|暂时跳过|跳过引导|关闭提示|关闭引导|"
                r"got it|maybe later|skip tour|dismiss)$",
     "context": r"^(?:首页|帮助|帮助中心|设置|搜索|反馈|历史记录|历史会话|会话列表|"
-               r"知识问答|普通对话|深度思考|联网搜索|模型选择|选择模型|"
+               r"模型选择|选择模型|"
                r"home|help|settings|search|history|feedback)$",
 }
 # Unfamiliar menu captions may include names of customers or projects. Export
@@ -107,6 +109,7 @@ _SURVEY = r"""(nodes, {goal, names, wanted, writes, messages, newId, terms, fiel
         if (tags.size === 1) tags.add('入口');
         return Array.from(tags).join(' · ');
     }
+    """ + cycle_ui_dom.PROJECT + r"""
     const result = [];
     for (const [i, el] of nodes.entries()) {
         if (!el.isConnected || (dialog && !dialog.contains(el)) || el.closest(exclude) ||
@@ -163,6 +166,7 @@ _SURVEY = r"""(nodes, {goal, names, wanted, writes, messages, newId, terms, fiel
         if (/^(chat-input|message-input|prompt-textarea|chat-composer)$/.test(test) ||
             el.dataset.role === 'chat-input' || el.enterKeyHint === 'send') marks.push(['composer','消息输入框']);
         if (marks.length > 1) continue;
+        const dom = structure(el,hints,editor,button);
         let [kind, label] = marks[0] || [];
         // Contradictory names never turn a control into a valid target.
         if (hints.length) {
@@ -172,17 +176,29 @@ _SURVEY = r"""(nodes, {goal, names, wanted, writes, messages, newId, terms, fiel
             } else {
                 const match = patterns.find(([k,p]) => (!kind || k === kind) && hints.every(h => p.test(h)));
                 if (!match) {
-                    if (kind || dialog || !writes || !(label = menuLabel(el, hints))) continue;
-                    kind = 'menu';
+                    if (kind || dialog || !writes) continue;
+                    label = menuLabel(el, hints);
+                    if (label) kind = 'menu';
+                    else {
+                        const inferred = infer(el,hints,dom,editor,button,link,popup);
+                        if (!inferred) continue;
+                        [kind,label] = inferred;
+                    }
                 } else {
                     kind = match[0];
                 }
             }
-            if (kind !== 'menu' || !label) label = hints[0];
+            if (!label || marks.length) label = hints[0];
         }
         if (goal === 'composer' && editor && !el.matches(field)) continue;
-        if (!kind && editor && !el.matches('input')) [kind,label] = ['composer','空白编辑区'];
+        if (!kind && editor && !el.matches('input') && !el.closest('nav,aside,[role=navigation]') &&
+            !unsafe.test([el.id,el.dataset.action,el.dataset.testid,el.getAttribute('name'),
+                el.getAttribute('placeholder'),el.getAttribute('autocomplete')].join(' ')))
+            [kind,label] = ['composer','空白编辑区'];
+        if (!kind) [kind,label] = infer(el,hints,dom,editor,button,link,popup) || [];
         if (!kind) continue;
+        const visual = kind === 'visual';
+        if (visual) kind = goal;
         if (goal === 'submit' && kind === 'submit') {
             if (el.closest('label,[role=tab],[type=reset]')) continue;
             const owner = node => node.form || node.closest('form');
@@ -212,11 +228,16 @@ _SURVEY = r"""(nodes, {goal, names, wanted, writes, messages, newId, terms, fiel
                     (goal === 'submit' && !link && (button || custom))) actions.push(goal);
             }
         }
-        result.push({i, role, label, actions, zone});
+        result.push({i, role, label, actions, zone, dom, visual});
     }
     const composers = result.filter(item => item.actions.includes('composer'));
     if (composers.length > 1) {
-        for (const item of composers) if (item.label === '空白编辑区') item.actions = [];
+        const known = composers.some(c => !['空白编辑区','可编辑区域'].includes(c.label));
+        for (const item of composers) {
+            if (known && item.label === '空白编辑区') item.actions = [];
+            else if (!known && !composers.some(c => c.dom.concepts.includes('message') ||
+                    c.dom.concepts.includes('chat'))) item.visual = true;
+        }
     }
     return result;
 }"""
@@ -239,12 +260,20 @@ async def observe(page, scope, goal: str, name: str = "", *, editor=None) -> lis
         goal=goal, names=_NAMES, field=chat._FIELD, composer=editor, terms=_MENU_TERMS, wanted=exact, writes=scope.allow_writes,
         messages=cycle_environment._MESSAGES, newId=cycle_entry._ID.pattern))
     await cycle_environment._check_page(page, scope)
-    signatures = Counter((row["zone"], row["role"], row["label"].casefold()) for row in rows)
+    def identity(row):
+        return row["zone"], row["role"], row["label"].casefold()
+
+    signatures = Counter(map(identity, rows))
     for row in rows:
-        if signatures[row["zone"], row["role"], row["label"].casefold()] > 1:
+        if signatures[identity(row)] > 1:
+            # Generic editable controls can be distinguished by DOM group.
+            # Duplicate named business actions still have to be unique.
+            if row["visual"] or (goal == "composer" and not name and row["role"] == "textbox"):
+                continue
             row["actions"] = []
     rows.sort(key=lambda row: not row["actions"])
     if len(rows) > _LIMIT and rows[_LIMIT]["actions"]:
         raise runner._Unavailable("当前页面有过多可操作候选项，未截断后盲选。")
-    return [Candidate(controls.nth(row["i"]), row["role"], row["label"], tuple(row["actions"]), row["zone"])
+    return [Candidate(controls.nth(row["i"]), row["role"], row["label"], tuple(row["actions"]), row["zone"],
+                      row["dom"], row["visual"])
             for row in rows[:_LIMIT]]

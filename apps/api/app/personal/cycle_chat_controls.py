@@ -7,9 +7,13 @@ from . import cycle_targets as targets, cycle_ui_runner as runner
 
 _SEND = re.compile(r"^(?:发送(?:消息|问题)?|send(?: message)?)(?:\s*[(（](?:回车|enter)[)）])?$", re.I)
 AGENT = re.compile(r"^(?:选择|切换)?\s*(?:Agent|智能体)$", re.I)
+# A direct Q&A mode must be explicitly named in the approved test plan.
+# Only a checked selection can establish the mode before a question.
+DIRECT_MODE = re.compile(r"^(?!.*(?:删除|重置|关闭|退出|清理|授权|支付|移除|导出|delete|clear|reset|remove|pay|quit))"
+                         r"[\w-]{1,20}问答$", re.I)
 _COMPOSER = re.compile(r"^(?:(?:请)?输入(?:你[的]?|您[的]?)?)?(?:问题|消息|提问|对话内容|聊天内容|"
                        r"(?:chat |type (?:a )?)?message|prompt|ask (?:me )?anything|"
-                       r"为 Gemini 输入提示|Enter a prompt (?:for )?Gemini|Ask Gemini)[…。.\s]*$", re.I)
+                       r"输入提示(?:词)?|Enter a prompt)[…。.\s]*$", re.I)
 _EDITS = ('textarea,input:not([type]),input[type=text],[contenteditable=true],'
           '[contenteditable=""],[contenteditable=plaintext-only]')
 _OPTIONS = '[role=option],[role=menuitemradio],[role=radio],[role=menuitemcheckbox]'
@@ -28,15 +32,22 @@ REPLY_ROLES = ('[data-message-author-role=assistant],[data-role=assistant],[data
                '[data-message-role=ai],[aria-label=assistant i],[aria-label="回复"],[aria-label="助手回复"]')
 REPLY_ELEMENTS = ('[data-nasus-reply],.message.assistant,[data-testid=assistant-message],[data-testid=reply],'
                   '.assistant-message,.reply,[data-testid=assistant-reply],[data-testid=ai-message],'
-                  '.assistant-reply,.ai-message,#reply,#response,model-response message-content')
+                  '.assistant-reply,.ai-message,#reply,#response')
 REPLIES = REPLY_ROLES + "," + REPLY_ELEMENTS
-_EXCLUDE = (REPLIES + ',[inert],[aria-hidden=true],[hidden],aside [data-chat-id],aside [data-conversation-id],'
-            '[data-message-role],[data-message-author-role],[data-role=user],[data-author=user],.user-message,user-query,model-response,'
+USERS = ('[data-message-author-role=user],[data-message-role=user],[data-role=user],'
+         '[data-author=user],.user-message,[data-testid=user-message]')
+# A live region may advertise a stream. Its contents alone do not establish
+# the speaker or prove a reply. Use this broad set for exclusion and masking.
+STREAMS = ('[aria-live][aria-busy]:not([role=status],[role=alert],[role=log],[role=feed],'
+           '[role=progressbar],[role=textbox],[contenteditable],:empty)')
+MESSAGES = ','.join((REPLIES, USERS, STREAMS, '[data-message-role],[data-message-author-role]'))
+_EXCLUDE = (MESSAGES + ',[inert],[aria-hidden=true],[hidden],aside [data-chat-id],aside [data-conversation-id],'
             '[data-testid=conversation-list],[data-testid=conversation-item],[data-testid=chat-item]')
 _SURFACE = f':not(:is({_EXCLUDE}),:is({_EXCLUDE}) *)'
 _FIELD = (f':is({_EDITS}){_SURFACE}:not([role=searchbox],[role=search] *,[name=search i],[id*=search i],'
           '[aria-label*="搜索"],[aria-label*="search" i],[placeholder*="搜索"],[placeholder*="search" i],'
           '[data-nasus-mask],[data-nasus-mask] *,[autocomplete=username],[autocomplete=one-time-code])')
+EDITORS = _FIELD + ':is(textarea,[contenteditable])'
 
 
 async def choose(state, kind, semantic, attribute):
@@ -70,7 +81,7 @@ async def composer(page, state, name):
         return chat
     # Only a visible textarea or rich editor can be used without a positive
     # chat hint. A lone plain input could be for search or authentication.
-    return fields.and_(page.locator('textarea,[contenteditable]')).filter(visible=True)
+    return page.locator(EDITORS).filter(visible=True)
 
 
 async def clickable(page, state, action, name):

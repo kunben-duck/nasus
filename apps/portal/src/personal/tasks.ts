@@ -31,6 +31,19 @@ export type TaskSummary = {
 export type Role = 'controller' | 'analyst' | 'generator'
 export type Capability = { tools: boolean; message: string }
 export type ModelRoles = Record<Role, string | null> & { capabilities: Record<string, Capability> }
+export type ModelChoice = Pick<Model, 'id' | 'name' | 'model'>
+
+// Names are user-provided and need not be unique. Use the same identifier in
+// settings and at the point of consent without exposing a connection URL.
+export function modelLabel(item: ModelChoice, models: ModelChoice[], showModel = false) {
+  const normalize = (name: string) => name.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase()
+  const peers = models.filter(m => m.id !== item.id && normalize(m.name) === normalize(item.name))
+  if (!peers.length) return showModel ? item.name + ' · ' + item.model : item.name
+  const prefix = item.id.slice(0, 8)
+  const code = peers.some(m => m.id.startsWith(prefix)) ? item.id : prefix
+  return [item.name, code, item.model].filter(Boolean).join(' · ')
+}
+
 export function uiController(models: Model[], config?: ModelRoles) {
   if (!config) return
   const id = config.controller ?? models.find(m => m.active)?.id ?? config.analyst

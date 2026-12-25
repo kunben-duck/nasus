@@ -6,9 +6,56 @@ Keep its document and pre-existing IDs only for this browser invocation.
 from __future__ import annotations
 
 import asyncio
+import json
 from time import monotonic
 
-from . import cycle_dynamic, cycle_environment as sessions, cycle_ui_runner as runner
+from . import cycle_chat_controls, cycle_dynamic, cycle_entry, cycle_environment as sessions, cycle_ui_runner as runner
+
+
+# A rich editor may expose Send only while composing. A unique main-pane
+# editor and a disabled, current-page new-conversation link together give
+# a structural start-page signal, independent of application or component names.
+_RICH = r"""(target, current) => {
+    const excluded = '[hidden],[inert],[aria-hidden=true],[data-nasus-mask],[role=dialog],[aria-modal=true],dialog';
+    const rendered = e => e.isConnected && e.getBoundingClientRect().width > 0 &&
+        e.getBoundingClientRect().height > 0 && e.checkVisibility({opacityProperty:true,visibilityProperty:true});
+    const visible = e => rendered(e) && !e.closest(excluded);
+    const fields = Array.from(document.querySelectorAll(""" + json.dumps(cycle_chat_controls.EDITORS) + r""")).filter(visible);
+    const el = fields[0];
+    if (window !== top || fields.length !== 1 || (target && target !== el) || !el.isContentEditable ||
+        !el.matches('[role=textbox]') || !el.closest('main,[role=main]') ||
+        el.closest('aside,nav,[role=navigation],[role=complementary],[aria-readonly=true],[aria-disabled=true]'))
+        return false;
+    if (!current) return true;
+    if ((""" + sessions._OPAQUE + r""")(location)) return false;
+    const name = new RegExp(""" + json.dumps(cycle_entry._NEW.pattern) + r""", 'i');
+    const links = Array.from(document.querySelectorAll('a[href][aria-disabled=true]')).filter(a => {
+        // A disabled current-page link may itself be inert or omitted from
+        // the accessibility tree. This is a status observation, never a target.
+        if (!rendered(a) || a.parentElement?.closest(excluded) || a.matches('[hidden],[data-nasus-mask]') ||
+            a.origin !== location.origin || a.href !== location.href || a.hasAttribute('download') ||
+            a.closest('[role=log],[role=feed],article,[contenteditable]') || (a.target && a.target !== '_self'))
+            return false;
+        if (a.matches('[inert],[aria-hidden=true]') &&
+            (!a.innerText.trim() || a.innerText.trim() !== a.getAttribute('aria-label')?.trim())) return false;
+        const labels = [a.getAttribute('aria-label'), a.innerText, a.title].map(t =>
+            (t || '').trim().replace(/\s+/g,' ')).filter(Boolean);
+        return labels.length && labels.every(t => name.test(t));
+    });
+    return links.length === 1;
+}"""
+_CURRENT_CHAT = "() => (" + _RICH + ")(null, true)"
+
+
+_CHILD = r"""start => {
+    const base = new URL(start);
+    const opaque = """ + sessions._OPAQUE + r""";
+    const id = opaque(location);
+    if (!id || base.origin !== location.origin || base.search || base.hash || location.search || location.hash ||
+        opaque(base) || base.pathname === '/') return '';
+    const path = base.pathname.replace(/\/$/, '') + '/' + id;
+    return location.pathname.replace(/\/$/, '') === path ? id : '';
+}"""
 
 
 # A generic home URL, a blank text area or a placeholder alone proves nothing.
@@ -30,8 +77,8 @@ _STATE = r"""(includeActive) => {
     if (/\/(?:chats?\/new|conversations?\/new|new-chat|new-conversation)\/?$/i.test(path)) return 'route';
     if (any('.chat-welcome,.conversation-welcome,[data-testid=chat-welcome],[data-testid=conversation-welcome],'+
             '.chat-empty,.conversation-empty,[data-testid=chat-empty-state]')) return 'welcome';
-    if (any('chat-window modular-zero-state') &&
-        any('chat-window rich-textarea [role=textbox][contenteditable=true]')) return 'welcome';
+    if (!any(""" + json.dumps(sessions._SURFACE_MESSAGES) + r""") && (""" + _RICH + r""")(null, true))
+        return 'welcome';
     return 'unknown';
 }"""
 _LOST = "首问前空白会话已变化，未继续填写或发送消息。"
@@ -41,11 +88,11 @@ _UNBOUND = "首问已发送，未确认对应的新会话标识，未重复发�
 async def history(page):
     # Observe even non-clickable rows. The stricter resume selector stays unchanged.
     areas = f":is({sessions._HISTORY_AREAS})"
-    items = page.locator(f":is({areas},{areas} *):is([data-chat-id],[data-conversation-id],a[href])")
+    items = page.locator(f":is({areas},{areas} *):is([data-chat-id],[data-conversation-id]),a[href]")
     keys = await items.evaluate_all(r"""nodes => nodes.flatMap(el => {
         const ids = [el.dataset.chatId, el.dataset.conversationId];
         if (el.matches('a[href]') && el.origin === location.origin) {
-            ids.push((""" + sessions._ROUTE_ID + """)(el));
+            ids.push((""" + sessions._EXCLUDED_ID + """)(el));
         }
         return ids.filter(Boolean);
     })""")
@@ -63,9 +110,9 @@ async def _editor(page, composing):
         const value = el.matches('input,textarea') ? el.value : el.innerText;
         // Rich text editors render an empty paragraph with a sentinel
         // line break. A whitespace draft or embedded attachment is not blank.
-        const empty = el.isContentEditable && !el.textContent &&
-            !el.querySelector(':not(p,br)') && el.querySelectorAll('br').length === 1;
-        return value === '' || empty || (!!message && value === message);
+        if (message && value === message) return true;
+        return el.isContentEditable ? !el.textContent &&
+            !el.querySelector(':not(p,br)') && el.querySelectorAll('br').length <= 1 : value === '';
     }""", composing)
 
 
@@ -100,10 +147,11 @@ class FirstTurn:
         self.allow_missing = False
         self.flexible = False
         self.title_absent = False
+        self.landing = self.child = ""
 
     async def _blank(self, page, scope):
         signal = await page.evaluate(_STATE)
-        if not signal or scope.pending or await page.locator(sessions._SURFACE_MESSAGES).filter(visible=True).count():
+        if not signal or scope.pending or await sessions.has_messages(page):
             return None
         marker = await sessions._active(page, strict=True)
         scene = None
@@ -143,16 +191,20 @@ class FirstTurn:
         if before is None or (unmarked and (before[0] != "unknown" or before[1])):
             return False
         self.prior.update(await history(page))
+        start = page.url
+        landing = not before[1] and await page.evaluate(_CURRENT_CHAT)
         doc = await page.evaluate_handle("document")
         await asyncio.sleep(.35)
         await sessions._check_page(page, scope)
-        if not await doc.evaluate("d => d === document") or before != await self._blank(page, scope):
+        if page.url != start or not await doc.evaluate("d => d === document") or before != await self._blank(page, scope):
             await doc.dispose()
             return False
         if before[1] and before[1] != self.stale and before[1] in self.prior:
             await doc.dispose()
             return False
         self.document, self.before = doc, before
+        if landing and await page.evaluate(_CURRENT_CHAT):
+            self.landing = start
         self.title_absent = before[2] is None
         if before[1] and before[1] != self.stale:
             self.env.absent_on_entry = self.title_absent
@@ -172,10 +224,9 @@ class FirstTurn:
         while True:
             await sessions._check_page(page, scope)
             marker = await sessions._active(page, strict=True)
-            if (marker and marker != self.stale) or await page.locator(
-                    sessions._SURFACE_MESSAGES).filter(visible=True).count():
+            if (marker and marker != self.stale) or await sessions.has_messages(page):
                 raise runner._Unavailable(_LOST)
-            if self.route and self.route != page.url:
+            if (self.route and self.route != page.url) or (self.landing and self.landing != page.url):
                 raise runner._Unavailable(_LOST)
             blank = await self._blank(page, scope)
             if self.stale and not marker and blank and self.before[2] == blank[2]:
@@ -199,6 +250,15 @@ class FirstTurn:
         if not await self.document.evaluate("d => d === document"):
             raise runner._Unavailable(_UNBOUND)
         marker = await sessions._active(page, strict=True)
+        if self.landing:
+            # Track changes after the single send but do not treat an opaque
+            # path as an active conversation or bind it before a real reply.
+            child = await page.evaluate(_CHILD, self.landing)
+            if child and (child in self.prior or (marker and marker != child)):
+                raise runner._Unavailable("首问已发送，但会话标识属于历史记录或与页面冲突，未重复发送。")
+            if (self.child and child != self.child) or (not child and not marker and page.url != self.landing):
+                raise runner._Unavailable(_UNBOUND)
+            self.child = child
         if self.stale and marker == self.stale and not self.observed:
             # This exact old badge was present before the click and was never
             # accepted as identity. Wait for the new one, never reuse it.
@@ -208,15 +268,21 @@ class FirstTurn:
         self.observed = marker
         return marker
 
-    async def confirm(self, page, scope):
+    async def confirm(self, page, scope, *, new_reply=False):
         end = monotonic() + runner.ASSERT_SECONDS
         extended = False
         while True:
             marker = await self.observe(page, scope)
-            if marker:
+            inferred = bool(not marker and self.child and new_reply and scope.dynamic.chat_started
+                            and scope.dynamic.turns == 1 and scope.sending)
+            if marker or inferred:
+                candidate, route = marker or self.child, page.url
                 await asyncio.sleep(.25)
-                if marker == await self.observe(page, scope):
-                    self.env.bind(scope, marker)
+                latest = await self.observe(page, scope)
+                if latest == marker and (not inferred or (page.url == route and self.child == candidate)):
+                    self.env.bind(scope, candidate)
+                    if inferred:
+                        self.env.bound_route = route, self.document
                     if self.decision is not None:
                         self.decision["evidence"].remove("pending_id")
                         self.decision["evidence"].append("bound_id")

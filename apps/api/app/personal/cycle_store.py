@@ -96,12 +96,17 @@ class AutoOptions(Contract):
     ui_agent: bool = Field(default=False, exclude_if=lambda value: not value)
     ui_vision: bool = Field(default=False, exclude_if=lambda value: not value)
     ui_screenshot: bool = Field(default=False, exclude_if=lambda value: not value)
+    # Missing = legacy verify_new-only grant. An explicit empty string
+    # binds DOM fallback to the controller. Never upgrade an old receipt.
+    ui_visual_id: str | None = Field(default=None, max_length=100, exclude_if=lambda value: value is None)
     ui_controller_id: str | None = Field(default=None, min_length=1, max_length=100,
                                          exclude_if=lambda value: value is None)
     parallel_review: bool = False
 
     @model_validator(mode="after")
     def ui_consent(self):
+        if self.ui_visual_id is not None and (not self.ui_screenshot or self.ui_visual_id.strip() != self.ui_visual_id):
+            raise ValueError("使用视觉辅助前请核对视觉模型并单独授权发送裁剪截图。")
         if self.ui_vision and self.ui_screenshot:
             raise ValueError("脱敏示意图与裁剪截图只能选择一种。")
         images = self.ui_vision or self.ui_screenshot
@@ -414,6 +419,11 @@ def new(db, project, command, *, logins=None):
             raise Conflict("用例理解或并行复核需要配置分析模型。可关闭模型选项后直接执行。")
     cycle = command.model_dump(exclude={"cases", "origin", "url", "design_id", "design_revision",
                                         "include_code", "remember", "login_id", "ui_controller_id"})
+    if automatic and command.ui_visual_id and command.ui_visual_id == command.ui_controller_id:
+        cycle["ui_visual_id"] = ""
+    if cycle.get("ui_visual_id") and not db.execute(
+            "SELECT 1 FROM models WHERE id=?", (cycle["ui_visual_id"],)).fetchone():
+        raise Conflict("已选择的视觉模型不可用，请重新核对图像发送授权。")
     if automatic and command.login_id:
         _require_login(logins, project, origin, command.login_id)
         cycle.update(login_required=True, _login_id=command.login_id, login_resume="", login_message="")
@@ -453,7 +463,10 @@ def new(db, project, command, *, logins=None):
                 command.ui_controller_id != cycle["_controller"]):
             raise Conflict("主控模型已变更，未开始测试。请刷新后重新核对 UI 执行授权。")
         record(cycle, "已授权主控模型根据脱敏的页面控件和状态选择 UI 操作。本周期和回归可能多次调用模型并计费。")
-        if cycle.get("ui_screenshot"):
+        if "ui_visual_id" in cycle:
+            target = "独立视觉模型" if cycle["ui_visual_id"] and cycle["ui_visual_id"] != cycle["_controller"] else "主控模型"
+            record(cycle, f"已授权 DOM 依据不足时向{target}发送脱敏控件裁剪图，辅助识别新会话、输入框和发送入口。")
+        elif cycle.get("ui_screenshot"):
             record(cycle, "仅在核验新会话时允许向同一主控模型发送指定操作控件和空输入框的裁剪截图。")
         elif cycle.get("ui_vision"):
             record(cycle, "核验新会话时，已允许向同一主控模型发送操作前后的脱敏 PNG 示意图，原始截图仅保存在本机。")

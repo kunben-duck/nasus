@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { api, errorText, type Model } from './api'
+import { api, errorText } from './api'
+import type { ModelChoice } from './tasks'
 import { noUiConsent, uiConsent, uiControllerChanged, uiRequest, type UiConsent } from './delegation'
-import { cyclePath, type Candidate, type CaseRef, type Cycle } from './cycles'
+import { cyclePath, uiImageGrant, type Candidate, type CaseRef, type Cycle } from './cycles'
 import { blankTarget, buildOptions, initialScope, maxCases, selectedCases, startAddress } from './cycleConfig'
 import { EnvironmentFields } from './CycleSetup'
 import { LoginOption } from './LoginPanel'
@@ -11,7 +12,9 @@ import { PageNetworkNotice } from './BrowserOrigins'
 import { loginBinding, loginReady, type LoginChoice } from './cycleLogin'
 import './cycle-setup.css'
 
-type Props = { projectId: string; controller?: Pick<Model, 'id' | 'name'>; onCancel: () => void } & (
+type Props = {
+  projectId: string; controller?: ModelChoice; models?: ModelChoice[]; onCancel: () => void
+} & (
   { onDone: (id: string) => void } |
   { cycle: Cycle; onSubmit: (note: string, cases: CaseRef[]) => Promise<void> }
 )
@@ -84,9 +87,9 @@ export function AutoCycleSetup(props: Props) {
     permit(noUiConsent)
     warn('')
   }, [])
-  if (uiControllerChanged(consent, props.controller?.id)) {
+  if (uiControllerChanged(consent, props.controller?.id, props.models)) {
     permit(noUiConsent)
-    warn('主控模型已变更，已取消本次 UI 执行授权。请核对后重新勾选。')
+    warn('主控或视觉模型已变更，已取消本次 UI 执行授权。请核对后重新勾选。')
   }
   const [busy, block] = useState(false)
   const pending = useRef(false)
@@ -177,8 +180,9 @@ export function AutoCycleSetup(props: Props) {
         <label className="csCheck"><input type="checkbox" checked={writes} disabled={!authenticated} onChange={e => allow(e.target.checked)} />
           允许 Agent 在当前测试环境执行写入或删除操作</label>
         <UiAgentOption checked={agent} vision={vision} screenshot={screenshot} model={props.controller?.name}
-          disabled={!authenticated} onChange={(next, diagram, crop) => {
-            permit(uiConsent(props.controller?.id, next, diagram, crop))
+          models={props.models} controllerId={props.controller?.id} visualId={consent.ui_visual_id}
+          disabled={!authenticated} onChange={(next, diagram, crop, visualId) => {
+            permit(uiConsent(props.controller?.id, next, diagram, crop, visualId))
             warn('')
           }} />
         <details>
@@ -195,8 +199,7 @@ export function AutoCycleSetup(props: Props) {
         {writes ? <p className="csWarn">已允许写入或删除测试数据。{(cycle ?? target).auto_regress && '自动回归时可能再次写入。'}</p>
           : <p>Agent 仅执行只读操作。无法确定结果的用例会标为未验证。</p>}
         {(cycle ?? target).auto_regress && <p>将轮询构建版本，并在发现新版本时自动回归。</p>}
-        {agent && <p>已授权模型驱动 UI 执行，可能多次调用主控模型并计费。
-          {vision && '核验新会话时允许发送脱敏示意图。'}{screenshot && '核验新会话时允许发送裁剪截图。'}</p>}
+        {agent && <p>已授权模型驱动 UI 执行，可能多次调用模型并计费。{uiImageGrant(cycle ?? consent, props.models)}。</p>}
         {planning && <p>允许向分析模型发送本地无法解析的已确认用例，可能产生费用。</p>}
         {(cycle ?? target).parallel_review && <p>已开启并行复核，将发送匿名执行摘要，可能产生费用。</p>}
       </div>

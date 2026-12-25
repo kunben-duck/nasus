@@ -53,7 +53,7 @@ async def _surface(page, scope, probe):
     else:
         status = "default" if title else "empty"
     scene = await cycle_ui_scene.read(page)
-    messages = scene.prior_content or bool(await page.locator(sessions._SURFACE_MESSAGES).filter(visible=True).count())
+    messages = scene.prior_content or await sessions.has_messages(page)
     return Surface(signal, status, messages,
                    bool(await first._editor(page, "")), not signal or status == "loading" or bool(scope.pending),
                    bool(await page.locator(_DIALOG).filter(visible=True).count()), scene)
@@ -396,7 +396,11 @@ class Transition:
             observation = await _view(page, scope, "verify_new", state, choices, plan.feedback)
             editor = await first.editor_handle(page) if safe and current.editor else None
             diagram = vision.pair(self.frame, image) if nav.vision else None
-            screenshot = vision.screenshot_pair(self.frame, image) if nav.screenshot else None
+            # Legacy grants only cover this transition. New adaptive grants
+            # use pixels here only for an uncertain, stable reset.
+            use_pixels = nav.screenshot and (not nav.adaptive or (
+                updated == sample and not current.blocked and not current.loading and (not safe or assess)))
+            screenshot = vision.screenshot_pair(self.frame, image) if use_pixels else None
             state["image_mode"] = "screenshot" if screenshot else "diagram" if diagram else "local"
             try:
                 result = await nav._request(scope, observation, diagram=diagram, screenshot=screenshot, evidence=flags)

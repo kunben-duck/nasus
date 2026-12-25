@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 import re
 from time import monotonic
 
-from . import cycle_chat_controls as chat, cycle_experience, cycle_files, cycle_intent
+from . import cycle_chat_controls as chat, cycle_experience, cycle_files, cycle_intent, cycle_reply_surface
 from . import cycle_targets as targets, cycle_ui_runner as runner, cycle_ui_titles
 
 _TITLES = {"capture", "expect_title", "expect_changed", "expect_unchanged", "expect_length", "title_contains",
@@ -24,13 +24,12 @@ _TITLE = ('[data-testid="conversation-title"],[data-testid="chat-title"],[data-n
           '[data-conversation-title],[data-chat-title],#conversation-title,#chat-title,.conversation-title,.chat-title,'
           '[data-testid=active-chat-title],[data-testid=active-conversation-title],[data-testid=session-title],'
           '[data-role=chat-title],[data-role=conversation-title],[data-session-title],.session-title,#session-title')
-_REPLIES = chat.REPLIES
 _PLACEHOLDER = re.compile(r"^(?:(?:正在)?(?:生成|思考|回答|加载|回复|输入|处理中|连接)(?:中)?(?:回复|答案)?|"
                           r"(?:thinking|loading|typing|generating|processing)(?: response)?)?[\s.。…·]*$", re.I)
 _TITLE_LOADING = re.compile(r"^(?:正在)?(?:生成|总结|加载)(?:会话|对话)?标题(?:中)?[\s.。…·]*$")
-MASK = (_TITLE + ',' + _REPLIES + ',' + cycle_ui_titles.MASK +
-        ',[role=log],[aria-live],[data-message-author-role],user-query,model-response,h1,[role=heading],'
-        '[data-role=user],[data-message-role=user],[data-author=user],.user-message,#title,[data-testid=title],'
+MASK = (_TITLE + ',' + chat.MESSAGES + ',' + cycle_ui_titles.MASK +
+        ',[role=log],[aria-live],h1,[role=heading],#title,[data-testid=title],'
+        ':is(main,[role=main]):has([contenteditable][role=textbox]),'
         '[aria-label$="标题"],[aria-label$="title" i],'
         'aside,nav,[role=navigation],[data-testid=conversation-list]')
 _UPLOAD = re.compile(r"^(?:(?:点击)?上传(?:文件|附件)?|文件上传|(?:添加)?附件|选择文件|"
@@ -114,7 +113,7 @@ class State:
                 self.agent_trigger = step.selector
                 self.agent_name = ""
                 self.agent_button = None
-            elif (self.agent_trigger and not self.agent_name) or step.selector == "知识问答":
+            elif (self.agent_trigger and not self.agent_name) or chat.DIRECT_MODE.fullmatch(step.selector):
                 self.agent_name = step.selector
         if step.action == "send":
             # Exact-title or keyword-only plans may not have a capture step.
@@ -466,30 +465,29 @@ async def _compare(page, scope, step):
         await asyncio.sleep(0.12)
 
 
-async def _latest(page, *, require_complete=False, state=None):
-    # Generic live regions and the tail of a chat log can be a user's own
-    # bubble, a transient notification or a typing indicator.
-    # Always preserve document order across both sources. A prior strategy
-    # cannot make an older message count as the newest reply.
-    strategies = {"semantic": chat.REPLY_ROLES, "attribute": chat.REPLY_ELEMENTS}
+_NO_REPLY = re.compile(
+    r"^(?:(?:(?:AI\s*)?助手|模型|assistant|ai)\s*(?:说|答|回答|回复|said)?\s*[:：]?|"
+    r"(?:消息)?(?:已发送|发送中|等待回复|已送达)|(?:message )?(?:sent|sending|delivered)|"
+    r"(?:抱歉[，, ]*|sorry[, ]*)?(?:出错了|出了点问题|发生错误|网络错误|请求失败|发送失败|生成失败|"
+    r"服务不可用|连接失败|请稍后重试|无法生成回复|something went wrong|network error|"
+    r"failed to (?:send|generate)|error)(?:$|[\s。.!！:：，,].*))$", re.I | re.S)
+_SPEAKER = re.compile(r"^(?:(?:AI\s*)?助手|模型|assistant|用户|你说|you said|you)[ \t]*"
+                      r"(?:说|回复|said)?[ \t]*(?:[:：]|\n)\s*", re.I)
+
+
+async def _latest(page, *, state=None, before=None, message=""):
+    # Preferences only classify the winning signal. They cannot select an
+    # older answer over the newest or turn a partial stream into a pass.
     first = state.experience.preferred("reply") if state else ""
-    if first not in strategies:
-        first = "semantic"
-    other = "attribute" if first == "semantic" else "semantic"
-    replies = page.locator(strategies[first] + "," + strategies[other]).filter(visible=True)
-    count = await replies.count()
-    if not count or await replies.last.evaluate("""el => !!el.closest(
-        '[data-role=user],[data-message-author-role=user],[data-message-role=user],.user-message,[data-author=user],' +
-        '[aria-hidden=true],[inert],aside,nav,[role=navigation],[data-testid=conversation-list]')"""):
-        return 0, ""
-    if require_complete and await replies.last.evaluate("""(el, busy) =>
-        !!(el.closest(busy) || el.querySelector(busy))""", _BUSY):
-        return 0, ""
-    text = (await _value(replies.last)).strip()
-    if state and text and not _PLACEHOLDER.fullmatch(text):
-        match = await replies.last.evaluate("(el, selector) => el.matches(selector)", strategies[first])
-        state.experience.remember("reply", first if match else other)
-    return count, "" if _PLACEHOLDER.fullmatch(text) else text
+    count, text, strategy = await cycle_reply_surface.latest(
+        page, before=before, message=message, busy=_BUSY, preferred=first)
+    answer = _SPEAKER.sub("", re.sub(r"[\u200B-\u200D\uFEFF]", "", text)).strip()
+    if (not answer or _NO_REPLY.fullmatch(answer) or _PLACEHOLDER.fullmatch(answer)
+            or message and answer.split() == message.split()):
+        return count, ""
+    if state and strategy:
+        state.experience.remember("reply", strategy)
+    return count, answer
 
 
 async def _agent_selected(page, state):
@@ -568,6 +566,8 @@ async def _compose(page, control, scope, message, selector):
         if not state.turns and await control.evaluate("""el =>
             !!(el.matches('input,textarea') ? el.value : el.innerText.trim())"""):
             raise runner._Unavailable("会话输入框中仍有草稿，未覆盖输入或发送消息。")
+    if scope.navigator:
+        await scope.navigator.validate_composer(page, scope, control)
     await targets.check_origin(control, scope.url)
     await control.fill(message)
     await _verify_agent(page, scope)
@@ -647,14 +647,20 @@ async def _send(page, control, scope, message, selector=""):
         raise runner._Unavailable("填写期间已出现包含本轮问题的写入请求，无法确认是否已提交，未重复发送。")
     state.chat_started = True
     scope.sending = message
+    before_send = None
     try:
-        return await _await_reply(page, scope, state, button, control, prior, message)
+        before_send = await cycle_reply_surface.before_send(page)
+        return await _await_reply(page, scope, state, button, control, prior, message, before_send)
     finally:
         scope.sending = ""
         scope.reply_requests.clear()
+        if before_send:
+            from playwright.async_api import Error
+            with suppress(Error):
+                await before_send.dispose()
 
 
-async def _await_reply(page, scope, state, button, control, prior, message):
+async def _await_reply(page, scope, state, button, control, prior, message, before_send):
     from . import cycle_environment
     if button:
         await button.click()
@@ -667,6 +673,7 @@ async def _await_reply(page, scope, state, button, control, prior, message):
     pending = scope.environment.first_turn if scope.environment else None
     end = monotonic() + runner.REPLY_SECONDS
     seen, since = None, monotonic()
+    evidence = dict(state=state, before=before_send, message=message)
     extended = False
     while True:
         scope.check()
@@ -675,7 +682,7 @@ async def _await_reply(page, scope, state, button, control, prior, message):
         # A streaming response can pause between tokens even when the
         # application exposes no busy indicator. Only a request carrying
         # this question should delay a stable reply, never a background poll.
-        latest = await _latest(page, require_complete=state.immediate_topic, state=state)
+        latest = await _latest(page, **evidence)
         busy = (scope.reply_requests or (not state.immediate_topic and
                 await page.locator(_BUSY).filter(visible=True).count())
                 or await page.get_by_role("button", name=_STOP).count())
@@ -694,11 +701,11 @@ async def _await_reply(page, scope, state, button, control, prior, message):
                 state.title_at_reply = await cycle_environment._title(page)
                 await _same_document(state)
             if pending:
-                await pending.confirm(page, scope)
+                await pending.confirm(page, scope, new_reply=True)
             if state.immediate_topic or pending:
                 await cycle_environment.verify(page, scope)
-                if await _latest(page, require_complete=state.immediate_topic, state=state) != latest:
-                    raise runner._Unavailable("采集标题时首轮回复已变化，无法确认同时更新。")
+                if await _latest(page, **evidence) != latest:
+                    raise runner._Unavailable("核对会话时首轮回复已变化，无法确认本次回复。")
             state.reply = latest[1]
             return ("已核对 Agent 选中状态。" if state.agent_name else "") + f"第 {state.turns} 轮已收到新的稳定回复。"
         await asyncio.sleep(0.1)

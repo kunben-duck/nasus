@@ -16,7 +16,7 @@ _KEYS = {"enter": "Enter", "回车": "Enter", "tab": "Tab", "escape": "Escape", 
          "arrowup": "ArrowUp", "arrowdown": "ArrowDown"}
 _LABEL = re.compile(r"^(?:(?:场景|验收条件)\s*(?:\d+|[一二三四五六七八九十]{1,3})\s*[：:]|操作[：:])?"
                     r"\s*(?:当)?(?:用户|使用者)?\s*")
-_MODE_NAME = r"(?:普通对话|默认对话|知识问答|智能体对话|Agent对话|[\w-]{1,24} Agent)"
+_MODE_NAME = r"(?:普通对话|默认对话|[\w-]{1,20}问答|智能体对话|Agent对话|[\w-]{1,24} Agent)"
 # Reviewed evidence may keep a mode heading on its own line. Preserve it
 # in the quote and check it against the actual clicks in compile_step.
 _MODE = re.compile(rf"^({_MODE_NAME})(?:\s*[：:]|[ \t]*\r?\n)\s*(?=点击|单击|发送|提问|先?新建|先?创建|在[“\"「])")

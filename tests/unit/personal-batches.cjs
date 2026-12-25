@@ -64,6 +64,13 @@ test('a batch proposal can authorize only its complete set of pinned versions an
   assert.equal(body.ui_screenshot, undefined)
   const screenshot = { ui_agent: true, ui_controller_id: 'approved', ui_screenshot: true }
   assert.deepEqual(batchRequest('p', designs, reordered, { ...settings, ...screenshot }, chat), { ...body, ...screenshot })
+  for (const ui_visual_id of ['', 'visual']) {
+    const approval = { ...screenshot, ui_visual_id }
+    const selected = batchRequest('p', designs, reordered, { ...settings, ...approval }, chat)
+    assert.deepEqual(selected, { ...body, ...approval })
+    assert(!selected.requirements.some(item => 'ui_visual_id' in item))
+    assert.throws(() => batchRequest('p', designs, rows, { ...settings, ...approval, ui_screenshot: false }), /视觉模型/)
+  }
   assert.throws(() => batchRequest('p', designs, reordered, { ...settings, ...screenshot, ui_vision: true }, chat),
     /只能选择一种/)
   assert.deepEqual(batchRequest('p', designs, reordered, { ...settings, ui_agent: true, ui_controller_id: 'approved', ui_vision: true }, chat),

@@ -5,7 +5,7 @@ const {
   clarificationHistory, collectReplies, selectReply, designContinuation, preparationStatus, sourceLines,
   scenarioRows, hasCoverageGap, diagnosticHistory,
 } = require('../../apps/portal/src/personal/delegation.ts')
-const { supportsBrowser, reportCoverage, evidenceRun, uiGrantLabel, uiAgentOffNotice } = require('../../apps/portal/src/personal/cycles.ts')
+const { supportsBrowser, reportCoverage, evidenceRun, uiGrantLabel, uiImageGrant, uiAgentOffNotice } = require('../../apps/portal/src/personal/cycles.ts')
 const { fieldNotice } = require('../../apps/portal/src/personal/nodeOutput.ts')
 
 const design = { id: 'd1', project_id: 'p1', revision: 2, mode: 'auto', status: 'draft' }
@@ -174,9 +174,95 @@ test('P35 screenshot consent is distinct from diagram and cached or chat setting
   assert.doesNotMatch(render({ checked: false, screenshot: true, model }), /裁剪截图/)
   const form = render({ checked: true, screenshot: true, vision: false, model })
   assert.equal(form.match(/checked=/g).length, 2)
-  assert.match(form, /核验新会话时，允许向同一主控模型发送裁剪截图/)
-  assert.match(form, /仅保留指定操作控件和空输入框区域，隐藏标题、消息、历史记录和输入值/)
-  assert.match(form, /无法安全截取或模型明确拒绝图片时，仅在本机比对/)
+  assert.match(form, /页面结构和本机证据不足时，允许向所选模型发送经遮罩的控件裁剪截图/)
+  assert.match(form, /仅用于识别新建会话入口、输入框、发送控件和核验新会话/)
+  assert.match(form, /不上传原始 DOM.*遮挡正文、提问、输入值和登录信息，控件文字仍可能可见/)
+  assert.match(form, /沿用主控模型「已选主控」/)
+})
+
+test('P48 conditional screenshots pin the chosen recipient without upgrading older or inherited consent', () => {
+  const legacy = { ui_agent: true, ui_controller_id: 'c', ui_screenshot: true }
+  const defaults = fromDefaults({ url, ...legacy, ui_visual_id: 'saved' })
+  const proposal = { design_id: design.id, design_revision: design.revision, ...legacy, ui_visual_id: 'from-chat' }
+  const send = settings => requestFor('p1', design, settings, { task_id: 'task', turn_id: 'turn', proposal })
+  const controller = { ...defaults, ...uiConsent('c', true, false, true, '') }
+  const separate = { ...defaults, ...uiConsent('c', true, false, true, 'vision') }
+  assert.deepEqual(uiRequest(legacy), legacy)
+  assert.deepEqual(uiRequest(controller), { ...legacy, ui_visual_id: '' })
+  assert.deepEqual(uiRequest(separate), { ...legacy, ui_visual_id: 'vision' })
+  assert.equal(send(controller).ui_visual_id, '')
+  assert.equal(send(separate).ui_visual_id, 'vision')
+  assert.equal(uiControllerChanged(controller, 'c', []), false)
+  assert.equal(uiControllerChanged(separate, 'c', [{ id: 'vision' }]), false)
+  assert.equal(uiControllerChanged(separate, 'c', [{ id: 'replacement' }]), true)
+  assert.equal(uiControllerChanged(separate, 'other', [{ id: 'vision' }]), true)
+  assert.match(uiGrantLabel(legacy), /仅用于核验新会话/)
+  assert.match(uiGrantLabel(controller), /证据不足时.*向主控模型/)
+  assert.match(uiGrantLabel(separate), /证据不足时.*向独立视觉模型/)
+  assert.match(uiImageGrant(separate, [{ id: 'vision', name: '图像模型' }]), /独立视觉模型「图像模型」/)
+  for (const settings of [defaults, changeAddress(separate, 'https://different.example.org'),
+    withProjectSkills(separate, [{ id: 'ui-automation', enabled: false }]).data,
+    { ...separate, ...uiConsent('c', false, false) }, { ...separate, ...uiConsent('c', true, false) },
+    { ...separate, ...uiConsent('c', true, true) }]) {
+    assert.equal(send(settings).ui_screenshot, undefined)
+    assert.equal(send(settings).ui_visual_id, undefined)
+  }
+  for (const visual of [true, null, ['vision'], ' ', 'x'.repeat(101)])
+    assert.throws(() => send({ ...separate, ui_visual_id: visual }), /视觉模型/)
+  assert.throws(() => send({ ...controller, ui_screenshot: false }), /视觉模型/)
+  assert.throws(() => send({ ...separate, ui_vision: true }), /只能选择一种/)
+})
+
+test('P48 model picker appears only for explicitly authorized crops and hides model endpoints', async t => {
+  const render = await componentRenderer(t, 'UiAgentOption')
+  const models = [{ id: 'c', name: '主控甲' }, { id: 'vis', name: '视觉乙', url: 'private-host' }]
+  const props = { checked: true, vision: false, model: models[0].name, controllerId: 'c', models }
+  assert.doesNotMatch(render(props), /<select|视觉乙/)
+  assert.doesNotMatch(render({ ...props, vision: true }), /<select|视觉乙/)
+  const enabled = { ...props, screenshot: true, visualId: '' }
+  assert.match(render(enabled), /<option value="" selected="">沿用主控模型「主控甲」/)
+  const selected = render({ ...enabled, visualId: 'vis', disabled: true })
+  assert.match(selected, /<select aria-label="视觉模型" disabled=.*value="vis" selected="">视觉乙/s)
+  assert.doesNotMatch(selected, /private-host|value="c"/)
+})
+
+test('P48 same-name models have distinct labels in settings, image choices and the approval summary', async t => {
+  const models = ['00112233aaaa', '89abcdef0123', '89abcdef5678'].map(id =>
+    ({ id, name: '测试模型', model: 'vl', url: 'https://private-host/' + id }))
+  const [controller, visual] = models
+  const render = await componentRenderer(t, 'UiAgentOption')
+  const html = render({ checked: true, screenshot: true, vision: false, model: controller.name, models,
+    controllerId: controller.id, visualId: visual.id })
+  assert.match(html, /允许主控模型「测试模型 · 00112233 · vl」/)
+  assert.match(html, /沿用主控模型「测试模型 · 00112233 · vl」/)
+  assert.match(html, /selected="">测试模型 · 89abcdef0123 · vl/)
+  assert.match(html, /测试模型 · 89abcdef5678 · vl/)
+  assert.doesNotMatch(html, /private-host/)
+  const grant = uiConsent(controller.id, true, false, true, visual.id)
+  assert.match(uiImageGrant(grant, models), /独立视觉模型「测试模型 · 89abcdef0123 · vl」/)
+  assert.match(uiImageGrant({ ...grant, ui_visual_id: '' }, models), /向主控模型「测试模型 · 00112233 · vl」/)
+  global.document = { querySelector: () => ({ content: '' }) }
+  t.after(() => { delete global.document })
+  const settings = await componentRenderer(t, 'ModelSettings')
+  const panel = settings({ models, config: { capabilities: {} } })
+  assert.match(panel, /<strong>测试模型 · 89abcdef0123 · vl<\/strong>/)
+  assert.match(panel, /<option value="89abcdef5678">测试模型 · 89abcdef5678 · vl/)
+})
+
+test('P48 execution trace shows safe observation counts, routing and evidence reasons only', async t => {
+  const render = await componentRenderer(t, 'UiDecisions')
+  const row = { step: 2, goal: 'submit', action: 'submit', candidates: 2, outcome: 'selected', prior: false }
+  assert.doesNotMatch(render({ rows: [row] }), /独立视觉模型|DOM 结构信息/)
+  const html = render({ rows: [
+    { ...row, dom_nodes: 5, vision_reason: 'ambiguous_dom', vision: 'screenshot', model_role: 'visual' },
+    { ...row, dom_nodes: 0, vision_reason: 'insufficient_dom' },
+    { ...row, goal: 'verify_new', vision_reason: 'uncertain_reset', vision: 'local' },
+    { ...row, dom_nodes: 'raw-node', vision_reason: 'private-page', model_role: 'private-model' },
+  ] })
+  assert.match(html, /5 个控件有 DOM 结构信息.*多个候选控件.*脱敏控件截图.*独立视觉模型/s)
+  assert.match(html, /0 个控件有 DOM 结构信息.*页面结构证据不足.*本机未能确认会话重置.*本机画面对比/s)
+  assert.doesNotMatch(html, /raw-node|private-/)
+  assert.match(html, /UI 模型 · 4 次决策 · 其中 1 次使用独立视觉模型/)
 })
 
 test('P36 grant labels keep old cycles distinct from observed evidence', async t => {

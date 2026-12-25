@@ -66,7 +66,7 @@ _CONTROLS = r"""(editor, {exclude, fields}) => {
         Array.from(document.querySelectorAll('dialog[open],[role=dialog],[role=alertdialog],[aria-modal=true]'))
             .some(visible)) return null;
     const labels = new Set(['新建对话','新建会话','新对话','新会话','新聊天','新建聊天','发送','发送消息',
-        '发送问题','智能体','选择助手','知识问答','普通对话','agent','send','send message','new chat','new conversation']);
+        '发送问题','智能体','选择助手','agent','send','send message','new chat','new conversation']);
     const icon = el => (el.textContent === '+' && el.matches('[data-testid=new-chat],[data-testid=new-conversation]'))
         || (el.textContent === '➤' && el.title === '发送')
         || (el.textContent === '🤖' && el.matches('[data-testid=agent-trigger]'));
@@ -242,10 +242,13 @@ async def capture(page, scope, *, pixels=False) -> Frame | None:
     """Observe only the approved main document. Fail closed on navigation or login."""
     from playwright.async_api import Error
 
+    epoch = getattr(scope, "auth_epoch", None)
+
     async def allowed():
         scope.check()
         return (scope.page is page and scope.on_target(page.url) and
-                not await cycle_login_ui.is_login(page, str(scope.url)))
+                not await cycle_login_ui.is_login(page, str(scope.url)) and
+                epoch == getattr(scope, "auth_epoch", None))
 
     try:
         async with asyncio.timeout(2.5):
